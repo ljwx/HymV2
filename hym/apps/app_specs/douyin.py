@@ -44,6 +44,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from hym.apps.app_specs.common import FRAME, GROUP, IMAGE, RECYCLER, text_target
 from hym.apps.plugin import ComposedAppPlugin, create_daily_plugin
 from hym.apps.specs import (
@@ -72,8 +74,12 @@ from hym.apps.targets import (
     target,
     text_locator,
 )
+from hym.core.control import TaskScope
 from hym.core.models import AppIdentity, Point, Rect, UiTreeSource
 from hym.core.pages import ObservationProfile, PageSpec
+from hym.runtime.context import AppContext
+from hym.runtime.navigation import NavigationController
+from hym.runtime.workflow import StepDefinition, StepOutcome
 
 
 def douyin_spec() -> AppSpec:
@@ -225,7 +231,7 @@ def douyin_spec() -> AppSpec:
         ),),
         close_targets=(close_ad, persist_exit, ad_exit_prompt_close),
         final_close_targets=(close_ad, persist_exit, ad_exit_prompt_close),
-        exit_targets=(task_marker, home_marker),
+        exit_targets=(task_marker, home_marker, home_tab),
         exit_after_wait_with_back=True,
         exit_prompt_markers=(persist_exit, ad_exit_prompt_close),
         exit_prompt_close_targets=(persist_exit, ad_exit_prompt_close),
@@ -519,7 +525,100 @@ def douyin_spec() -> AppSpec:
     )
 
 
-def create_plugin() -> ComposedAppPlugin:
-    """抖音插件入口；当前组合标准奖励任务和视频内容任务。"""
+@dataclass(frozen=True, slots=True)
+class DouyinTaskPageNavigator:
+    """视频流状态异常时重启并直接使用底栏入口恢复任务页。"""
 
-    return create_daily_plugin(douyin_spec())
+    spec: AppSpec
+    navigation: NavigationController
+
+    def __call__(self, context: AppContext) -> bool:
+        if self.navigation.go_task_page(context):
+            return True
+        self.navigation.hard_restart_app(context)
+        task_page = self.spec.navigation.task_page
+        if task_page is not None and context.actions.match_page(task_page).matched:
+            return True
+        entry = self.spec.navigation.task_entry
+        if entry is None or not context.actions.tap_target(entry, timeout=2.0):
+            return False
+        context.timing.wait(self.spec.navigation.page_wait_seconds)
+        return bool(task_page is not None and context.actions.match_page(task_page).matched)
+
+
+@dataclass(frozen=True, slots=True)
+class DouyinPendingWatchRewardTask:
+    """领取新人看视频任务中已经达标的档位，不主动补未达标时长。"""
+
+    go_task_page: DouyinTaskPageNavigator
+
+    def run(self, context: AppContext) -> StepOutcome:
+        if not self.go_task_page(context):
+            return StepOutcome.skipped("领取看视频奖励时无法进入任务页")
+        claim = target(
+            "抖音新人看视频待领奖励",
+            text_locator(
+                "新人看视频立即领取文本",
+                "立即领取",
+                region=Rect(0.65, 0.23, 0.98, 0.38),
+            ),
+            ocr_locator(
+                "新人看视频立即领取OCR",
+                "立即领取",
+                mode="exact",
+                region=Rect(0.65, 0.23, 0.98, 0.38),
+                confidence=0.45,
+            ),
+        )
+        if not context.actions.tap_target(claim, timeout=2.0):
+            return StepOutcome.skipped("当前没有已达标的新人看视频奖励")
+        context.timing.operation_delay()
+        received = target(
+            "抖音新人看视频奖励到账",
+            text_locator("看视频奖励弹窗标题", "恭喜获得看视频奖励", contains=True),
+            ocr_locator(
+                "看视频奖励弹窗标题OCR",
+                "恭喜获得看视频奖励",
+                mode="contains",
+                region=Rect(0.15, 0.28, 0.85, 0.58),
+                confidence=0.40,
+            ),
+        )
+        if context.actions.resolve(received, include_screenshot=True).target is None:
+            return StepOutcome.failure("点击立即领取后没有确认奖励到账")
+        collect = target(
+            "抖音收下看视频奖励",
+            text_locator("开心收下文本", "开心收下"),
+            ocr_locator(
+                "开心收下OCR",
+                "开心收下",
+                mode="exact",
+                region=Rect(0.18, 0.55, 0.82, 0.72),
+                confidence=0.45,
+            ),
+        )
+        context.actions.tap_target(collect, timeout=1.5)
+        return StepOutcome.success("已达标新人看视频奖励领取完成")
+
+
+def create_plugin() -> ComposedAppPlugin:
+    """抖音插件入口；组合标准奖励、视频内容和已达标看视频奖励。"""
+
+    spec = douyin_spec()
+    navigation = NavigationController(spec)
+    task_page = DouyinTaskPageNavigator(spec, navigation)
+    pending_watch_reward = DouyinPendingWatchRewardTask(task_page)
+    return create_daily_plugin(
+        spec,
+        navigation=navigation,
+        task_page_navigator=task_page,
+        extra_steps=lambda _: (
+            StepDefinition(
+                "领取看视频奖励",
+                "领取已达标新人看视频奖励",
+                pending_watch_reward.run,
+                recovery=navigation.recover_home,
+                task_scope=TaskScope.FULL_ONLY,
+            ),
+        ),
+    )

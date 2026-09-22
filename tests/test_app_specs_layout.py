@@ -363,6 +363,16 @@ class AppSpecLayoutTest(unittest.TestCase):
             {locator.strategy_id for locator in spec.navigation.task_entry.locators},
         )
 
+    def test_qutoutiao_claims_only_the_ready_home_reward(self):
+        spec = qutoutiao_spec()
+
+        self.assertIsNotNone(spec.duration_reward)
+        self.assertEqual("趣头条首页金币领取", spec.duration_reward.reward_target.target_id)
+        self.assertIsNone(spec.duration_reward.ad_target)
+        plugin = create_qutoutiao_plugin()
+        reward_task = plugin.workflow.tasks.duration_reward.__self__
+        self.assertEqual("QutoutiaoHomeRewardTask", type(reward_task).__name__)
+
     def test_kuaishou_supports_video_streak_check_in_result(self):
         spec = kuaishou_spec()
 
@@ -400,6 +410,7 @@ class AppSpecLayoutTest(unittest.TestCase):
         final_close_targets = {
             target.target_id for target in spec.ad.final_close_targets
         }
+        exit_targets = {target.target_id for target in spec.ad.exit_targets}
 
         self.assertIn("赚钱底栏坐标", task_entry_strategies)
         self.assertIn("新版已签描述", task_marker_strategies)
@@ -414,9 +425,19 @@ class AppSpecLayoutTest(unittest.TestCase):
         self.assertIn("抖音广告应用详情页", completion_targets)
         self.assertIn("抖音广告退出弹窗关闭", exit_prompt_targets)
         self.assertIn("抖音广告坚持退出", final_close_targets)
+        self.assertIn("抖音首页标签", exit_targets)
         self.assertEqual(
             "抖音广告坚持退出",
             spec.ad.exit_prompt_close_targets[0].target_id,
+        )
+        plugin = create_douyin_plugin()
+        context = SimpleNamespace(
+            option=lambda key, default: default,
+            random=SimpleNamespace(random=lambda: 0.0),
+        )
+        self.assertIn(
+            "领取看视频奖励",
+            [step.step_id for step in plugin.build_workflow(context).steps],
         )
 
     def test_registry_rejects_cross_app_target_id_collision(self):

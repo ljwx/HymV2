@@ -14,13 +14,14 @@
   ad_task_count_* 和 ad_* 控制广告轮数及等待，skip_content 可临时跳过内容任务。
 
 每日流程：启动并关闭首页奖励弹窗 -> 签到/浏览文章随机先后；余额记录随机插入整轮流程，
-首次失败时在收尾补一次。趣头条当前没有时段奖励，也不主动点击不稳定的独立广告任务入口。
+首次失败时在收尾补一次。首页右上角金币可领取时顺手领取，不主动点击不稳定的独立广告任务入口。
 
 任务与限制：
 - 签到每天最多完成一次。按当前页面动态匹配“直接签到”或“立即签到”，不是固定步骤链。
 - 点击签到前最多处理 3 个前置奖励广告；命中“已领 / 已连续签到N天 / 明日再来”才确认完成。
 - taskcenter_sign_in_ad_rv 只是兼容旧版的被动完成信号，仅在页面不存在可点击签到分支时使用。
 - 余额每天只成功记录一次，读取任务页顶部数字；失败不写当天完成状态。
+- 首页右上角“领取”只领取直接到账金币并关闭推广弹窗，不继续做支付宝、下载等低收益任务。
 - 随机打开文章，确认详情页后滚动；看到底部、点赞、查看评论都按配置概率执行，不发表评论。
 - 信息流推广可能深链到其他 App；只有仍在趣头条且命中详情标记才计为文章，外部推广直接返回。
 - 签到或导航途中出现的广告会播放后返回；退出失败不阻断文章流程，必要时重启应用。
@@ -42,22 +43,24 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from hym.apps.app_specs.common import FRAME, IMAGE, TEXT, text_target
-from hym.apps.plugin import ComposedAppPlugin, create_daily_plugin
+from hym.apps.plugin import ComposedAppPlugin, create_daily_plugin, create_daily_task_set
 from hym.apps.specs import (
     AdSpec,
     AppSpec,
     BalanceSpec,
     CheckInSpec,
     CheckInStageSpec,
+    DurationRewardSpec,
     NavigationSpec,
     NewsContentSpec,
     PopupDismissSpec,
 )
 from hym.apps.targets import (
     activity_locator,
+    coordinate_locator,
     id_locator,
     layout_locator,
     ocr_locator,
@@ -66,12 +69,13 @@ from hym.apps.targets import (
     target,
     text_locator,
 )
-from hym.core.models import AppIdentity, Rect, UiTreeSource
+from hym.core.models import AppIdentity, Point, Rect, UiTreeSource
 from hym.core.pages import ObservationProfile, PageSpec
 from hym.core.targets import LocatorKind
 from hym.runtime.ads import AdStateMachine
 from hym.runtime.context import AppContext
 from hym.runtime.navigation import NavigationController
+from hym.runtime.workflow import StepOutcome
 
 
 def qutoutiao_spec() -> AppSpec:
@@ -247,7 +251,34 @@ def qutoutiao_spec() -> AppSpec:
             )
         ),
         ad=ad,
-        duration_reward=None,
+        duration_reward=DurationRewardSpec(
+            reward_target=target(
+                "趣头条首页金币领取",
+                id_locator("首页金币领取容器ID", prefix + "fl_treasurebox"),
+                text_locator(
+                    "首页金币领取文本",
+                    "领取",
+                    region=Rect(0.78, 0.05, 1.0, 0.13),
+                    priority=21,
+                ),
+            ),
+            success_target=target(
+                "趣头条首页金币到账",
+                text_locator("金币奖励弹窗标题", "恭喜获得金币奖励", contains=True),
+                ocr_locator(
+                    "金币奖励弹窗标题OCR",
+                    "恭喜获得金币奖励",
+                    mode="contains",
+                    region=Rect(0.12, 0.25, 0.88, 0.52),
+                    confidence=0.40,
+                ),
+            ),
+            close_target=target(
+                "趣头条金币奖励弹窗关闭",
+                coordinate_locator("金币奖励弹窗关闭坐标", Point(0.845, 0.29)),
+            ),
+            result_wait_seconds=2.0,
+        ),
 
         # 新文章卡片 ID 追加到 feed_item；新详情特征追加到 detail_marker
         # 随机选文章；只有命中详情标记才计为完成一次浏览
@@ -344,13 +375,44 @@ class QutoutiaoTaskPageNavigator:
         return False
 
 
+@dataclass(frozen=True, slots=True)
+class QutoutiaoHomeRewardTask:
+    """只领取首页已就绪金币，不继续弹窗中的跨应用推广。"""
+
+    spec: AppSpec
+    navigation: NavigationController
+
+    def run(self, context: AppContext) -> StepOutcome:
+        reward = self.spec.duration_reward
+        if reward is None or not self.navigation.go_home(context, select_tab=True):
+            return StepOutcome.skipped("领取首页金币时无法进入首页")
+        if not context.actions.tap_target(reward.reward_target, timeout=1.5):
+            return StepOutcome.skipped("首页金币尚未到可领取状态")
+        context.timing.wait(reward.result_wait_seconds)
+        if context.actions.resolve(reward.success_target, include_screenshot=True).target is None:
+            return StepOutcome.failure("点击首页金币后没有确认奖励到账")
+        if reward.close_target is not None:
+            context.actions.tap_target(reward.close_target, timeout=1.0)
+        return StepOutcome.success("首页直接金币领取完成")
+
+
 def create_plugin() -> ComposedAppPlugin:
     """趣头条组合新闻任务与专用任务页导航。"""
 
     spec = qutoutiao_spec()
     navigation = NavigationController(spec)
+    task_page = QutoutiaoTaskPageNavigator(spec, navigation)
+    tasks = create_daily_task_set(
+        spec,
+        navigation=navigation,
+        task_page_navigator=task_page,
+    )
+    tasks = replace(
+        tasks,
+        duration_reward=QutoutiaoHomeRewardTask(spec, navigation).run,
+    )
     return create_daily_plugin(
         spec,
         navigation=navigation,
-        task_page_navigator=QutoutiaoTaskPageNavigator(spec, navigation),
+        tasks=tasks,
     )
