@@ -61,6 +61,7 @@ from hym.apps.specs import (
 )
 from hym.apps.targets import (
     activity_locator,
+    coordinate_locator,
     desc_locator,
     id_locator,
     image_locator,
@@ -71,7 +72,7 @@ from hym.apps.targets import (
     target,
     text_locator,
 )
-from hym.core.models import AppIdentity, Rect, UiTreeSource
+from hym.core.models import AppIdentity, Point, Rect, UiTreeSource
 from hym.core.pages import ObservationProfile, PageSpec
 
 
@@ -99,6 +100,7 @@ def douyin_spec() -> AppSpec:
         desc_locator("福袋描述", "福袋"),
         image_locator("任务标签图片", "douyin/main_task_tab.png"),
         layout_locator("福袋结构", FRAME, position=(0.5, 0.9438), size=(0.2033, 0.0730)),
+        coordinate_locator("赚钱底栏坐标", Point(0.50, 0.94), priority=19),
         ocr_locator(
             "赚钱入口OCR",
             "赚钱",
@@ -119,6 +121,7 @@ def douyin_spec() -> AppSpec:
             region=Rect(0.05, 0.15, 0.95, 0.75),
         ),
         regex_locator("已签到描述", r"已签到[1-9]\d*天", priority=21),
+        regex_locator("新版已签描述", r"已签[1-9]\d*天", priority=22),
         ocr_locator(
             "赚钱任务标题OCR",
             "赚钱任务",
@@ -261,7 +264,7 @@ def douyin_spec() -> AppSpec:
         check_in=CheckInSpec(
             stages=(
                 CheckInStageSpec(
-                    "打开签到面板",
+                    "打开钱包签到页",
                     (
                         target(
                             "抖音去签到",
@@ -273,38 +276,47 @@ def douyin_spec() -> AppSpec:
                                 region=Rect(0.70, 0.50, 0.98, 0.75),
                                 confidence=0.25,
                             ),
-                        ),
-                    ),
-                    commit_action=False,
-                ),
-                CheckInStageSpec(
-                    "打开旧版签到进度",
-                    (
-                        target(
-                            "抖音签到进度",
-                            desc_locator("进度条动作描述", "进度条"),
-                            layout_locator(
-                                "进度条结构",
-                                GROUP,
-                                position=(0.5, 0.4307),
-                                size=(0.675, 0.0097),
+                            text_locator("新人签到去查看文本", "去查看", priority=22),
+                            ocr_locator(
+                                "新人签到去查看OCR",
+                                "去查看",
+                                mode="exact",
+                                region=Rect(0.70, 0.50, 0.98, 0.75),
+                                confidence=0.35,
                             ),
                         ),
                     ),
-                    state_markers=(target("抖音旧版进度状态", desc_locator("进度条描述", "进度条")),),
+                    state_markers=(
+                        target(
+                            "抖音新人签到任务",
+                            text_locator("新人签到领金币文本", "新人签到领金币"),
+                            ocr_locator(
+                                "新人签到领金币OCR",
+                                "新人签到领金币",
+                                mode="exact",
+                                region=Rect(0.05, 0.48, 0.65, 0.68),
+                                confidence=0.45,
+                            ),
+                        ),
+                    ),
                     commit_action=False,
+                    wait_seconds=5.0,
                 ),
                 CheckInStageSpec(
-                    "确认领取签到奖励",
+                    "领取今日签到金币",
                     (
                         target(
-                            "抖音确认签到",
-                            desc_locator("主动签到描述", "主动签到"),
+                            "抖音钱包今日领取",
+                            text_locator(
+                                "钱包今日领取文本",
+                                "领取",
+                                region=Rect(0.62, 0.22, 0.96, 0.35),
+                            ),
                             ocr_locator(
-                                "立即签到OCR",
-                                "立即签到领",
-                                mode="contains",
-                                region=Rect(0.15, 0.75, 0.90, 0.95),
+                                "钱包今日领取OCR",
+                                "领取",
+                                mode="exact",
+                                region=Rect(0.62, 0.22, 0.96, 0.35),
                                 confidence=0.45,
                             ),
                         ),
@@ -314,14 +326,31 @@ def douyin_spec() -> AppSpec:
             success_targets=(
                 target(
                     "抖音签到成功",
-                    regex_locator("已签到天数", r"已签到[1-9]\d*天"),
-                    desc_locator("旧版签到提醒描述", "打开签到提醒按钮", priority=21),
+                    text_locator(
+                        "钱包今日已领文本",
+                        "今日已领",
+                        region=Rect(0.62, 0.22, 0.96, 0.35),
+                    ),
                     ocr_locator(
-                        "新人签到完成OCR",
-                        "明天领",
-                        mode="contains",
-                        region=Rect(0.15, 0.55, 0.85, 0.85),
+                        "钱包今日已领OCR",
+                        "今日已领",
+                        mode="exact",
+                        region=Rect(0.62, 0.22, 0.96, 0.35),
                         confidence=0.45,
+                    ),
+                    ocr_locator(
+                        "钱包明日再领OCR",
+                        "明日再领",
+                        mode="exact",
+                        region=Rect(0.05, 0.22, 0.62, 0.35),
+                        confidence=0.45,
+                    ),
+                    ocr_locator(
+                        "新人签到明天领OCR",
+                        "明天领",
+                        mode="exact",
+                        region=Rect(0.30, 0.58, 0.62, 0.78),
+                        confidence=0.35,
                     ),
                     required=True,
                 ),

@@ -10,7 +10,7 @@ from hym.core.models import AppIdentity, ArtifactRef, DeviceDescriptor
 
 
 class DurableHttpEventSinkTest(unittest.TestCase):
-    def test_cycle_finish_uploads_batch_and_removes_queue(self):
+    def test_progress_event_uploads_immediately_and_removes_queue(self):
         requests = []
 
         def send(method, url, headers, body):
@@ -21,13 +21,10 @@ class DurableHttpEventSinkTest(unittest.TestCase):
             queue = Path(directory) / "queue.jsonl"
             sink = self._sink(queue, send)
             sink.emit(self._event("event-1", "step.finished"))
-            self.assertTrue(queue.exists())
-
-            sink.emit(self._event("event-2", "runtime.cycle.finished", app=False))
 
             self.assertFalse(queue.exists())
             payload = json.loads(requests[0][3])
-            self.assertEqual(["event-1", "event-2"], [item["event_id"] for item in payload["events"]])
+            self.assertEqual(["event-1"], [item["event_id"] for item in payload["events"]])
             self.assertEqual("device-1", payload["device"]["device_id"])
             self.assertEqual("抖音极速版", payload["apps"][0]["display_name"])
             self.assertEqual(["check_in"], payload["apps"][0]["capabilities"])
@@ -54,7 +51,7 @@ class DurableHttpEventSinkTest(unittest.TestCase):
             self.assertFalse(queue.exists())
             self.assertEqual(2, attempts)
 
-    def test_progress_events_do_not_upload_during_device_operations(self):
+    def test_failed_progress_event_uses_retry_backoff(self):
         attempts = 0
 
         def fail(method, url, headers, body):
@@ -68,7 +65,7 @@ class DurableHttpEventSinkTest(unittest.TestCase):
             for index in range(12):
                 sink.emit(self._event(f"event-{index}", "step.progress"))
 
-            self.assertEqual(0, attempts)
+            self.assertEqual(1, attempts)
             self.assertEqual(12, len(queue.read_text(encoding="utf-8").splitlines()))
 
     def test_events_before_cycle_are_local_only(self):

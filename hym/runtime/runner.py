@@ -277,6 +277,38 @@ class DeviceWorker:
             "开始新一轮设备任务",
             status="started",
         )
+        unlock_result = self.session.unlock()
+        if not unlock_result.succeeded:
+            message = unlock_result.message or "未知原因"
+            self._emit_worker_event(
+                trace_id,
+                "runtime.cycle.prepare.failed",
+                "轮次准备失败",
+                f"设备解锁失败，取消本轮任务: {message}",
+                level=EventLevel.ERROR,
+                status="failed",
+            )
+            self._emit_worker_event(
+                trace_id,
+                "runtime.cycle.finished",
+                "执行轮次结束",
+                "本轮设备任务未开始，设备解锁失败",
+                level=EventLevel.ERROR,
+                status="failed",
+                data={
+                    "duration_ms": max(0, int((self.clock.now() - cycle_started).total_seconds() * 1000)),
+                    "app_succeeded": 0,
+                    "issue_count": 1,
+                },
+            )
+            return "failed"
+        self._emit_worker_event(
+            trace_id,
+            "runtime.cycle.prepare.finished",
+            "轮次准备完成",
+            "设备已解锁，准备执行应用任务",
+            status="success",
+        )
         executor = WorkflowExecutor()
         interruption_policy = InterruptionPolicy(
             self.settings.interruptions,
@@ -468,6 +500,7 @@ class DeviceWorker:
             request = None
             if (
                 result is not None
+                and not sequential
                 and definition.allow_interruption_after
                 and bool(context.option("allow_interruptions", True))
             ):

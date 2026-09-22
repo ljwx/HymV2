@@ -240,14 +240,19 @@ class RuntimeStateTest(unittest.TestCase):
         context, _ = create_actions(StubSession())
         spec = douyin_spec()
         task = CheckInTask(spec, lambda _: True)
-        open_stage, _, confirm_stage = spec.check_in.stages
+        open_stage, confirm_stage = spec.check_in.stages
         success = spec.check_in.success_targets[0]
 
         class MultiStageActions:
             def __init__(self):
                 self.states = [
-                    {open_stage.action_targets[0].target_id},
-                    {confirm_stage.action_targets[0].target_id},
+                    {
+                        open_stage.state_markers[0].target_id,
+                        open_stage.action_targets[0].target_id,
+                    },
+                    {
+                        confirm_stage.action_targets[0].target_id,
+                    },
                     {success.target_id},
                 ]
                 self.index = 0

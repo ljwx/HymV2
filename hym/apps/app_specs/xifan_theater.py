@@ -82,6 +82,7 @@ def xifan_theater_spec() -> AppSpec:
         id_locator("福利挂件文字ID", prefix + "welfare_pendant_bottom_text"),
         text_locator("点击领取文本", "点击领取", priority=20),
         id_locator("福利挂件根节点ID", prefix + "float_root", priority=21),
+        coordinate_locator("福利悬浮挂件坐标", Point(0.855, 0.40), priority=22),
         required=True,
     )
     task_marker = target(
@@ -89,6 +90,8 @@ def xifan_theater_spec() -> AppSpec:
         id_locator("福利页根节点ID", prefix + "welfare_root"),
         text_locator("福利中心标题", "福利中心", priority=20),
         text_locator("金币凌晨兑现文本", "金币(凌晨自动兑现)", priority=21),
+        text_locator("喜番金币余额标题", "金币:", contains=True, priority=22),
+        text_locator("每日看剧赚钱标题", "每日看剧赚钱", priority=23),
         required=True,
     )
 
@@ -126,7 +129,7 @@ def xifan_theater_spec() -> AppSpec:
                             text_locator(
                                 "可领取文本",
                                 "可领取",
-                                region=Rect(0.05, 0.65, 0.25, 0.95),
+                                region=Rect(0.25, 0.10, 0.75, 0.30),
                             ),
                         ),
                     ),

@@ -269,7 +269,20 @@ class AppSpecLayoutTest(unittest.TestCase):
         action = xifan_theater_spec().check_in.stages[0].action_targets[0]
 
         self.assertEqual("可领取", action.locators[0].query)
-        self.assertLess(action.locators[0].region.right, 0.5)
+        self.assertGreater(action.locators[0].region.left, 0.2)
+        self.assertLess(action.locators[0].region.top, 0.3)
+
+    def test_xifan_supports_current_welfare_pendant_and_check_in_card(self):
+        spec = xifan_theater_spec()
+
+        self.assertIn(
+            "福利悬浮挂件坐标",
+            {locator.strategy_id for locator in spec.navigation.task_entry.locators},
+        )
+        self.assertIn(
+            "每日看剧赚钱标题",
+            {locator.strategy_id for locator in spec.navigation.task_marker.locators},
+        )
 
     def test_kuaishou_home_rejects_pages_that_only_keep_bottom_bar(self):
         spec = kuaishou_spec()
@@ -307,16 +320,21 @@ class AppSpecLayoutTest(unittest.TestCase):
                 for locator in spec.check_in.success_targets[0].locators
             },
         )
-        self.assertEqual("番茄小说签到翻倍视频", spec.check_in.post_ad_target.target_id)
+        self.assertEqual("观看视频完成签到", spec.check_in.stages[1].stage_id)
         self.assertIn(
-            "签到翻倍视频OCR",
-            {locator.strategy_id for locator in spec.check_in.post_ad_target.locators},
+            "看视频签到OCR",
+            {
+                locator.strategy_id
+                for locator in spec.check_in.stages[1].action_targets[0].locators
+            },
         )
         self.assertIn(
             "广告领取成功OCR",
             {locator.strategy_id for locator in spec.ad.completion_markers[0].locators},
         )
         self.assertEqual(50.0, spec.ad.completion_wait_seconds)
+        self.assertEqual("番茄小说激励广告Activity", spec.ad.start_markers[0].target_id)
+        self.assertEqual("番茄小说继续领取广告奖励", spec.ad.exit_prompt_continue_targets[0].target_id)
 
     def test_fanqie_novel_drains_canvas_popups_before_check_in(self):
         plugin = create_fanqie_novel_plugin()
@@ -328,6 +346,13 @@ class AppSpecLayoutTest(unittest.TestCase):
         self.assertIn(
             "番茄小说跳一跳活动弹窗",
             {popup.marker.target_id for popup in task_page.popups},
+        )
+        self.assertIn(
+            "领取任务页宝箱",
+            [step.step_id for step in plugin.build_workflow(SimpleNamespace(
+                option=lambda key, default: default,
+                random=SimpleNamespace(random=lambda: 0.0),
+            )).steps],
         )
 
     def test_kuaishou_task_entry_has_visual_fallback(self):
@@ -376,9 +401,13 @@ class AppSpecLayoutTest(unittest.TestCase):
             target.target_id for target in spec.ad.final_close_targets
         }
 
+        self.assertIn("赚钱底栏坐标", task_entry_strategies)
+        self.assertIn("新版已签描述", task_marker_strategies)
+        self.assertIn("钱包今日已领文本", sign_in_strategies)
         self.assertIn("赚钱入口OCR", task_entry_strategies)
         self.assertIn("新版任务内容描述", task_marker_strategies)
-        self.assertIn("新人签到完成OCR", sign_in_strategies)
+        self.assertIn("钱包明日再领OCR", sign_in_strategies)
+        self.assertIn("新人签到明天领OCR", sign_in_strategies)
         self.assertIn("当前宝箱领取描述", reward_strategies)
         self.assertIn("广告去观看OCR", ad_entry_strategies)
         self.assertIn("抖音广告落地页", completion_targets)

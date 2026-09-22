@@ -182,15 +182,15 @@ class AirtestPocoDeviceAdapterTest(unittest.TestCase):
         self.assertEqual("BGR", observation.screenshot.pixel_format)
         self.assertEqual(10, observation.screenshot.width)
 
-    def test_required_ui_tree_failure_is_not_reported_as_success(self):
+    def test_application_tree_failure_falls_back_to_system_tree(self):
         self.manager.poco = BrokenPoco()
 
         result = self.adapter.observe(ObservationRequest(include_ui_tree=True))
 
-        self.assertEqual(ActionStatus.FAILED, result.status)
-        self.assertFalse(result.succeeded)
-        self.assertFalse(result.retryable)
-        self.assertIn("UI 树获取失败", result.message)
+        self.assertTrue(result.succeeded)
+        self.assertIn("任务中心", [node.text for node in result.observation.ui_nodes])
+        self.assertEqual("system", result.observation.metadata["ui_tree_source"])
+        self.assertIn("已回退系统树", result.observation.metadata["warnings"][0])
 
     def test_poco_service_activity_falls_back_to_real_foreground_app(self):
         self.manager.dev.activity_output = (

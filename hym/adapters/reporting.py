@@ -55,11 +55,8 @@ class DurableHttpEventSink:
                 file.write(payload)
                 file.write("\n")
                 file.flush()
-            # 任务执行中只追加本地队列，避免网络请求打断操作节奏。
-            if (
-                event.event_type == "runtime.cycle.finished"
-                and time.monotonic() >= self._next_retry_at
-            ):
+            # 每个运行事件都尽快推送，KMP 可实时显示过程；失败时仍由本地队列兜底。
+            if time.monotonic() >= self._next_retry_at:
                 try:
                     self._flush()
                     self._last_error = ""

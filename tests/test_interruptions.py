@@ -48,6 +48,9 @@ class StubActions:
 class StubSession:
     descriptor = DeviceDescriptor("device-1")
 
+    def unlock(self):
+        return ActionResult.success("unlock")
+
 
 class StubDiagnostics:
     def capture(self, name, observation=None, metadata=None):
@@ -224,6 +227,46 @@ class CycleCleanupTest(unittest.TestCase):
 
 
 class DeviceWorkerSchedulingTest(unittest.TestCase):
+    def test_cycle_unlocks_device_before_running_apps(self):
+        operations = []
+        worker = object.__new__(DeviceWorker)
+        worker.clock = FakeClock()
+        worker.random = ScriptedRandom([])
+        worker.settings = SimpleNamespace(interruptions=InterruptionSettings(enabled=False))
+        worker.device_settings = SimpleNamespace(apps=())
+        worker.registry = SimpleNamespace(get=lambda app_id: None)
+        worker.session = SimpleNamespace(
+            unlock=lambda: operations.append("unlock") or ActionResult.success("unlock")
+        )
+        worker._finish_cycle = lambda jobs, trace_id: operations.append("finish") or 0
+        worker._emit_worker_event = lambda *args, **kwargs: None
+
+        status = worker._run_cycle()
+
+        self.assertEqual("success", status)
+        self.assertEqual(["unlock", "finish"], operations)
+
+    def test_cycle_stops_immediately_when_unlock_fails(self):
+        events = []
+        worker = object.__new__(DeviceWorker)
+        worker.clock = FakeClock()
+        worker.random = ScriptedRandom([])
+        worker.settings = SimpleNamespace(interruptions=InterruptionSettings(enabled=False))
+        worker.device_settings = SimpleNamespace(apps=())
+        worker.registry = SimpleNamespace(get=lambda app_id: None)
+        worker.session = SimpleNamespace(
+            unlock=lambda: ActionResult.failure("unlock", "screen stayed locked")
+        )
+        worker._finish_cycle = lambda jobs, trace_id: self.fail("locked cycle must not run cleanup")
+        worker._emit_worker_event = lambda *args, **kwargs: events.append((args, kwargs))
+
+        status = worker._run_cycle()
+
+        self.assertEqual("failed", status)
+        self.assertEqual("runtime.cycle.prepare.failed", events[-2][0][1])
+        self.assertEqual("runtime.cycle.finished", events[-1][0][1])
+        self.assertEqual(1, events[-1][1]["data"]["issue_count"])
+
     def test_worker_switches_apps_and_resumes_original_cursor(self):
         operations = []
         app_settings = (AppRunSettings("a1"), AppRunSettings("a2"))
@@ -262,6 +305,7 @@ class DeviceWorkerSchedulingTest(unittest.TestCase):
         )
         worker.device_settings = SimpleNamespace(apps=app_settings)
         worker.registry = SimpleNamespace(get=plugins.get)
+        worker.session = StubSession()
         worker.clock = clock
         worker.random = random_source
         worker._create_context = (

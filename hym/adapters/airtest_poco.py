@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 import logging
 import re
+import subprocess
+from time import monotonic
 from typing import Any
 from xml.etree import ElementTree
 
@@ -37,6 +39,7 @@ _UI_DUMP_PATH = "/sdcard/hym-window.xml"
 _MEDIA_VOLUME_RANGE = re.compile(r"range\s*\[\s*(\d+)\s*\.\.\s*(\d+)\s*\]", re.IGNORECASE)
 _MEDIA_VOLUME_LEVEL = re.compile(r"volume\s+is\s+(\d+)", re.IGNORECASE)
 _MEDIA_PLAYBACK_STATE = re.compile(r"state=PlaybackState\s*\{state=(\d+)")
+_POCO_TREE_RETRY_COOLDOWN_SECONDS = 60.0
 
 
 def _read_media_volume(device: Any) -> tuple[int, int, int]:
@@ -89,6 +92,7 @@ class AirtestPocoDeviceAdapter:
         self._manager = manager
         self._last_activity = ActivityInfo()
         self._screen_off_timeout: str | None = None
+        self._poco_tree_unavailable_until = 0.0
 
     @property
     def descriptor(self) -> DeviceDescriptor:
@@ -271,17 +275,35 @@ class AirtestPocoDeviceAdapter:
 
             # 一轮观察只采集一次 UI 树和截图，后续定位器共享结果。
             if request.include_ui_tree:
+                actual_tree_source = request.ui_tree_source
                 try:
                     if request.ui_tree_source is UiTreeSource.SYSTEM:
                         ui_nodes = tuple(self._dump_accessibility_tree())
+                    elif monotonic() < self._poco_tree_unavailable_until:
+                        ui_nodes = tuple(self._dump_accessibility_tree())
+                        actual_tree_source = UiTreeSource.SYSTEM
+                        warnings.append("应用 UI 树暂不可用，使用系统 UI 树")
                     else:
                         hierarchy = self._manager.poco.dump()
                         ui_nodes = tuple(_flatten_hierarchy(hierarchy))
                 except Exception as error:
-                    return ObservationResult(
-                        ActionStatus.FAILED,
-                        message=f"UI 树获取失败: {error}",
+                    if request.ui_tree_source is UiTreeSource.SYSTEM:
+                        return ObservationResult(
+                            ActionStatus.FAILED,
+                            message=f"UI 树获取失败: {error}",
+                        )
+                    self._poco_tree_unavailable_until = (
+                        monotonic() + _POCO_TREE_RETRY_COOLDOWN_SECONDS
                     )
+                    try:
+                        ui_nodes = tuple(self._dump_accessibility_tree())
+                        actual_tree_source = UiTreeSource.SYSTEM
+                        warnings.append(f"应用 UI 树不可用，已回退系统树: {error}")
+                    except Exception as fallback_error:
+                        return ObservationResult(
+                            ActionStatus.FAILED,
+                            message=f"UI 树获取失败: {error}; 系统树回退失败: {fallback_error}",
+                        )
                 if not ui_nodes:
                     return ObservationResult(ActionStatus.FAILED, message="UI 树为空")
 
@@ -299,7 +321,7 @@ class AirtestPocoDeviceAdapter:
                 screenshot=screenshot,
                 metadata={
                     "warnings": warnings,
-                    "ui_tree_source": request.ui_tree_source.value,
+                    "ui_tree_source": actual_tree_source.value if request.include_ui_tree else request.ui_tree_source.value,
                 },
             )
             return ObservationResult(ActionStatus.SUCCESS, observation=observation)
@@ -347,8 +369,34 @@ class AirtestPocoDeviceAdapter:
         if not callable(shell):
             raise RuntimeError("当前设备不支持原生 UI 树")
         command = f"uiautomator dump {_UI_DUMP_PATH} >/dev/null && cat {_UI_DUMP_PATH}"
-        raw = shell(command)
-        return _flatten_accessibility_hierarchy(raw, self._manager.get_screen_size())
+        try:
+            raw = shell(command)
+            nodes = _flatten_accessibility_hierarchy(raw, self._manager.get_screen_size())
+            if nodes:
+                return nodes
+            raise RuntimeError("原生 UI 树为空")
+        except Exception as shell_error:
+            # Poco 的 shell 通道在服务重启后可能被系统杀掉；此时 ADB 仍可独立采集树。
+            serial = self.descriptor.connection or self.descriptor.device_id
+            try:
+                completed = subprocess.run(
+                    ["adb", "-s", serial, "shell", command],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                nodes = _flatten_accessibility_hierarchy(
+                    completed.stdout,
+                    self._manager.get_screen_size(),
+                )
+                if nodes:
+                    return nodes
+                raise RuntimeError("ADB 原生 UI 树为空")
+            except Exception as adb_error:
+                raise RuntimeError(
+                    f"设备通道失败: {shell_error}; ADB 回退失败: {adb_error}"
+                ) from adb_error
 
 
 def _parse_resumed_activity(raw: Any) -> ActivityInfo | None:

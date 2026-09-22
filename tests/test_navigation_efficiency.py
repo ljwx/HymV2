@@ -533,10 +533,10 @@ class NavigationEfficiencyTest(unittest.TestCase):
         self.assertEqual(2, go_task_page.call_count)
 
     def test_douyin_sign_in_ocr_accepts_observed_confidence(self):
-        target_spec = douyin_spec().check_in.stages[2].action_targets[0]
+        target_spec = douyin_spec().check_in.stages[1].action_targets[0]
         ocr = next(locator for locator in target_spec.locators if locator.kind is LocatorKind.OCR_TEXT)
 
-        self.assertEqual("立即签到领", ocr.query)
+        self.assertEqual("领取", ocr.query)
         self.assertEqual(0.45, ocr.min_confidence)
 
     def test_douyin_duration_reward_accepts_observed_popup_title(self):
