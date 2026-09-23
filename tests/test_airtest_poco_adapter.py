@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 from hym.adapters.airtest_poco import AirtestPocoDeviceAdapter
 from hym.core.models import (
@@ -85,6 +86,16 @@ selected="false" bounds="[100,200][900,400]" /></hierarchy>"""
 
 
 class StubPoco:
+    class Agent:
+        def __init__(self):
+            self.stopped = False
+
+        def stop_running(self):
+            self.stopped = True
+
+    def __init__(self):
+        self.agent = self.Agent()
+
     def dump(self):
         return {
             "name": "root",
@@ -252,10 +263,28 @@ class AirtestPocoDeviceAdapterTest(unittest.TestCase):
         self.assertIn(("shell", "settings put system screen_brightness 102"), self.manager.dev.calls)
 
     def test_disconnect_keeps_adb_transport_connected(self):
+        agent = self.manager.poco.agent
+
         result = self.adapter.disconnect()
 
         self.assertTrue(result.succeeded)
+        self.assertTrue(agent.stopped)
         self.assertNotIn(("disconnect",), self.manager.dev.calls)
+
+    def test_ui_tree_failure_is_retryable_so_session_can_reconnect(self):
+        self.manager.poco = BrokenPoco()
+
+        def fail_tree(command):
+            if command.startswith("uiautomator dump"):
+                raise RuntimeError("系统树失败")
+            return StubDev.shell(self.manager.dev, command)
+
+        self.manager.dev.shell = fail_tree
+        with patch("hym.adapters.airtest_poco.subprocess.run", side_effect=RuntimeError("ADB树失败")):
+            result = self.adapter.observe(ObservationRequest(include_ui_tree=True))
+
+        self.assertFalse(result.succeeded)
+        self.assertTrue(result.retryable)
 
     def test_connect_keeps_screen_awake_and_disconnect_restores_timeout(self):
         connected = self.adapter.connect()

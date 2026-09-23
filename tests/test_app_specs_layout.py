@@ -2,6 +2,7 @@ import importlib
 import unittest
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 from hym.apps import catalog
 from hym.apps.app_specs import (
@@ -18,15 +19,30 @@ from hym.apps.app_specs import (
     ximalaya_spec,
 )
 from hym.apps.app_specs.baidu_lite import create_plugin as create_baidu_lite_plugin
-from hym.apps.app_specs.douyin import create_plugin as create_douyin_plugin
-from hym.apps.app_specs.fanqie_audio import create_plugin as create_fanqie_audio_plugin
-from hym.apps.app_specs.fanqie_novel import create_plugin as create_fanqie_novel_plugin
+from hym.apps.app_specs.douyin import (
+    DouyinPendingWatchRewardTask,
+    create_plugin as create_douyin_plugin,
+)
+from hym.apps.app_specs.fanqie_audio import (
+    FanqieAudioTaskPageNavigator,
+    create_plugin as create_fanqie_audio_plugin,
+)
+from hym.apps.app_specs.fanqie_novel import (
+    FanqieNovelChestRewardTask,
+    create_plugin as create_fanqie_novel_plugin,
+)
 from hym.apps.app_specs.hema_theater import create_plugin as create_hema_theater_plugin
 from hym.apps.app_specs.kuaishou import create_plugin as create_kuaishou_plugin
-from hym.apps.app_specs.qutoutiao import create_plugin as create_qutoutiao_plugin
+from hym.apps.app_specs.qutoutiao import (
+    QutoutiaoHomeRewardTask,
+    create_plugin as create_qutoutiao_plugin,
+)
 from hym.apps.app_specs.toutiao_lite import create_plugin as create_toutiao_lite_plugin
 from hym.apps.app_specs.wukong_browser import create_plugin as create_wukong_browser_plugin
-from hym.apps.app_specs.xifan_theater import create_plugin as create_xifan_theater_plugin
+from hym.apps.app_specs.xifan_theater import (
+    XifanDirectRewardTask,
+    create_plugin as create_xifan_theater_plugin,
+)
 from hym.apps.app_specs.ximalaya import create_plugin as create_ximalaya_plugin
 from hym.apps.plugin import (
     ComposedAppPlugin,
@@ -35,7 +51,7 @@ from hym.apps.plugin import (
     create_daily_task_set,
 )
 from hym.apps.registry import AppRegistry, create_default_registry
-from hym.core.models import ActionResult, AppIdentity
+from hym.core.models import ActionResult, AppIdentity, WorkflowStatus
 from hym.runtime.navigation import NavigationController
 from hym.runtime.workflow import StepDefinition, StepOutcome, WorkflowDefinition
 
@@ -206,6 +222,88 @@ class AppSpecLayoutTest(unittest.TestCase):
         self.assertEqual("更新提现信息", steps[-2].step_id)
         self.assertEqual("停止应用", steps[-1].step_id)
 
+    def test_fanqie_audio_uses_limited_bonus_task_page_navigator(self):
+        plugin = create_fanqie_audio_plugin()
+        task_page = plugin.workflow.tasks.check_in.__self__.go_task_page
+
+        self.assertIsInstance(task_page, FanqieAudioTaskPageNavigator)
+        self.assertTrue(task_page.base.check_after_entry)
+        self.assertNotIn(
+            "恭喜获得文本",
+            {
+                locator.strategy_id
+                for popup in task_page.base.popups
+                for locator in (() if popup.marker is None else popup.marker.locators)
+            },
+        )
+
+    def test_toutiao_claims_direct_sign_in_before_accepting_task_page(self):
+        spec = toutiao_lite_spec()
+        plugin = create_toutiao_lite_plugin()
+        check_in_task = plugin.workflow.tasks.check_in.__self__
+        task_page = check_in_task.go_task_page
+
+        self.assertIsNotNone(spec.check_in)
+        self.assertTrue(task_page.check_after_entry)
+        self.assertIn(
+            "头条极速版七天签到弹窗",
+            {popup.marker.target_id for popup in task_page.popups},
+        )
+        self.assertEqual(
+            "头条极速版签到直接领取",
+            task_page.popups[0].close_target.target_id,
+        )
+
+    def test_baidu_direct_sign_in_is_a_confirmed_check_in_stage(self):
+        spec = baidu_lite_spec()
+        plugin = create_baidu_lite_plugin()
+        task_page = plugin.workflow.tasks.check_in.__self__.go_task_page.task_page
+
+        self.assertIn(
+            "直接领取签到奖励",
+            {stage.stage_id for stage in spec.check_in.stages},
+        )
+        self.assertNotIn(
+            "今日签到奖励文本",
+            {
+                locator.strategy_id
+                for target in spec.check_in.success_targets
+                for locator in target.locators
+            },
+        )
+        self.assertNotIn(
+            "百度极速版签到奖励弹窗",
+            {popup.marker.target_id for popup in task_page.popups},
+        )
+        self.assertIn(
+            "百度极速版连续打卡挑战弹窗",
+            {popup.marker.target_id for popup in task_page.popups},
+        )
+
+    def test_xifan_direct_rewards_respect_per_round_claim_limit(self):
+        actions = SimpleNamespace(
+            tap_target=MagicMock(return_value=True),
+            press=MagicMock(return_value=True),
+            swipe_up=MagicMock(return_value=True),
+        )
+        context = SimpleNamespace(
+            actions=actions,
+            timing=SimpleNamespace(operation_delay=lambda: None),
+            sample_count=MagicMock(return_value=1),
+        )
+
+        outcome = XifanDirectRewardTask(SimpleNamespace()).run(context)
+
+        self.assertEqual(WorkflowStatus.SUCCESS, outcome.status)
+        self.assertEqual(1, actions.tap_target.call_count)
+        context.sample_count.assert_called_once_with(
+            "direct_reward_claim_count",
+            1,
+            2,
+            default_center=1.4,
+            default_stddev=0.3,
+        )
+
     def test_wukong_task_entry_uses_bottom_bar_instead_of_video_overlay(self):
         navigation = wukong_browser_spec().navigation
         home_strategies = {item.strategy_id for item in navigation.home_tab.locators}
@@ -224,7 +322,7 @@ class AppSpecLayoutTest(unittest.TestCase):
         self.assertFalse(navigation.select_home_tab_before_task)
         self.assertEqual("baidu_lite.main", navigation.home_page.page_id)
         self.assertEqual(
-            ("打开签到面板", "领取今日奖励"),
+            ("打开签到面板", "领取今日奖励", "直接领取签到奖励"),
             tuple(stage.stage_id for stage in spec.check_in.stages),
         )
         self.assertFalse(spec.check_in.stages[0].commit_action)
@@ -283,6 +381,11 @@ class AppSpecLayoutTest(unittest.TestCase):
             "每日看剧赚钱标题",
             {locator.strategy_id for locator in spec.navigation.task_marker.locators},
         )
+        self.assertIn(
+            "福利中心标题OCR",
+            {locator.strategy_id for locator in spec.navigation.task_marker.locators},
+        )
+        self.assertEqual((), spec.navigation.task_page.activity_patterns)
 
     def test_kuaishou_home_rejects_pages_that_only_keep_bottom_bar(self):
         spec = kuaishou_spec()
@@ -369,9 +472,35 @@ class AppSpecLayoutTest(unittest.TestCase):
         self.assertIsNotNone(spec.duration_reward)
         self.assertEqual("趣头条首页金币领取", spec.duration_reward.reward_target.target_id)
         self.assertIsNone(spec.duration_reward.ad_target)
+        self.assertEqual(1, spec.check_in.pre_ad_attempts)
+        self.assertIn(
+            "趣头条放弃奖励确认",
+            {target.target_id for target in spec.ad.exit_prompt_markers},
+        )
+        self.assertIn(
+            "趣头条确认放弃奖励",
+            {target.target_id for target in spec.ad.exit_prompt_close_targets},
+        )
         plugin = create_qutoutiao_plugin()
         reward_task = plugin.workflow.tasks.duration_reward.__self__
         self.assertEqual("QutoutiaoHomeRewardTask", type(reward_task).__name__)
+
+    def test_qutoutiao_home_reward_confirms_with_visual_observation(self):
+        actions = SimpleNamespace(
+            tap_target=MagicMock(return_value=True),
+            resolve_many=MagicMock(return_value=(object(), object())),
+        )
+        context = SimpleNamespace(
+            actions=actions,
+            timing=SimpleNamespace(wait=lambda _: None),
+        )
+        navigation = SimpleNamespace(go_home=MagicMock(return_value=True))
+
+        outcome = QutoutiaoHomeRewardTask(qutoutiao_spec(), navigation).run(context)
+
+        self.assertEqual(WorkflowStatus.SUCCESS, outcome.status)
+        actions.resolve_many.assert_called_once()
+        self.assertTrue(actions.resolve_many.call_args.kwargs["include_screenshot"])
 
     def test_kuaishou_supports_video_streak_check_in_result(self):
         spec = kuaishou_spec()
@@ -439,6 +568,41 @@ class AppSpecLayoutTest(unittest.TestCase):
             "领取看视频奖励",
             [step.step_id for step in plugin.build_workflow(context).steps],
         )
+
+    def test_douyin_pending_watch_reward_confirms_with_visual_observation(self):
+        actions = SimpleNamespace(
+            tap_target=MagicMock(return_value=True),
+            resolve_many=MagicMock(return_value=(object(), object())),
+        )
+        context = SimpleNamespace(
+            actions=actions,
+            timing=SimpleNamespace(operation_delay=lambda: None),
+        )
+
+        outcome = DouyinPendingWatchRewardTask(lambda _: True).run(context)
+
+        self.assertEqual(WorkflowStatus.SUCCESS, outcome.status)
+        actions.resolve_many.assert_called_once()
+        self.assertTrue(actions.resolve_many.call_args.kwargs["include_screenshot"])
+
+    def test_fanqie_novel_chest_closes_jump_game_promotion(self):
+        actions = SimpleNamespace(
+            tap_target=MagicMock(side_effect=(True, False, True)),
+            resolve_many=MagicMock(return_value=(object(), object())),
+        )
+        context = SimpleNamespace(
+            actions=actions,
+            timing=SimpleNamespace(operation_delay=lambda: None),
+        )
+
+        outcome = FanqieNovelChestRewardTask(
+            fanqie_novel_spec(),
+            lambda _: True,
+        ).run(context)
+
+        self.assertEqual(WorkflowStatus.SKIPPED, outcome.status)
+        self.assertIn("跳一跳推广", outcome.message)
+        self.assertEqual(3, actions.tap_target.call_count)
 
     def test_registry_rejects_cross_app_target_id_collision(self):
         first_spec = kuaishou_spec()

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Callable
 
 from hym.apps.app_specs.common import TaskPagePopupNavigator, text_target
 from hym.apps.plugin import ComposedAppPlugin, create_daily_plugin
@@ -43,8 +44,9 @@ from hym.apps.targets import (
     text_locator,
 )
 from hym.core.control import TaskScope
-from hym.core.models import AppIdentity, Point, Rect, SystemKey, UiTreeSource
+from hym.core.models import AppIdentity, Point, Rect, SystemKey, UiTreeSource, WorkflowStatus
 from hym.core.pages import ObservationProfile, PageSpec
+from hym.runtime.ads import AdStateMachine
 from hym.runtime.audio import AudioContentTask
 from hym.runtime.context import AppContext
 from hym.runtime.navigation import NavigationController
@@ -337,10 +339,61 @@ class FanqieAudioStopTask:
 
 
 @dataclass(frozen=True, slots=True)
+class FanqieAudioTaskPageNavigator:
+    """领取任务页主动弹出的单广告限时福利，再确认任务页。"""
+
+    spec: AppSpec
+    base: TaskPagePopupNavigator
+
+    def __call__(self, context: AppContext) -> bool:
+        if not self.base(context):
+            return False
+        marker = text_target(
+            "番茄畅听限时福利弹窗",
+            "恭喜获得限时福利",
+            contains=True,
+        )
+        if context.actions.resolve_many((marker,), include_screenshot=True) is None:
+            return True
+        watch = target(
+            "番茄畅听限时福利看视频领取",
+            text_locator("看视频立即领取文本", "看视频立即领取"),
+            ocr_locator(
+                "看视频立即领取OCR",
+                "看视频立即领取",
+                mode="exact",
+                confidence=0.45,
+            ),
+        )
+        if context.actions.tap_target(watch, timeout=2.0):
+            context.timing.operation_delay()
+            if self.spec.ad is not None:
+                outcome = AdStateMachine().run(context, self.spec.ad)
+                if outcome.status in {WorkflowStatus.SUCCESS, WorkflowStatus.PARTIAL}:
+                    context.record_reward(
+                        "fanqie_audio_limited_bonus",
+                        "番茄畅听限时福利广告奖励已领取",
+                        workflow_id="daily",
+                        step_id="领取限时福利",
+                    )
+            return self.base(context)
+
+        context.actions.tap_target(
+            target(
+                "番茄畅听限时福利关闭",
+                coordinate_locator("限时福利底部关闭坐标", Point(0.50, 0.70)),
+            ),
+            timeout=1.0,
+        )
+        context.timing.operation_delay()
+        return self.base(context)
+
+
+@dataclass(frozen=True, slots=True)
 class FanqieAudioClaimTask:
     """领取已经满足条件的听书金币，不触碰提现和新人现金入口。"""
 
-    task_page: TaskPagePopupNavigator
+    task_page: Callable[[AppContext], bool]
 
     def run(self, context: AppContext) -> StepOutcome:
         claim_targets = (
@@ -404,21 +457,23 @@ def create_plugin() -> ComposedAppPlugin:
     claim_popup = PopupDismissSpec(
         marker=target(
             "番茄畅听领取结果弹窗",
-            text_locator("恭喜获得文本", "恭喜获得", contains=True),
             text_locator("领取成功文本", "领取成功", contains=True, priority=21),
-            ocr_locator("恭喜获得OCR", "恭喜获得", confidence=0.45),
+            ocr_locator("领取成功OCR", "领取成功", confidence=0.45),
         ),
         close_target=target(
             "番茄畅听领取结果弹窗关闭",
             text_locator("开心收下文本", "开心收下"),
             text_locator("我知道了文本", "我知道了", priority=21),
-            coordinate_locator("领取结果底部关闭坐标", Point(0.50, 0.80)),
+            coordinate_locator("领取结果底部关闭坐标", Point(0.50, 0.70)),
         ),
     )
-    task_page = TaskPagePopupNavigator(
-        navigation,
-        (task_popup, claim_popup),
-        check_after_entry=True,
+    task_page = FanqieAudioTaskPageNavigator(
+        spec,
+        TaskPagePopupNavigator(
+            navigation,
+            (task_popup, claim_popup),
+            check_after_entry=True,
+        ),
     )
     content = AudioContentTask(
         spec.identity,

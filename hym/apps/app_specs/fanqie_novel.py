@@ -478,6 +478,28 @@ class FanqieNovelChestRewardTask:
             ),
         )
         if not context.actions.tap_target(high_reward, timeout=2.0):
+            jump_game = target(
+                "番茄小说宝箱跳一跳推广",
+                ocr_locator(
+                    "宝箱跳一跳推广OCR",
+                    r"(?:玩跳一跳|跳一跳赢大额金币)",
+                    mode="regex",
+                    region=Rect(0.15, 0.14, 0.85, 0.68),
+                    confidence=0.4,
+                ),
+            )
+            if context.actions.resolve_many(
+                (jump_game,),
+                include_screenshot=True,
+            ) is not None:
+                context.actions.tap_target(
+                    target(
+                        "番茄小说宝箱跳一跳关闭",
+                        coordinate_locator("宝箱跳一跳底部关闭坐标", Point(0.50, 0.80)),
+                    ),
+                    timeout=1.0,
+                )
+                return StepOutcome.skipped("宝箱打开的是跳一跳推广，已关闭并跳过")
             return StepOutcome.failure("宝箱弹窗没有找到视频高奖励选项")
         context.timing.operation_delay()
         assert self.spec.ad is not None

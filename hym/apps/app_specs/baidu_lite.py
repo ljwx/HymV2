@@ -222,11 +222,32 @@ def baidu_lite_spec() -> AppSpec:
                         ),
                     ),
                 ),
+                CheckInStageSpec(
+                    "直接领取签到奖励",
+                    (
+                        target(
+                            "百度极速版签到奖励直接领取",
+                            text_locator("直接领取文本", "直接领取"),
+                            ocr_locator(
+                                "直接领取OCR",
+                                "直接领取",
+                                mode="exact",
+                                confidence=0.45,
+                            ),
+                        ),
+                    ),
+                    state_markers=(
+                        target(
+                            "百度极速版签到奖励弹窗",
+                            text_locator("今日签到奖励文本", "今日签到+", contains=True),
+                            ocr_locator("今日签到奖励OCR", "今日签到+", confidence=0.45),
+                        ),
+                    ),
+                ),
             ),
             success_targets=(
                 target(
                     "百度极速版签到成功",
-                    text_locator("签到奖励文本", "今日签到+", contains=True),
                     text_locator("已签到文本", "已签到", contains=True),
                     text_locator("明日再来文本", "明日再来", priority=21),
                     regex_locator("连续签到天数", r"连续签到[1-9]\d*天", priority=22),
@@ -237,12 +258,6 @@ def baidu_lite_spec() -> AppSpec:
                         region=Rect(0.20, 0.42, 0.60, 0.56),
                         confidence=0.45,
                         priority=81,
-                    ),
-                    ocr_locator(
-                        "签到奖励OCR",
-                        r"今日签到\+\d+金币",
-                        mode="regex",
-                        confidence=0.45,
                     ),
                     required=True,
                 ),
@@ -336,14 +351,19 @@ class BaiduCheckInNavigator:
     task_page: TaskPagePopupNavigator
 
     def __call__(self, context: AppContext) -> bool:
-        if not self.task_page(context):
-            return False
         check_in = self.spec.check_in
         if check_in is None:
             return False
         targets = tuple(check_in.success_targets) + tuple(
             target for stage in check_in.stages for target in stage.action_targets
         )
+        reached = self.task_page(context)
+        # 签到弹窗可能完全遮住任务页标记，但可执行动作本身足以证明已到签到流程。
+        if not reached and context.actions.resolve_many(
+            targets,
+            include_screenshot=context.actions.needs_screenshot(targets),
+        ) is None:
+            return False
         if context.actions.resolve_many(
             targets,
             include_screenshot=context.actions.needs_screenshot(targets),
@@ -431,7 +451,14 @@ class BaiduPendingRewardTask:
             ),
         )
         claimed = 0
-        for _ in range(3):
+        claim_limit = context.sample_count(
+            "pending_reward_claim_count",
+            1,
+            2,
+            default_center=1.4,
+            default_stddev=0.3,
+        )
+        for _ in range(claim_limit):
             if not self.task_page(context):
                 break
             if not context.actions.tap_target(pending, timeout=1.5):
@@ -453,19 +480,6 @@ def create_plugin() -> ComposedAppPlugin:
         close_target=target(
             "百度极速版自动奖励弹窗关闭",
             coordinate_locator("自动奖励右上角关闭坐标", Point(0.82, 0.335)),
-        ),
-    )
-    check_in_reward = PopupDismissSpec(
-        marker=target(
-            "百度极速版签到奖励弹窗",
-            text_locator("今日签到奖励文本", "今日签到+", contains=True),
-            ocr_locator("今日签到奖励OCR", "今日签到+", confidence=0.45),
-        ),
-        # 奖励已经达标时直接领取，不额外观看加倍广告。
-        close_target=target(
-            "百度极速版签到奖励直接领取",
-            text_locator("直接领取文本", "直接领取"),
-            ocr_locator("直接领取OCR", "直接领取", mode="exact", confidence=0.45),
         ),
     )
     notification_popup = PopupDismissSpec(
@@ -513,15 +527,26 @@ def create_plugin() -> ComposedAppPlugin:
             coordinate_locator("瓜分金币右上角关闭坐标", Point(0.89, 0.195)),
         ),
     )
+    check_in_challenge_popup = PopupDismissSpec(
+        marker=target(
+            "百度极速版连续打卡挑战弹窗",
+            text_locator("打卡白拿现金文本", "打卡白拿", contains=True),
+            ocr_locator("打卡白拿现金OCR", "打卡白拿", confidence=0.45),
+        ),
+        close_target=target(
+            "百度极速版连续打卡挑战关闭",
+            coordinate_locator("连续打卡挑战右上角关闭坐标", Point(0.89, 0.14)),
+        ),
+    )
     task_page = TaskPagePopupNavigator(
         navigation,
         (
             automatic_reward,
-            check_in_reward,
             notification_popup,
             treasure_popup,
             newcomer_popup,
             coin_pool_popup,
+            check_in_challenge_popup,
         ),
         max_dismissals=6,
         check_after_entry=True,

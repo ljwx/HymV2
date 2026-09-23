@@ -584,7 +584,7 @@ class DouyinPendingWatchRewardTask:
                 confidence=0.40,
             ),
         )
-        if context.actions.resolve(received, include_screenshot=True).target is None:
+        if context.actions.resolve_many((received,), include_screenshot=True) is None:
             return StepOutcome.failure("点击立即领取后没有确认奖励到账")
         collect = target(
             "抖音收下看视频奖励",

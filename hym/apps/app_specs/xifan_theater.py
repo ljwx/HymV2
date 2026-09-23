@@ -92,6 +92,16 @@ def xifan_theater_spec() -> AppSpec:
         text_locator("金币凌晨兑现文本", "金币(凌晨自动兑现)", priority=21),
         text_locator("喜番金币余额标题", "金币:", contains=True, priority=22),
         text_locator("每日看剧赚钱标题", "每日看剧赚钱", priority=23),
+        ocr_locator("福利中心标题OCR", "福利中心", mode="exact", confidence=0.45, priority=80),
+        ocr_locator("每日看剧赚钱OCR", "每日看剧赚钱", confidence=0.45, priority=81),
+        ocr_locator(
+            "直接领金币OCR",
+            r"直接领\d+",
+            mode="regex",
+            region=Rect(0.05, 0.20, 0.95, 0.95),
+            confidence=0.4,
+            priority=82,
+        ),
         required=True,
     )
 
@@ -115,7 +125,6 @@ def xifan_theater_spec() -> AppSpec:
                 "xifan_theater.task",
                 package_name,
                 (task_marker,),
-                activity_patterns=(r"WelfareActivityProxy$",),
                 observation_profile=profile,
             ),
         ),
@@ -285,14 +294,21 @@ class XifanDirectRewardTask:
             regex_locator("直接领金币文本", r"直接领\d+", region=Rect(0.05, 0.20, 0.75, 0.95)),
         )
         claimed = 0
-        for attempt in range(4):
+        claim_limit = context.sample_count(
+            "direct_reward_claim_count",
+            1,
+            2,
+            default_center=1.4,
+            default_stddev=0.3,
+        )
+        for attempt in range(claim_limit):
             if context.actions.tap_target(reward, timeout=1.0):
                 claimed += 1
                 context.timing.operation_delay()
                 context.actions.press(SystemKey.BACK)
                 context.timing.operation_delay()
                 continue
-            if attempt < 3:
+            if attempt < claim_limit - 1:
                 context.actions.swipe_up()
                 context.timing.operation_delay()
         if claimed == 0:

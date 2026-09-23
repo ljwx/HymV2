@@ -122,8 +122,12 @@ class AirtestPocoDeviceAdapter:
         try:
             if self._manager is not None:
                 self._restore_screen_timeout(self._manager)
+                agent = getattr(getattr(self._manager, "poco", None), "agent", None)
+                stop_running = getattr(agent, "stop_running", None)
+                if callable(stop_running):
+                    stop_running()
             # Airtest 的 Android.disconnect 会执行 ADB transport 断开，USB 设备也会从
-            # adb devices 消失。会话结束只释放本地引用，进程退出会清理 Poco 资源。
+            # adb devices 消失。这里只停止 Poco 服务并释放本地引用，不断开 ADB transport。
             self._manager = None
             return ActionResult.success("disconnect", started_at=started)
         except Exception as error:
@@ -291,6 +295,7 @@ class AirtestPocoDeviceAdapter:
                         return ObservationResult(
                             ActionStatus.FAILED,
                             message=f"UI 树获取失败: {error}",
+                            retryable=True,
                         )
                     self._poco_tree_unavailable_until = (
                         monotonic() + _POCO_TREE_RETRY_COOLDOWN_SECONDS
@@ -303,9 +308,14 @@ class AirtestPocoDeviceAdapter:
                         return ObservationResult(
                             ActionStatus.FAILED,
                             message=f"UI 树获取失败: {error}; 系统树回退失败: {fallback_error}",
+                            retryable=True,
                         )
                 if not ui_nodes:
-                    return ObservationResult(ActionStatus.FAILED, message="UI 树为空")
+                    return ObservationResult(
+                        ActionStatus.FAILED,
+                        message="UI 树为空",
+                        retryable=True,
+                    )
 
             if request.include_screenshot:
                 try:

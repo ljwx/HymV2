@@ -18,7 +18,7 @@
 
 任务与限制：
 - 签到每天最多完成一次。按当前页面动态匹配“直接签到”或“立即签到”，不是固定步骤链。
-- 点击签到前最多处理 3 个前置奖励广告；命中“已领 / 已连续签到N天 / 明日再来”才确认完成。
+- 点击签到前最多处理 1 个前置奖励广告；命中“已领 / 已连续签到N天 / 明日再来”才确认完成。
 - taskcenter_sign_in_ad_rv 只是兼容旧版的被动完成信号，仅在页面不存在可点击签到分支时使用。
 - 余额每天只成功记录一次，读取任务页顶部数字；失败不写当天完成状态。
 - 首页右上角“领取”只领取直接到账金币并关闭推广弹窗，不继续做支付宝、下载等低收益任务。
@@ -133,6 +133,12 @@ def qutoutiao_spec() -> AppSpec:
     # 激励广告允许多种入口状态，退出时必须回到任务页或首页
     ad_close = target(
         "趣头条广告关闭",
+        text_locator(
+            "趣头条广告关闭文本",
+            "关闭",
+            region=Rect(0.82, 0.04, 1.0, 0.13),
+            priority=5,
+        ),
         layout_locator("广告关闭结构", IMAGE, position=(0.9108, 0.0696), size=(0.0433, 0.0194)),
         layout_locator(
             "新版广告关闭结构",
@@ -140,6 +146,30 @@ def qutoutiao_spec() -> AppSpec:
             position=(0.9333, 0.0906),
             size=(0.0630, 0.0291),
             priority=11,
+        ),
+    )
+    ad_exit_prompt = target(
+        "趣头条放弃奖励确认",
+        text_locator("放弃奖励标题", "放弃奖励", contains=True),
+        text_locator("残忍离开按钮", "残忍离开", priority=11),
+        ocr_locator(
+            "残忍离开OCR",
+            "残忍离开",
+            mode="exact",
+            region=Rect(0.12, 0.48, 0.50, 0.64),
+            confidence=0.40,
+            priority=21,
+        ),
+    )
+    ad_exit_prompt_close = target(
+        "趣头条确认放弃奖励",
+        text_locator("残忍离开确认文本", "残忍离开"),
+        ocr_locator(
+            "残忍离开确认OCR",
+            "残忍离开",
+            mode="exact",
+            region=Rect(0.12, 0.48, 0.50, 0.64),
+            confidence=0.40,
         ),
     )
     ad = AdSpec(
@@ -166,6 +196,8 @@ def qutoutiao_spec() -> AppSpec:
         close_targets=(ad_close,),
         final_close_targets=(ad_close,),
         exit_targets=(task_marker, home_tab),
+        exit_prompt_markers=(ad_exit_prompt,),
+        exit_prompt_close_targets=(ad_exit_prompt_close,),
         completion_wait_seconds=33.0,
         exit_after_wait_with_back=True,
     )
@@ -237,7 +269,7 @@ def qutoutiao_spec() -> AppSpec:
                     id_locator("签到区域ID", prefix + "taskcenter_sign_in_ad_rv"),
                 ),
             ),
-            pre_ad_attempts=3,
+            pre_ad_attempts=1,
         ),
 
         # 余额成功后写入当天状态，后续随机节点和收尾节点都会自动跳过
@@ -389,7 +421,10 @@ class QutoutiaoHomeRewardTask:
         if not context.actions.tap_target(reward.reward_target, timeout=1.5):
             return StepOutcome.skipped("首页金币尚未到可领取状态")
         context.timing.wait(reward.result_wait_seconds)
-        if context.actions.resolve(reward.success_target, include_screenshot=True).target is None:
+        if context.actions.resolve_many(
+            (reward.success_target,),
+            include_screenshot=True,
+        ) is None:
             return StepOutcome.failure("点击首页金币后没有确认奖励到账")
         if reward.close_target is not None:
             context.actions.tap_target(reward.close_target, timeout=1.0)

@@ -1,10 +1,10 @@
 """
 今日头条极速版业务核对说明
 
-每日流程：启动 -> 浏览新闻 -> 按概率执行小说/广告奖励 -> 记录余额和提现门槛。
+每日流程：启动 -> 签到 -> 浏览新闻 -> 按概率执行小说/广告奖励 -> 记录余额和提现门槛。
 
 任务与限制：
-- 当前版本没有找到稳定、独立的头条签到入口，不把合作方签到误记为本 App 签到。
+- 任务页出现七天签到弹窗时选择“直接领取”，不为翻倍奖励额外观看广告。
 - 主线选择文章，文章和视频共用时长奖励，但文章入口与详情页标记更稳定。
 - 小说 30 秒奖励、已达标时长红包和广告属于附加任务，入口缺失时跳过，不影响主线。
 
@@ -25,6 +25,8 @@ from hym.apps.specs import (
     AppSpec,
     BalanceAssetSpec,
     BalanceSpec,
+    CheckInSpec,
+    CheckInStageSpec,
     DurationRewardSpec,
     NavigationSpec,
     NewsContentSpec,
@@ -174,7 +176,27 @@ def toutiao_lite_spec() -> AppSpec:
                 observation_profile=profile,
             ),
         ),
-        check_in=None,
+        check_in=CheckInSpec(
+            stages=(
+                CheckInStageSpec(
+                    "direct_claim",
+                    (
+                        target(
+                            "头条极速版签到直接领取",
+                            text_locator("签到直接领取文本", "直接领取"),
+                            ocr_locator(
+                                "签到直接领取OCR",
+                                "直接领取",
+                                mode="exact",
+                                confidence=0.45,
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+            # 已知签到弹窗由任务页导航器先领取并关闭；无遮挡的任务页即为完成证据。
+            success_targets=(task_marker,),
+        ),
         balance=BalanceSpec(
             assets=(
                 BalanceAssetSpec(
@@ -354,6 +376,19 @@ class ToutiaoPendingRewardTask:
 def _task_popups() -> tuple[PopupDismissSpec, ...]:
     return (
         PopupDismissSpec(
+            marker=text_target("头条极速版七天签到弹窗", "7天签到最高得", contains=True),
+            close_target=target(
+                "头条极速版签到直接领取",
+                text_locator("签到直接领取文本", "直接领取"),
+                ocr_locator(
+                    "签到直接领取OCR",
+                    "直接领取",
+                    mode="exact",
+                    confidence=0.45,
+                ),
+            ),
+        ),
+        PopupDismissSpec(
             marker=text_target("头条极速版宝箱弹窗", "宝箱奖励", contains=True),
             close_target=target(
                 "头条极速版宝箱弹窗关闭",
@@ -380,7 +415,11 @@ def _task_popups() -> tuple[PopupDismissSpec, ...]:
 def create_plugin() -> ComposedAppPlugin:
     spec = toutiao_lite_spec()
     navigation = NavigationController(spec)
-    task_page = TaskPagePopupNavigator(navigation, _task_popups())
+    task_page = TaskPagePopupNavigator(
+        navigation,
+        _task_popups(),
+        check_after_entry=True,
+    )
     novel = ToutiaoNovelBonusTask(task_page)
     pending = ToutiaoPendingRewardTask(task_page)
     return create_daily_plugin(
