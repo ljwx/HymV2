@@ -537,6 +537,16 @@ class AppSpecLayoutTest(unittest.TestCase):
                 for locator in spec.check_in.success_targets[0].locators
             )
         )
+        self.assertTrue(
+            any(
+                locator.query == "明日签到"
+                for locator in spec.check_in.success_targets[0].locators
+            )
+        )
+        self.assertIn(
+            "每日福利OCR",
+            {locator.strategy_id for locator in navigation.task_marker.locators},
+        )
 
     def test_baidu_video_page_supports_canvas_short_drama_markers(self):
         spec = baidu_lite_spec()

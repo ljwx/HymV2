@@ -116,11 +116,14 @@ def baidu_lite_spec() -> AppSpec:
     task_marker = target(
         "百度极速版任务页标记",
         text_locator("金币收益文本", "金币收益", contains=True),
+        text_locator("现金收益文本", "现金收益", contains=True, priority=21),
         text_locator("今日签到文本", "今日签到", contains=True, priority=21),
         text_locator("精选福利文本", "精选福利", contains=True, priority=22),
         text_locator("看文章视频文本", "看文章视频", contains=True, priority=23),
         ocr_locator("金币收益OCR", "金币收益", mode="contains", confidence=0.45),
+        ocr_locator("现金收益OCR", "现金收益", mode="contains", confidence=0.45, priority=81),
         ocr_locator("精选福利OCR", "精选福利", mode="contains", confidence=0.45, priority=81),
+        ocr_locator("每日福利OCR", "每日福利", mode="contains", confidence=0.45, priority=82),
         required=True,
     )
     ad_close = target(
@@ -268,6 +271,7 @@ def baidu_lite_spec() -> AppSpec:
                     "百度极速版签到成功",
                     text_locator("已签到文本", "已签到", contains=True),
                     text_locator("明日再来文本", "明日再来", priority=21),
+                    text_locator("明日签到文本", "明日签到", contains=True, priority=22),
                     regex_locator("连续签到天数", r"连续签到[1-9]\d*天", priority=22),
                     ocr_locator(
                         "下次签到OCR",
@@ -276,6 +280,14 @@ def baidu_lite_spec() -> AppSpec:
                         region=Rect(0.20, 0.42, 0.60, 0.56),
                         confidence=0.45,
                         priority=81,
+                    ),
+                    ocr_locator(
+                        "任务页明日签到OCR",
+                        "明日签到",
+                        mode="contains",
+                        region=Rect(0.04, 0.62, 0.96, 0.80),
+                        confidence=0.4,
+                        priority=82,
                     ),
                     required=True,
                 ),
