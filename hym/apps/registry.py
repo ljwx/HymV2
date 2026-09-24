@@ -5,10 +5,16 @@ from pathlib import Path
 from typing import Protocol
 
 from hym.apps.app_specs.baidu_lite import create_plugin as create_baidu_lite_plugin
+from hym.apps.app_specs.baidu_audio import create_plugin as create_baidu_audio_plugin
 from hym.apps.app_specs.douyin import create_plugin as create_douyin_plugin
 from hym.apps.app_specs.fanqie_audio import create_plugin as create_fanqie_audio_plugin
 from hym.apps.app_specs.fanqie_novel import create_plugin as create_fanqie_novel_plugin
 from hym.apps.app_specs.hema_theater import create_plugin as create_hema_theater_plugin
+from hym.apps.app_specs.hongguo_comic import create_plugin as create_hongguo_comic_plugin
+from hym.apps.app_specs.hongguo_short_drama import (
+    create_plugin as create_hongguo_short_drama_plugin,
+)
+from hym.apps.app_specs.huolong_comic import create_plugin as create_huolong_comic_plugin
 from hym.apps.app_specs.kuaishou import create_plugin as create_kuaishou_plugin
 from hym.apps.app_specs.qutoutiao import create_plugin as create_qutoutiao_plugin
 from hym.apps.app_specs.toutiao_lite import create_plugin as create_toutiao_lite_plugin
@@ -81,6 +87,10 @@ def create_default_registry() -> AppRegistry:
         create_wukong_browser_plugin,
         create_hema_theater_plugin,
         create_xifan_theater_plugin,
+        create_hongguo_short_drama_plugin,
+        create_huolong_comic_plugin,
+        create_baidu_audio_plugin,
+        create_hongguo_comic_plugin,
     )
     for plugin_factory in plugin_factories:
         registry.register(plugin_factory())

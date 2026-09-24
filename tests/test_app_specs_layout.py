@@ -2,15 +2,19 @@ import importlib
 import unittest
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from hym.apps import catalog
 from hym.apps.app_specs import (
+    baidu_audio_spec,
     baidu_lite_spec,
     douyin_spec,
     fanqie_audio_spec,
     fanqie_novel_spec,
     hema_theater_spec,
+    hongguo_comic_spec,
+    hongguo_short_drama_spec,
+    huolong_comic_spec,
     kuaishou_spec,
     qutoutiao_spec,
     toutiao_lite_spec,
@@ -18,6 +22,7 @@ from hym.apps.app_specs import (
     xifan_theater_spec,
     ximalaya_spec,
 )
+from hym.apps.app_specs.baidu_audio import create_plugin as create_baidu_audio_plugin
 from hym.apps.app_specs.baidu_lite import create_plugin as create_baidu_lite_plugin
 from hym.apps.app_specs.douyin import (
     DouyinPendingWatchRewardTask,
@@ -32,13 +37,21 @@ from hym.apps.app_specs.fanqie_novel import (
     create_plugin as create_fanqie_novel_plugin,
 )
 from hym.apps.app_specs.hema_theater import create_plugin as create_hema_theater_plugin
+from hym.apps.app_specs.hongguo_comic import create_plugin as create_hongguo_comic_plugin
+from hym.apps.app_specs.hongguo_short_drama import (
+    create_plugin as create_hongguo_short_drama_plugin,
+)
+from hym.apps.app_specs.huolong_comic import create_plugin as create_huolong_comic_plugin
 from hym.apps.app_specs.kuaishou import create_plugin as create_kuaishou_plugin
 from hym.apps.app_specs.qutoutiao import (
     QutoutiaoHomeRewardTask,
     create_plugin as create_qutoutiao_plugin,
 )
 from hym.apps.app_specs.toutiao_lite import create_plugin as create_toutiao_lite_plugin
-from hym.apps.app_specs.wukong_browser import create_plugin as create_wukong_browser_plugin
+from hym.apps.app_specs.wukong_browser import (
+    WukongAccumulatedRewardTask,
+    create_plugin as create_wukong_browser_plugin,
+)
 from hym.apps.app_specs.xifan_theater import (
     XifanDirectRewardTask,
     create_plugin as create_xifan_theater_plugin,
@@ -51,7 +64,8 @@ from hym.apps.plugin import (
     create_daily_task_set,
 )
 from hym.apps.registry import AppRegistry, create_default_registry
-from hym.core.models import ActionResult, AppIdentity, WorkflowStatus
+from hym.core.models import ActionResult, AppIdentity, Rect, WorkflowStatus
+from hym.core.targets import LocatorKind
 from hym.runtime.navigation import NavigationController
 from hym.runtime.workflow import StepDefinition, StepOutcome, WorkflowDefinition
 
@@ -67,9 +81,13 @@ class AppSpecLayoutTest(unittest.TestCase):
             (toutiao_lite_spec, "hym.apps.app_specs.toutiao_lite"),
             (fanqie_audio_spec, "hym.apps.app_specs.fanqie_audio"),
             (baidu_lite_spec, "hym.apps.app_specs.baidu_lite"),
+            (baidu_audio_spec, "hym.apps.app_specs.baidu_audio"),
             (wukong_browser_spec, "hym.apps.app_specs.wukong_browser"),
             (hema_theater_spec, "hym.apps.app_specs.hema_theater"),
             (xifan_theater_spec, "hym.apps.app_specs.xifan_theater"),
+            (hongguo_short_drama_spec, "hym.apps.app_specs.hongguo_short_drama"),
+            (huolong_comic_spec, "hym.apps.app_specs.huolong_comic"),
+            (hongguo_comic_spec, "hym.apps.app_specs.hongguo_comic"),
         )
 
         for factory, module_name in factories:
@@ -89,9 +107,13 @@ class AppSpecLayoutTest(unittest.TestCase):
         self.assertIs(catalog.toutiao_lite_spec, toutiao_lite_spec)
         self.assertIs(catalog.fanqie_audio_spec, fanqie_audio_spec)
         self.assertIs(catalog.baidu_lite_spec, baidu_lite_spec)
+        self.assertIs(catalog.baidu_audio_spec, baidu_audio_spec)
         self.assertIs(catalog.wukong_browser_spec, wukong_browser_spec)
         self.assertIs(catalog.hema_theater_spec, hema_theater_spec)
         self.assertIs(catalog.xifan_theater_spec, xifan_theater_spec)
+        self.assertIs(catalog.hongguo_short_drama_spec, hongguo_short_drama_spec)
+        self.assertIs(catalog.huolong_comic_spec, huolong_comic_spec)
+        self.assertIs(catalog.hongguo_comic_spec, hongguo_comic_spec)
 
     def test_each_app_owns_its_plugin_factory(self):
         factories = (
@@ -106,6 +128,10 @@ class AppSpecLayoutTest(unittest.TestCase):
             (create_wukong_browser_plugin, "wukong_browser"),
             (create_hema_theater_plugin, "hema_theater"),
             (create_xifan_theater_plugin, "xifan_theater"),
+            (create_hongguo_short_drama_plugin, "hongguo_short_drama"),
+            (create_huolong_comic_plugin, "huolong_comic"),
+            (create_baidu_audio_plugin, "baidu_audio"),
+            (create_hongguo_comic_plugin, "hongguo_comic"),
         )
 
         for factory, app_id in factories:
@@ -205,8 +231,107 @@ class AppSpecLayoutTest(unittest.TestCase):
                 "wukong_browser",
                 "hema_theater",
                 "xifan_theater",
+                "hongguo_short_drama",
+                "huolong_comic",
+                "baidu_audio",
+                "hongguo_comic",
             ),
             create_default_registry().app_ids(),
+        )
+
+    def test_baidu_apps_declare_the_same_shared_reward_wallet(self):
+        self.assertEqual(
+            "baidu_rewards",
+            baidu_lite_spec().identity.metadata["shared_wallet_key"],
+        )
+        self.assertEqual(
+            "baidu_rewards",
+            baidu_audio_spec().identity.metadata["shared_wallet_key"],
+        )
+
+    def test_huolong_check_in_opens_then_claims_the_daily_envelope(self):
+        check_in = huolong_comic_spec().check_in
+
+        self.assertIsNotNone(check_in)
+        self.assertEqual(
+            ["打开七日签到红包", "领取今日签到金币"],
+            [stage.stage_id for stage in check_in.stages],
+        )
+        self.assertFalse(check_in.stages[0].commit_action)
+        self.assertTrue(check_in.stages[1].commit_action)
+
+    def test_immersive_drama_feeds_keep_activity_as_a_hidden_controls_fallback(self):
+        specs = (
+            hongguo_short_drama_spec(),
+            hongguo_comic_spec(),
+            huolong_comic_spec(),
+            baidu_audio_spec(),
+        )
+
+        for spec in specs:
+            with self.subTest(app_id=spec.identity.app_id):
+                self.assertTrue(
+                    any(
+                        locator.kind is LocatorKind.ACTIVITY
+                        for locator in spec.video.feed_marker.locators
+                    )
+                )
+                self.assertTrue(spec.navigation.reselect_home_tab)
+
+        self.assertEqual(2, huolong_comic_spec().navigation.home_page.minimum_markers)
+        for spec in (hongguo_short_drama_spec(), hongguo_comic_spec()):
+            self.assertEqual(
+                (r"MainFragmentActivity$",),
+                spec.navigation.home_page.activity_patterns,
+            )
+            activity_queries = {
+                locator.query
+                for locator in spec.video.feed_marker.locators
+                if locator.kind is LocatorKind.ACTIVITY
+            }
+            self.assertEqual(
+                {r"ShortSeriesActivity$"},
+                activity_queries,
+            )
+
+    def test_hongguo_variants_run_sign_in_before_content(self):
+        context = SimpleNamespace(
+            option=lambda key, default: default,
+            random=SimpleNamespace(random=lambda: 0.0, randint=lambda start, end: start),
+        )
+
+        for create_plugin in (create_hongguo_short_drama_plugin, create_hongguo_comic_plugin):
+            with self.subTest(app_id=create_plugin().app_id):
+                step_ids = [
+                    step.step_id
+                    for step in create_plugin().build_workflow(context).steps
+                ]
+                self.assertLess(step_ids.index("每日签到"), step_ids.index("浏览内容"))
+                self.assertIn("领取天天金币", step_ids)
+
+    def test_douyin_daily_coin_entry_and_header_balances_match_current_layout(self):
+        spec = douyin_spec()
+        first_stage = spec.check_in.stages[0]
+        state_queries = {
+            locator.query
+            for marker in first_stage.state_markers
+            for locator in marker.locators
+        }
+        action_queries = {
+            locator.query
+            for action in first_stage.action_targets
+            for locator in action.locators
+        }
+
+        self.assertIn("天天领金币", state_queries)
+        self.assertIn("去领取", action_queries)
+        self.assertEqual(
+            Rect(0.08, 0.05, 0.40, 0.12),
+            spec.balance.assets[0].target.locators[0].region,
+        )
+        self.assertEqual(
+            Rect(0.42, 0.05, 0.72, 0.12),
+            spec.balance.assets[1].target.locators[0].region,
         )
 
     def test_fanqie_audio_stops_after_single_balance_and_withdrawal_steps(self):
@@ -304,8 +429,30 @@ class AppSpecLayoutTest(unittest.TestCase):
             default_stddev=0.3,
         )
 
+    def test_xifan_check_in_uses_delayed_home_popup_without_zero_day_success(self):
+        spec = xifan_theater_spec()
+        plugin = create_xifan_theater_plugin()
+
+        self.assertEqual(
+            "XifanCheckInTask",
+            plugin.workflow.tasks.check_in.__self__.__class__.__name__,
+        )
+        action_strategies = {
+            locator.strategy_id
+            for locator in spec.check_in.stages[0].action_targets[0].locators
+        }
+        self.assertIn("立即签到领金币OCR", action_strategies)
+        success_queries = {
+            locator.query
+            for target in spec.check_in.success_targets
+            for locator in target.locators
+        }
+        self.assertNotIn("已签", success_queries)
+        self.assertIn(r"已签[1-9]\d*/7天", success_queries)
+
     def test_wukong_task_entry_uses_bottom_bar_instead_of_video_overlay(self):
-        navigation = wukong_browser_spec().navigation
+        spec = wukong_browser_spec()
+        navigation = spec.navigation
         home_strategies = {item.strategy_id for item in navigation.home_tab.locators}
         task_strategies = {item.strategy_id for item in navigation.task_entry.locators}
 
@@ -314,6 +461,63 @@ class AppSpecLayoutTest(unittest.TestCase):
         self.assertTrue(navigation.reselect_home_tab)
         self.assertFalse(navigation.select_home_tab_before_task)
         self.assertEqual("wukong_browser.main", navigation.home_page.page_id)
+        balance_locator = spec.balance.assets[0].target.locators[0]
+        self.assertEqual(r"金币\s*\d+(?:\.\d+)?", balance_locator.query)
+        self.assertEqual(Rect(0.03, 0.05, 0.24, 0.11), balance_locator.region)
+        self.assertEqual(50.0, spec.ad.completion_wait_seconds)
+        self.assertEqual((1, 1), (spec.ad.extra_rounds_min, spec.ad.extra_rounds_max))
+        self.assertEqual(
+            "悟空浏览器追加金币继续",
+            spec.ad.exit_prompt_continue_targets[0].target_id,
+        )
+        plugin = create_wukong_browser_plugin()
+        workflow = plugin.build_workflow(
+            SimpleNamespace(
+                option=lambda key, default: default,
+                random=SimpleNamespace(random=lambda: 0.0),
+            )
+        )
+        self.assertIn("领取累计金币", [step.step_id for step in workflow.steps])
+
+    def test_wukong_keeps_direct_coin_when_optional_ad_fails(self):
+        context = SimpleNamespace(
+            actions=SimpleNamespace(tap_target=MagicMock(return_value=True)),
+            timing=SimpleNamespace(operation_delay=lambda: None),
+            record_reward=MagicMock(),
+        )
+        task = WukongAccumulatedRewardTask(wukong_browser_spec(), lambda _: True)
+
+        with patch(
+            "hym.apps.app_specs.wukong_browser.AdStateMachine.run",
+            return_value=StepOutcome.failure("广告不可用"),
+        ):
+            outcome = task.run(context)
+
+        self.assertEqual(WorkflowStatus.SUCCESS, outcome.status)
+        self.assertFalse(outcome.outputs["additional_ad_completed"])
+        context.record_reward.assert_called_once_with(
+            "wukong_accumulated_coin",
+            "悟空累计金币已领取",
+            workflow_id="daily",
+            step_id="领取累计金币",
+        )
+
+    def test_fanqie_unknown_chest_popup_is_closed_and_skipped(self):
+        actions = SimpleNamespace(
+            tap_target=MagicMock(side_effect=(True, False)),
+            resolve_many=MagicMock(return_value=None),
+            press=MagicMock(return_value=True),
+        )
+        context = SimpleNamespace(
+            actions=actions,
+            timing=SimpleNamespace(operation_delay=lambda: None),
+        )
+        task = FanqieNovelChestRewardTask(fanqie_novel_spec(), lambda _: True)
+
+        outcome = task.run(context)
+
+        self.assertEqual(WorkflowStatus.SKIPPED, outcome.status)
+        actions.press.assert_called_once()
 
     def test_baidu_task_entry_does_not_reselect_video_tab(self):
         spec = baidu_lite_spec()
@@ -332,6 +536,22 @@ class AppSpecLayoutTest(unittest.TestCase):
                 locator.query == "明天"
                 for locator in spec.check_in.success_targets[0].locators
             )
+        )
+
+    def test_baidu_video_page_supports_canvas_short_drama_markers(self):
+        spec = baidu_lite_spec()
+
+        self.assertIn(
+            "沉浸视频页OCR",
+            {locator.strategy_id for locator in spec.video.feed_marker.locators},
+        )
+        self.assertIn(
+            "百度选集OCR",
+            {locator.strategy_id for locator in spec.video.long_markers[0].locators},
+        )
+        self.assertIn(
+            "百度极速版广告奖励阶段结束",
+            {target.target_id for target in spec.ad.exit_targets},
         )
 
     def test_new_theater_apps_use_distinct_welfare_navigation(self):
@@ -450,6 +670,12 @@ class AppSpecLayoutTest(unittest.TestCase):
             "番茄小说跳一跳活动弹窗",
             {popup.marker.target_id for popup in task_page.popups},
         )
+        jump_popup = next(
+            popup
+            for popup in task_page.popups
+            if popup.marker.target_id == "番茄小说跳一跳活动弹窗"
+        )
+        self.assertEqual((0.50, 0.69), jump_popup.close_target.locators[0].options["point"])
         self.assertIn(
             "领取任务页宝箱",
             [step.step_id for step in plugin.build_workflow(SimpleNamespace(
@@ -603,6 +829,8 @@ class AppSpecLayoutTest(unittest.TestCase):
         self.assertEqual(WorkflowStatus.SKIPPED, outcome.status)
         self.assertIn("跳一跳推广", outcome.message)
         self.assertEqual(3, actions.tap_target.call_count)
+        close_target = actions.tap_target.call_args_list[2].args[0]
+        self.assertEqual((0.50, 0.69), close_target.locators[0].options["point"])
 
     def test_registry_rejects_cross_app_target_id_collision(self):
         first_spec = kuaishou_spec()

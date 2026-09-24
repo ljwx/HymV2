@@ -68,8 +68,16 @@ def baidu_lite_spec() -> AppSpec:
             package_name=package_name,
         ),
         text_locator("下一条文本", "下一条", contains=True, priority=20),
+        text_locator("下一集文本", "下一集", contains=True, priority=21),
         text_locator("取消静音文本", "取消静音", priority=21),
         text_locator("全屏观看文本", "全屏观看", priority=22),
+        ocr_locator(
+            "沉浸视频页OCR",
+            r"(?:全屏观看|下一集|下一条)",
+            mode="regex",
+            confidence=0.4,
+            priority=80,
+        ),
         required=True,
     )
     home_tab = target(
@@ -154,7 +162,11 @@ def baidu_lite_spec() -> AppSpec:
         next_sequences=(),
         close_targets=(ad_close,),
         final_close_targets=(ad_close,),
-        exit_targets=(task_marker, video_page),
+        exit_targets=(
+            task_marker,
+            video_page,
+            text_target("百度极速版广告奖励阶段结束", "已领取", contains=True),
+        ),
         exit_after_wait_with_back=True,
         exit_prompt_markers=(text_target("百度极速版广告退出提示", "继续完成任务"),),
         exit_prompt_close_targets=(text_target("百度极速版广告残忍离开", "残忍离开"),),
@@ -166,7 +178,13 @@ def baidu_lite_spec() -> AppSpec:
         close_target=text_target("百度极速版视频引导确认", "我知道了"),
     )
     return AppSpec(
-        identity=AppIdentity("baidu_lite", package_name, "百度极速版", "1.0.0"),
+        identity=AppIdentity(
+            "baidu_lite",
+            package_name,
+            "百度极速版",
+            "1.0.0",
+            {"shared_wallet_key": "baidu_rewards"},
+        ),
         display_name="百度极速版",
         navigation=NavigationSpec(
             # 主页面与沉浸视频流分开判断，任务入口只存在于带底栏的主页面。
@@ -336,7 +354,19 @@ def baidu_lite_spec() -> AppSpec:
                 text_target("百度极速版视频详情标记", "查看详情", contains=True),
             ),
             normal_markers=(video_page,),
-            long_markers=(text_target("百度极速版长视频标记", "选集", contains=True),),
+            long_markers=(
+                target(
+                    "百度极速版长视频标记",
+                    text_locator("百度选集文本", "选集", contains=True),
+                    ocr_locator(
+                        "百度选集OCR",
+                        "选集",
+                        mode="exact",
+                        region=Rect(0.05, 0.88, 0.52, 1.0),
+                        confidence=0.4,
+                    ),
+                ),
+            ),
             interaction=InteractionSpec(),
         ),
         observation_profile=profile,

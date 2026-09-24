@@ -495,12 +495,14 @@ class FanqieNovelChestRewardTask:
                 context.actions.tap_target(
                     target(
                         "番茄小说宝箱跳一跳关闭",
-                        coordinate_locator("宝箱跳一跳底部关闭坐标", Point(0.50, 0.80)),
+                        coordinate_locator("宝箱跳一跳底部关闭坐标", Point(0.50, 0.69)),
                     ),
                     timeout=1.0,
                 )
                 return StepOutcome.skipped("宝箱打开的是跳一跳推广，已关闭并跳过")
-            return StepOutcome.failure("宝箱弹窗没有找到视频高奖励选项")
+            context.actions.press(SystemKey.BACK)
+            context.timing.operation_delay()
+            return StepOutcome.skipped("宝箱弹窗没有视频高奖励选项，已关闭并跳过")
         context.timing.operation_delay()
         assert self.spec.ad is not None
         result = AdStateMachine().run(context, self.spec.ad)
@@ -532,7 +534,7 @@ def create_plugin() -> ComposedAppPlugin:
         ),
         close_target=target(
             "番茄小说跳一跳活弹窗关闭",
-            coordinate_locator("跳一跳底部关闭坐标", Point(0.50, 0.80)),
+            coordinate_locator("跳一跳底部关闭坐标", Point(0.50, 0.69)),
         ),
     )
     reservation_popup = PopupDismissSpec(

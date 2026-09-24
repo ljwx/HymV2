@@ -28,6 +28,10 @@ class DurableHttpEventSinkTest(unittest.TestCase):
             self.assertEqual("device-1", payload["device"]["device_id"])
             self.assertEqual("抖音极速版", payload["apps"][0]["display_name"])
             self.assertEqual(["check_in"], payload["apps"][0]["capabilities"])
+            self.assertEqual(
+                {"capabilities": ["check_in"]},
+                payload["apps"][0]["metadata"],
+            )
 
     def test_failed_upload_keeps_queue_for_next_sink(self):
         attempts = 0

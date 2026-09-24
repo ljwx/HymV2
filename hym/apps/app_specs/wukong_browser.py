@@ -44,8 +44,9 @@ from hym.apps.targets import (
     text_locator,
 )
 from hym.core.control import TaskScope
-from hym.core.models import AppIdentity, Point, Rect, SystemKey, UiTreeSource
+from hym.core.models import AppIdentity, Point, Rect, SystemKey, UiTreeSource, WorkflowStatus
 from hym.core.pages import ObservationProfile, PageSpec
+from hym.runtime.ads import AdStateMachine
 from hym.runtime.context import AppContext
 from hym.runtime.navigation import NavigationController
 from hym.runtime.workflow import StepDefinition, StepOutcome
@@ -129,10 +130,17 @@ def wukong_browser_spec() -> AppSpec:
         continue_targets=(),
         next_sequences=(),
         close_targets=(ad_close,),
+        exit_prompt_markers=(text_target("悟空浏览器追加金币提示", "看视频再得", contains=True),),
+        exit_prompt_continue_targets=(
+            text_target("悟空浏览器追加金币继续", "看视频再得", contains=True),
+        ),
+        exit_prompt_close_targets=(text_target("悟空浏览器追加金币退出", "坚持退出"),),
         final_close_targets=(ad_close,),
         exit_targets=(task_marker, feed_marker),
         exit_after_wait_with_back=True,
-        completion_wait_seconds=35.0,
+        completion_wait_seconds=50.0,
+        extra_rounds_min=1,
+        extra_rounds_max=1,
     )
     restore_widget = PopupDismissSpec(
         marker=text_target("悟空浏览器金币挂件提示", "恢复金币挂件", contains=True),
@@ -211,9 +219,9 @@ def wukong_browser_spec() -> AppSpec:
                         "悟空浏览器金币余额",
                         ocr_locator(
                             "金币余额OCR",
-                            r"\d+(?:\.\d+)?",
+                            r"金币\s*\d+(?:\.\d+)?",
                             mode="regex",
-                            region=Rect(0.04, 0.05, 0.50, 0.25),
+                            region=Rect(0.03, 0.05, 0.24, 0.11),
                             confidence=0.4,
                         ),
                     ),
@@ -302,6 +310,70 @@ class WukongPendingRewardTask:
         return StepOutcome.success("已达标计时红包领取完成", claimed_count=claimed)
 
 
+@dataclass(frozen=True, slots=True)
+class WukongAccumulatedRewardTask:
+    """每轮领取一组累计金币，并只追加一次高额广告奖励。"""
+
+    spec: AppSpec
+    task_page: TaskPagePopupNavigator
+
+    def run(self, context: AppContext) -> StepOutcome:
+        if not self.task_page(context):
+            return StepOutcome.skipped("累计金币奖励前无法进入任务页")
+        claim = target(
+            "悟空浏览器累计金币领取",
+            text_locator(
+                "累计金币领取文本",
+                "领取金币",
+                region=Rect(0.30, 0.14, 0.70, 0.26),
+            ),
+            ocr_locator(
+                "累计金币领取OCR",
+                "领取金币",
+                mode="exact",
+                region=Rect(0.30, 0.14, 0.70, 0.26),
+                confidence=0.45,
+            ),
+        )
+        if not context.actions.tap_target(claim, timeout=1.5):
+            return StepOutcome.skipped("当前没有可领取的累计金币")
+        context.timing.operation_delay()
+        context.record_reward(
+            "wukong_accumulated_coin",
+            "悟空累计金币已领取",
+            workflow_id="daily",
+            step_id="领取累计金币",
+        )
+        if self.spec.ad is None:
+            return StepOutcome.success("累计金币已领取，当前没有追加广告规格")
+        outcome = AdStateMachine().run(context, self.spec.ad)
+        if outcome.status not in {WorkflowStatus.SUCCESS, WorkflowStatus.PARTIAL}:
+            return StepOutcome.success(
+                "累计金币已领取，追加广告未完成",
+                additional_ad_completed=False,
+                ad_status=outcome.status.value,
+            )
+        context.timing.clock.sleep(
+            context.sample_seconds(
+                "wukong_reward_settle_seconds",
+                7.0,
+                10.0,
+                default_center=8.0,
+                reward_wait=True,
+            )
+        )
+        context.record_reward(
+            "wukong_accumulated_ad",
+            "悟空累计金币追加广告奖励已完成",
+            workflow_id="daily",
+            step_id="领取累计金币",
+        )
+        return StepOutcome.success(
+            "累计金币及一次追加广告奖励领取完成",
+            additional_ad_completed=True,
+        )
+
+
 def create_plugin() -> ComposedAppPlugin:
     spec = wukong_browser_spec()
     navigation = NavigationController(spec)
@@ -324,6 +396,7 @@ def create_plugin() -> ComposedAppPlugin:
         check_after_entry=True,
     )
     pending = WukongPendingRewardTask(task_page)
+    accumulated = WukongAccumulatedRewardTask(spec, task_page)
     return create_daily_plugin(
         spec,
         navigation=navigation,
@@ -333,6 +406,13 @@ def create_plugin() -> ComposedAppPlugin:
                 "领取计时红包",
                 "领取已达标计时红包",
                 pending.run,
+                recovery=navigation.recover_home,
+                task_scope=TaskScope.FULL_ONLY,
+            ),
+            StepDefinition(
+                "领取累计金币",
+                "领取累计金币及一次追加广告奖励",
+                accumulated.run,
                 recovery=navigation.recover_home,
                 task_scope=TaskScope.FULL_ONLY,
             ),

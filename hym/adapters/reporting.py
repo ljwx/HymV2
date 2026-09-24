@@ -103,6 +103,7 @@ class DurableHttpEventSink:
                     "display_name": app.display_name,
                     "package_name": app.package_name,
                     "capabilities": list(app.metadata.get("capabilities", ())),
+                    "metadata": to_jsonable(app.metadata),
                 }
                 for app in self.apps
             ],
