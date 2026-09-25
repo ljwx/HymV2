@@ -602,6 +602,7 @@ class DeviceWorker:
             context = job.context
             if not job.started:
                 job.started = True
+                context.start_run_budget()
                 if safety.enabled:
                     namespace = context.namespace
                     key = f"safety:{context.business_date.isoformat()}:run_count"
@@ -623,6 +624,7 @@ class DeviceWorker:
                     data={"business_date": context.business_date.isoformat()},
                 )
             elif job.suspended:
+                context.resume_run_budget()
                 executor.resume(context, job.execution)
                 job.suspended = False
 
@@ -631,6 +633,7 @@ class DeviceWorker:
             except WorkflowYield as interruption:
                 executor.suspend(context, job.execution, interruption.request)
                 job.suspended = True
+                context.pause_run_budget()
                 current_index = self._handle_interruption(
                     jobs,
                     current_index,
@@ -638,6 +641,7 @@ class DeviceWorker:
                 )
                 continue
             except Exception as error:
+                context.pause_run_budget()
                 self._record_unhandled_app_error(job, error)
                 issue_count += 1
                 failed_app_count += 1
@@ -661,11 +665,13 @@ class DeviceWorker:
                 else:
                     executor.suspend(context, job.execution, pause_request)
                     job.suspended = True
+                    context.pause_run_budget()
                     current_index = self._handle_interruption(jobs, current_index, pause_request)
                     continue
 
             if job.execution.done:
                 workflow_result = executor.finish(context, job.execution)
+                context.pause_run_budget()
                 step_success_count += sum(
                     step.status is WorkflowStatus.SUCCESS for step in workflow_result.steps
                 )
@@ -747,6 +753,7 @@ class DeviceWorker:
             if request is not None:
                 executor.suspend(context, job.execution, request)
                 job.suspended = True
+                context.pause_run_budget()
                 current_index = self._handle_interruption(jobs, current_index, request)
 
         if self._cycle_stopped:
@@ -926,7 +933,8 @@ class DeviceWorker:
         stop_probability = float(context.option("stop_app_probability", 0.5))
         if context.random.random() >= stop_probability:
             return
-        context.actions.press(SystemKey.HOME)
+        # Cleanup must remain available after an action or runtime budget is exhausted.
+        context.session.press(SystemKey.HOME)
         context.timing.operation_delay()
         context.session.stop_app(app)
 

@@ -478,7 +478,12 @@ class WithdrawalTask:
             self._close(context, spec.close_back_count)
             return self._unavailable(context, f"提现页面 OCR 失败: {error}")
 
-        available = _first_amount_in_region(texts, spec.available_region, spec.scale)
+        available = _first_amount_in_region(
+            texts,
+            spec.available_region,
+            spec.scale,
+            pattern=spec.available_amount_pattern,
+        )
         tiers, notes = _withdrawal_details(
             texts,
             spec.details_region or spec.minimum_region,
@@ -563,11 +568,28 @@ class WithdrawalTask:
             context.timing.operation_delay()
 
 
-def _first_amount_in_region(texts, region, scale: int) -> int | None:
+def _first_amount_in_region(
+    texts,
+    region,
+    scale: int,
+    *,
+    pattern: str | None = None,
+) -> int | None:
     items = sorted(
         (item for item in texts if _point_in_region(item.bounds.center, region)),
         key=lambda item: (item.bounds.top, item.bounds.left),
     )
+    if pattern is not None:
+        matcher = re.compile(pattern)
+        for item in items:
+            match = matcher.search(_clean_ocr_text(item.text))
+            if match is None:
+                continue
+            value = match.group(1) if match.lastindex else match.group(0)
+            amount = _amount_minor(value, scale)
+            if amount is not None:
+                return amount
+        return None
     for item in items:
         amount = _amount_minor(item.text, scale)
         if amount is not None:

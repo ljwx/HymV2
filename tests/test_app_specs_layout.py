@@ -41,6 +41,7 @@ from hym.apps.app_specs.hongguo_comic import create_plugin as create_hongguo_com
 from hym.apps.app_specs.hongguo_short_drama import (
     create_plugin as create_hongguo_short_drama_plugin,
 )
+from hym.apps.app_specs.hongguo_common import HongguoCheckInTask
 from hym.apps.app_specs.huolong_comic import create_plugin as create_huolong_comic_plugin
 from hym.apps.app_specs.kuaishou import create_plugin as create_kuaishou_plugin
 from hym.apps.app_specs.qutoutiao import (
@@ -67,10 +68,40 @@ from hym.apps.registry import AppRegistry, create_default_registry
 from hym.core.models import ActionResult, AppIdentity, Rect, WorkflowStatus
 from hym.core.targets import LocatorKind
 from hym.runtime.navigation import NavigationController
+from hym.runtime.context import DailyActionStatus
 from hym.runtime.workflow import StepDefinition, StepOutcome, WorkflowDefinition
 
 
 class AppSpecLayoutTest(unittest.TestCase):
+    def test_hongguo_check_in_uses_batched_visual_resolution(self):
+        resolved = SimpleNamespace(
+            found=True,
+            target=SimpleNamespace(evidence="立即签到+1200金币"),
+        )
+        actions = SimpleNamespace(
+            resolve_many=MagicMock(return_value=(object(), resolved)),
+            tap_resolved=MagicMock(return_value=True),
+            exists=MagicMock(side_effect=(False, True)),
+        )
+        context = SimpleNamespace(
+            daily_value=lambda _: None,
+            daily_action_status=lambda _: DailyActionStatus.NOT_STARTED,
+            actions=actions,
+            timing=SimpleNamespace(operation_delay=lambda: None),
+            mark_daily_action=MagicMock(),
+            mark_daily=MagicMock(),
+            record_reward=MagicMock(),
+        )
+
+        outcome = HongguoCheckInTask(
+            hongguo_comic_spec(),
+            lambda _: True,
+        ).run(context)
+
+        self.assertEqual(WorkflowStatus.SUCCESS, outcome.status)
+        actions.resolve_many.assert_called_once()
+        self.assertTrue(actions.resolve_many.call_args.kwargs["include_screenshot"])
+
     def test_each_app_owns_an_independent_business_spec(self):
         factories = (
             (kuaishou_spec, "hym.apps.app_specs.kuaishou"),
@@ -309,6 +340,26 @@ class AppSpecLayoutTest(unittest.TestCase):
                 self.assertLess(step_ids.index("每日签到"), step_ids.index("浏览内容"))
                 self.assertIn("领取天天金币", step_ids)
 
+    def test_hongguo_variants_dismiss_referral_popup_before_task_actions(self):
+        for spec in (hongguo_short_drama_spec(), hongguo_comic_spec()):
+            with self.subTest(app_id=spec.identity.app_id):
+                popup = spec.navigation.home_intercepts[0]
+                self.assertIn("推荐官弹窗", popup.marker.target_id)
+                self.assertIn("推荐官弹窗关闭", popup.close_target.target_id)
+                self.assertTrue(
+                    any(locator.query == "查看权益" for locator in popup.marker.locators)
+                )
+
+    def test_hongguo_task_page_accepts_current_reward_page_markers(self):
+        for spec in (hongguo_short_drama_spec(), hongguo_comic_spec()):
+            with self.subTest(app_id=spec.identity.app_id):
+                queries = {locator.query for locator in spec.navigation.task_marker.locators}
+                self.assertIn("新人福利", queries)
+                self.assertIn(
+                    r"连续看短剧福利|看短剧得福利|[1-9]\d*金币待领取",
+                    queries,
+                )
+
     def test_douyin_daily_coin_entry_and_header_balances_match_current_layout(self):
         spec = douyin_spec()
         first_stage = spec.check_in.stages[0]
@@ -403,6 +454,18 @@ class AppSpecLayoutTest(unittest.TestCase):
         self.assertIn(
             "百度极速版连续打卡挑战弹窗",
             {popup.marker.target_id for popup in task_page.popups},
+        )
+        self.assertIn(
+            "新版签到结果弹窗OCR",
+            {
+                locator.strategy_id
+                for target in spec.check_in.success_targets
+                for locator in target.locators
+            },
+        )
+        self.assertIn(
+            "新版签到结果确认文本",
+            {locator.strategy_id for locator in spec.check_in.close_target.locators},
         )
 
     def test_xifan_direct_rewards_respect_per_round_claim_limit(self):

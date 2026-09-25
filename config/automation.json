@@ -266,6 +266,9 @@
           "app_id": "qutoutiao",
           "enabled": false,
           "options": {
+            "exclusion_category": "low_efficiency",
+            "exclusion_reason": "近几日余额约每日增加0.03元，收益明显低于其他应用",
+            "excluded_on": "2026-09-25",
             "first_check_in_probability": 1.0,
             "execute_ad_probability": 0.8,
             "content_count_min": 3,
@@ -301,8 +304,11 @@
         },
         {
           "app_id": "ximalaya",
-          "enabled": true,
+          "enabled": false,
           "options": {
+            "exclusion_category": "low_efficiency",
+            "exclusion_reason": "平均约16分钟每轮，现有流程没有确认奖励或余额增长记录",
+            "excluded_on": "2026-09-25",
             "allow_interruptions": false,
             "audio_session_seconds_min": 600.0,
             "audio_session_seconds_center": 1200.0,
@@ -339,8 +345,11 @@
         },
         {
           "app_id": "toutiao_lite",
-          "enabled": true,
+          "enabled": false,
           "options": {
+            "exclusion_category": "low_efficiency",
+            "exclusion_reason": "最近现金余额无增长且金币约每日增加23，单位时间收益偏低",
+            "excluded_on": "2026-09-25",
             "first_check_in_probability": 1.0,
             "execute_ad_probability": 0.35,
             "content_count_min": 3,
@@ -378,6 +387,9 @@
           "app_id": "fanqie_audio",
           "enabled": false,
           "options": {
+            "exclusion_category": "risk_and_low_efficiency",
+            "exclusion_reason": "曾出现活动繁忙，平均约15分钟每轮且余额长期接近0",
+            "excluded_on": "2026-09-25",
             "allow_interruptions": false,
             "first_check_in_probability": 1.0,
             "execute_ad_probability": 0.15,
@@ -438,8 +450,11 @@
         },
         {
           "app_id": "wukong_browser",
-          "enabled": true,
+          "enabled": false,
           "options": {
+            "exclusion_category": "low_efficiency",
+            "exclusion_reason": "最近约每日增加200金币，平均约5分钟每轮，单位时间收益偏低",
+            "excluded_on": "2026-09-25",
             "first_check_in_probability": 1.0,
             "execute_ad_probability": 0.45,
             "content_count_min": 7,
@@ -515,8 +530,11 @@
         },
         {
           "app_id": "xifan_theater",
-          "enabled": true,
+          "enabled": false,
           "options": {
+            "exclusion_category": "low_efficiency",
+            "exclusion_reason": "最近现金余额无增长且金币约每日增加5，收益接近停滞",
+            "excluded_on": "2026-09-25",
             "allow_interruptions": false,
             "first_check_in_probability": 1.0,
             "content_count_min": 5,

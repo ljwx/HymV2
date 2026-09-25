@@ -51,7 +51,7 @@ class SafetyTest(unittest.TestCase):
             safety=safety,
         )
         context.actions = ActionController(context, HybridLocator(random_source))
-        return context, state
+        return context, state, clock
 
     def test_detects_account_restriction_from_ui_text(self):
         observation = Observation(
@@ -71,7 +71,7 @@ class SafetyTest(unittest.TestCase):
             ActivityInfo("com.example", "Main"),
             ui_nodes=(UiNode("1", None, text="操作过于频繁，请稍后再试"),),
         )
-        context, state = self._context(observation)
+        context, state, _ = self._context(observation)
 
         with self.assertRaises(AppRiskDetected):
             context.actions.observe(include_ui_tree=True, include_screenshot=False)
@@ -83,7 +83,7 @@ class SafetyTest(unittest.TestCase):
     def test_action_hard_limit_stops_before_next_action(self):
         observation = Observation("device-1", ActivityInfo("com.example", "Main"))
         safety = SafetySettings(max_actions_per_run=1, max_taps_per_run=1)
-        context, _ = self._context(observation, safety=safety)
+        context, _, _ = self._context(observation, safety=safety)
 
         context.enforce_action_limit("tap")
         with self.assertRaises(SafetyLimitExceeded):
@@ -92,7 +92,7 @@ class SafetyTest(unittest.TestCase):
     def test_app_cannot_raise_global_hard_limit(self):
         observation = Observation("device-1", ActivityInfo("com.example", "Main"))
         safety = SafetySettings(max_actions_per_run=1, max_taps_per_run=10)
-        context, _ = self._context(observation, safety=safety)
+        context, _, _ = self._context(observation, safety=safety)
         context.settings = AppRunSettings("app", options={"max_actions_per_run": 99})
 
         context.enforce_action_limit("tap")
@@ -107,6 +107,34 @@ class SafetyTest(unittest.TestCase):
         )
 
         self.assertIsNone(detect_app_risk(observation))
+
+    def test_runtime_budget_starts_when_app_actually_runs(self):
+        observation = Observation("device-1", ActivityInfo("com.example", "Main"))
+        safety = SafetySettings(max_runtime_seconds=60)
+        context, _, clock = self._context(observation, safety=safety)
+
+        clock.sleep(3600)
+        context.start_run_budget()
+        context.enforce_runtime_limit()
+
+        self.assertEqual(0, context.active_runtime_seconds())
+
+    def test_runtime_budget_excludes_time_while_app_is_suspended(self):
+        observation = Observation("device-1", ActivityInfo("com.example", "Main"))
+        safety = SafetySettings(max_runtime_seconds=60)
+        context, _, clock = self._context(observation, safety=safety)
+        context.start_run_budget()
+
+        clock.sleep(30)
+        context.pause_run_budget()
+        clock.sleep(3600)
+        context.resume_run_budget()
+        context.enforce_runtime_limit()
+        self.assertEqual(30, context.active_runtime_seconds())
+
+        clock.sleep(31)
+        with self.assertRaises(SafetyLimitExceeded):
+            context.enforce_runtime_limit()
 
 
 if __name__ == "__main__":

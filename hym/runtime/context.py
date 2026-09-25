@@ -71,7 +71,10 @@ class AppContext:
         self.observation_profile = observation_profile or ObservationProfile()
         self.ocr = ocr
         self.safety = safety or SafetySettings()
-        self.run_started_at = self.timing.clock.now()
+        self.run_started_at = None
+        self._active_started_at = None
+        self._active_runtime_seconds = 0.0
+        self._run_budget_started = False
         self.action_count = 0
         self.tap_count = 0
         self.swipe_count = 0
@@ -104,10 +107,50 @@ class AppContext:
     def enforce_runtime_limit(self) -> None:
         if not self.safety.enabled:
             return
-        elapsed = (self.timing.clock.now() - self.run_started_at).total_seconds()
+        if not self._run_budget_started:
+            self.start_run_budget()
+        elapsed = self.active_runtime_seconds()
         runtime_limit = self._hard_limit("max_runtime_seconds", self.safety.max_runtime_seconds)
         if elapsed > runtime_limit:
             self._raise_safety_limit("runtime", elapsed, runtime_limit)
+
+    def start_run_budget(self) -> None:
+        """Start a fresh safety budget when this app actually begins running."""
+
+        now = self.timing.clock.now()
+        self.run_started_at = now
+        self._active_started_at = now
+        self._active_runtime_seconds = 0.0
+        self._run_budget_started = True
+        self.action_count = 0
+        self.tap_count = 0
+        self.swipe_count = 0
+
+    def pause_run_budget(self) -> None:
+        if self._active_started_at is None:
+            return
+        now = self.timing.clock.now()
+        self._active_runtime_seconds += max(
+            0.0,
+            (now - self._active_started_at).total_seconds(),
+        )
+        self._active_started_at = None
+
+    def resume_run_budget(self) -> None:
+        if not self._run_budget_started:
+            self.start_run_budget()
+            return
+        if self._active_started_at is None:
+            self._active_started_at = self.timing.clock.now()
+
+    def active_runtime_seconds(self) -> float:
+        elapsed = self._active_runtime_seconds
+        if self._active_started_at is not None:
+            elapsed += max(
+                0.0,
+                (self.timing.clock.now() - self._active_started_at).total_seconds(),
+            )
+        return elapsed
 
     def enforce_action_limit(self, kind: str) -> None:
         if not self.safety.enabled:

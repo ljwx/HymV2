@@ -139,7 +139,6 @@ class WorkflowExecutor:
         self._ensure_started(context, execution)
         if execution.done:
             return None
-        context.enforce_runtime_limit()
         definition = execution.definition.steps[execution.next_index]
         result = self._run_step(context, execution.definition.workflow_id, definition)
         execution.results.append(result)
@@ -274,6 +273,7 @@ class WorkflowExecutor:
                 data={"attempt": attempts},
             )
             try:
+                context.enforce_runtime_limit()
                 outcome = definition.handler(context)
             except WorkflowYield as interruption:
                 context.emit(

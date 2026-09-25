@@ -12,6 +12,7 @@ from hym.apps.specs import (
     BalanceSpec,
     InteractionSpec,
     NavigationSpec,
+    PopupDismissSpec,
     VideoContentSpec,
     WithdrawalSpec,
 )
@@ -45,6 +46,30 @@ class HongguoVariant:
 def build_hongguo_spec(variant: HongguoVariant) -> AppSpec:
     name = variant.display_name
     profile = ObservationProfile(UiTreeSource.APPLICATION)
+    referral_popup = PopupDismissSpec(
+        marker=target(
+            f"{name}推荐官弹窗",
+            text_locator(f"{name}推荐官文本", "红果推荐官", contains=True),
+            text_locator(f"{name}查看权益文本", "查看权益", priority=21),
+            text_locator(
+                f"{name}赠送好友会员文本",
+                "赠送好友VIP会员",
+                contains=True,
+                priority=22,
+            ),
+            ocr_locator(
+                f"{name}推荐官OCR",
+                r"红果推荐官|查看权益|赠送好友\s*VIP会员",
+                mode="regex",
+                region=Rect(0.12, 0.18, 0.88, 0.70),
+                confidence=0.4,
+            ),
+        ),
+        close_target=target(
+            f"{name}推荐官弹窗关闭",
+            coordinate_locator(f"{name}推荐官关闭坐标", Point(0.50, 0.75)),
+        ),
+    )
     home_tab = target(
         f"{name}首页入口",
         text_locator(f"{name}首页底栏文本", "首页", region=Rect(0.0, 0.90, 0.28, 1.0)),
@@ -101,6 +126,22 @@ def build_hongguo_spec(variant: HongguoVariant) -> AppSpec:
         text_locator(f"{name}现金收益文本", "现金收益", contains=True, priority=21),
         text_locator(f"{name}新人福利文本", "新人", contains=True, priority=22),
         ocr_locator(f"{name}金币收益OCR", "金币收益", confidence=0.45, priority=80),
+        ocr_locator(
+            f"{name}新人福利OCR",
+            "新人福利",
+            mode="exact",
+            region=Rect(0.02, 0.18, 0.55, 0.32),
+            confidence=0.4,
+            priority=81,
+        ),
+        ocr_locator(
+            f"{name}连续看短剧福利OCR",
+            r"连续看短剧福利|看短剧得福利|[1-9]\d*金币待领取",
+            mode="regex",
+            region=Rect(0.02, 0.22, 0.95, 0.92),
+            confidence=0.4,
+            priority=82,
+        ),
         required=True,
     )
     return AppSpec(
@@ -118,6 +159,8 @@ def build_hongguo_spec(variant: HongguoVariant) -> AppSpec:
             task_marker=task_marker,
             reselect_home_tab=True,
             select_home_tab_before_task=False,
+            launch_intercepts=(referral_popup,),
+            home_intercepts=(referral_popup,),
             home_page=PageSpec(
                 f"{variant.app_id}.home",
                 variant.package_name,
@@ -337,10 +380,11 @@ class HongguoDailyCoinRewardTask:
                 confidence=0.4,
             ),
         )
-        available_result = context.actions.resolve(available, include_screenshot=True)
+        available_match = context.actions.resolve_many((available,), include_screenshot=True)
+        available_result = available_match[1] if available_match is not None else None
         amount = _number(
             available_result.target.evidence
-            if available_result.target is not None
+            if available_result is not None and available_result.target is not None
             else None
         )
         claim = target(
@@ -358,7 +402,11 @@ class HongguoDailyCoinRewardTask:
                 confidence=0.45,
             ),
         )
-        if available_result.target is None or not context.actions.tap_target(claim, timeout=1.5):
+        if (
+            available_result is None
+            or available_result.target is None
+            or not context.actions.tap_target(claim, timeout=1.5)
+        ):
             return StepOutcome.skipped("今天没有可领取的天天金币")
         context.timing.operation_delay()
         success = target(
@@ -417,8 +465,9 @@ class HongguoCheckInTask:
                 confidence=0.4,
             ),
         )
-        resolved = context.actions.resolve(action, include_screenshot=True)
-        if not resolved.found or resolved.target is None:
+        resolved_match = context.actions.resolve_many((action,), include_screenshot=True)
+        resolved = resolved_match[1] if resolved_match is not None else None
+        if resolved is None or not resolved.found or resolved.target is None:
             return StepOutcome.skipped("当前没有可领取的签到弹窗")
         amount = _number(resolved.target.evidence)
         context.mark_daily_action(
@@ -487,7 +536,11 @@ def _number(value: str | None) -> Decimal | None:
 
 def create_hongguo_plugin(spec: AppSpec) -> ComposedAppPlugin:
     navigation = NavigationController(spec)
-    task_page = TaskPagePopupNavigator(navigation, (), check_after_entry=True)
+    task_page = TaskPagePopupNavigator(
+        navigation,
+        spec.navigation.home_intercepts,
+        check_after_entry=True,
+    )
     tasks = create_daily_task_set(
         spec,
         navigation=navigation,

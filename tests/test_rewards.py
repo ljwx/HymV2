@@ -6,7 +6,14 @@ from hym.apps.app_specs import kuaishou_spec, qutoutiao_spec
 from hym.apps.app_specs.toutiao_lite import ToutiaoNovelBonusTask
 from hym.core.models import ActivityInfo, ImageFrame, Observation, OcrText, Rect, WorkflowStatus
 from hym.runtime.context import DailyActionStatus
-from hym.runtime.rewards import AdRewardTask, BalanceTask, CheckInTask, DurationRewardTask, WithdrawalTask
+from hym.runtime.rewards import (
+    AdRewardTask,
+    BalanceTask,
+    CheckInTask,
+    DurationRewardTask,
+    WithdrawalTask,
+    _first_amount_in_region,
+)
 
 
 class StubActions:
@@ -67,6 +74,21 @@ def context(actions):
 
 
 class RewardTaskTest(unittest.TestCase):
+    def test_withdrawal_available_amount_can_require_currency_unit(self):
+        texts = (
+            OcrText("7873火龙币", Rect(0.10, 0.18, 0.30, 0.22), 0.99, "test"),
+            OcrText("可提现0.78元", Rect(0.10, 0.23, 0.30, 0.27), 0.99, "test"),
+        )
+
+        amount = _first_amount_in_region(
+            texts,
+            Rect(0.05, 0.10, 0.60, 0.30),
+            2,
+            pattern=r"(?:[¥￥]\s*)?(\d[\d,]*(?:\.\d+)?)\s*元",
+        )
+
+        self.assertEqual(78, amount)
+
     def test_optional_reward_navigation_failures_are_skipped(self):
         events = []
         daily = {}

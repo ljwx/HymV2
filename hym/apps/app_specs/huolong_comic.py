@@ -202,6 +202,7 @@ def huolong_comic_spec() -> AppSpec:
             available_region=Rect(0.08, 0.12, 0.62, 0.29),
             minimum_region=Rect(0.03, 0.30, 0.97, 0.63),
             details_region=Rect(0.03, 0.27, 0.97, 0.90),
+            available_amount_pattern=r"(?:[¥￥]\s*)?(\d[\d,]*(?:\.\d+)?)\s*元",
         ),
         ad=None,
         ad_entry=None,

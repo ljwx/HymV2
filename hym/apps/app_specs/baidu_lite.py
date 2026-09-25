@@ -282,12 +282,20 @@ def baidu_lite_spec() -> AppSpec:
                         priority=81,
                     ),
                     ocr_locator(
+                        "新版签到结果弹窗OCR",
+                        r"(?:明日签到|已连续签到\d+天)",
+                        mode="regex",
+                        region=Rect(0.08, 0.12, 0.92, 0.30),
+                        confidence=0.4,
+                        priority=82,
+                    ),
+                    ocr_locator(
                         "任务页明日签到OCR",
                         "明日签到",
                         mode="contains",
                         region=Rect(0.04, 0.62, 0.96, 0.80),
                         confidence=0.4,
-                        priority=82,
+                        priority=83,
                     ),
                     required=True,
                 ),
@@ -295,7 +303,16 @@ def baidu_lite_spec() -> AppSpec:
             close_target=target(
                 "百度极速版签到奖励直接领取",
                 text_locator("直接领取文本", "直接领取"),
+                text_locator("新版签到结果确认文本", "我知道了", priority=21),
                 ocr_locator("直接领取OCR", "直接领取", mode="exact", confidence=0.45),
+                ocr_locator(
+                    "新版签到结果确认OCR",
+                    "我知道了",
+                    mode="exact",
+                    region=Rect(0.16, 0.68, 0.84, 0.82),
+                    confidence=0.45,
+                    priority=81,
+                ),
             ),
         ),
         balance=BalanceSpec(

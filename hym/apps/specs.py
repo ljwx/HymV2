@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field, fields, is_dataclass
 from typing import Any, Mapping, TypeAlias
 
@@ -141,6 +142,7 @@ class WithdrawalSpec:
     page_wait_seconds: float = 4.0
     close_back_count: int = 1
     max_tiers: int = 3
+    available_amount_pattern: str | None = None
 
     def __post_init__(self) -> None:
         if not self.entry_sequence:
@@ -157,6 +159,8 @@ class WithdrawalSpec:
             raise ValueError("提现页面返回次数不能小于零")
         if not 1 <= self.max_tiers <= 6:
             raise ValueError("提现档位采集数量必须位于 1 到 6 之间")
+        if self.available_amount_pattern is not None:
+            re.compile(self.available_amount_pattern)
 
 
 @dataclass(frozen=True, slots=True)
