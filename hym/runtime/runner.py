@@ -10,7 +10,13 @@ from hym.adapters.airtest_poco import AirtestPocoDeviceFactory
 from hym.adapters.control import HttpRemoteControlClient
 from hym.adapters.local import AtomicJsonStateStore, LocalArtifactStore, SystemClock, SystemRandomSource
 from hym.apps.registry import AppPlugin, AppRegistry, create_configured_registry
-from hym.core.config import AppRunSettings, DeviceRunSettings, RuntimeSettings, load_runtime_settings
+from hym.core.config import (
+    AppRunSettings,
+    DeviceRunSettings,
+    RuntimeSettings,
+    SafetySettings,
+    load_runtime_settings,
+)
 from hym.core.control import TaskScope
 from hym.core.events import (
     AutomationEvent,
@@ -43,6 +49,7 @@ from hym.runtime.interruption import (
 from hym.runtime.lease import DeviceBusyError, DeviceLease
 from hym.runtime.schedule import DailyAppScheduler
 from hym.runtime.session import DeviceSession
+from hym.runtime.safety import AppRiskDetected, detect_app_risk
 from hym.runtime.workflow import WorkflowExecution, WorkflowExecutor
 
 
@@ -51,6 +58,8 @@ def run_device_from_config(
     device_id: str,
     once: bool,
     app_ids: Iterable[str] | None = None,
+    task_scope: TaskScope = TaskScope.FULL,
+    observe_only: bool = False,
 ) -> int:
     settings = load_runtime_settings(config_path)
     device = next((item for item in settings.devices if item.descriptor.device_id == device_id), None)
@@ -67,7 +76,33 @@ def run_device_from_config(
         config_path,
         (app.app_id for app in device.apps if app.enabled),
     )
-    return DeviceWorker(settings, device, registry).run(once=once)
+    return DeviceWorker(settings, device, registry).run(
+        once=once,
+        task_scope=task_scope,
+        observe_only=observe_only,
+    )
+
+
+def clear_app_risk_blocks(
+    config_path: str | Path,
+    device_id: str,
+    app_ids: Iterable[str],
+) -> int:
+    settings = load_runtime_settings(config_path)
+    device = next((item for item in settings.devices if item.descriptor.device_id == device_id), None)
+    if device is None:
+        raise ValueError(f"配置中没有设备: {device_id}")
+    selected = set(app_ids)
+    configured = {app.app_id for app in device.apps}
+    missing = selected - configured
+    if not selected or missing:
+        names = "、".join(sorted(missing or selected))
+        raise ValueError(f"设备 {device_id} 没有配置 App: {names}")
+    state = AtomicJsonStateStore(settings.state_dir / f"{safe_id(device_id)}.json")
+    for app_id in sorted(selected):
+        state.set(f"{device_id}:{app_id}", "runtime:risk_block", None)
+        print(f"已清除风险熔断: {app_id}", flush=True)
+    return 0
 
 
 @dataclass(slots=True)
@@ -149,15 +184,31 @@ class DeviceWorker:
             else None
         )
 
-    def run(self, *, once: bool) -> int:
+    def run(
+        self,
+        *,
+        once: bool,
+        task_scope: TaskScope = TaskScope.FULL,
+        observe_only: bool = False,
+    ) -> int:
         try:
             with self.lease:
                 if once:
                     if not self.session.connect():
                         return 2
                     try:
-                        self._run_cycle()
-                        return 0
+                        status = (
+                            self._run_observation_cycle()
+                            if observe_only
+                            else self._run_cycle(
+                                task_scope=task_scope,
+                                force=task_scope is not TaskScope.FULL,
+                                sequential=task_scope is not TaskScope.FULL,
+                            )
+                        )
+                        # 一次性验证已经真实执行过时不由 supervisor 自动重放；
+                        # partial 的细节由结构化事件呈现，只有整轮失败才返回非零。
+                        return 0 if status in {"success", "skipped", "partial"} else 2
                     finally:
                         self.session.close()
 
@@ -258,6 +309,109 @@ class DeviceWorker:
             )
             return 3
 
+    def _run_observation_cycle(self) -> str:
+        """只启动、观察和留存现场，不执行任何点击、滑动或业务状态写入。"""
+
+        trace_id = uuid4().hex
+        self._cycle_business_date = self.clock.now().astimezone().date()
+        self._emit_worker_event(
+            trace_id,
+            "runtime.observe.started",
+            "只读观察开始",
+            "开始只读观察应用页面",
+            status="started",
+        )
+        unlock = self.session.unlock()
+        if not unlock.succeeded:
+            self._emit_worker_event(
+                trace_id,
+                "runtime.observe.finished",
+                "只读观察结束",
+                f"设备解锁失败: {unlock.message}",
+                level=EventLevel.ERROR,
+                status="failed",
+            )
+            return "failed"
+
+        observed = 0
+        issues = 0
+        safety = getattr(self.settings, "safety", SafetySettings())
+        for app_settings in self.device_settings.apps:
+            if not app_settings.enabled:
+                continue
+            namespace = f"{self.session.descriptor.device_id}:{app_settings.app_id}"
+            risk_block = self.state.get(namespace, "runtime:risk_block", None)
+            if safety.enabled and isinstance(risk_block, dict):
+                self._emit_worker_event(
+                    trace_id,
+                    "app.risk.blocked",
+                    "应用已被风险熔断",
+                    f"{app_settings.app_id} 已冻结，本次仅允许只读复核",
+                    level=EventLevel.WARNING,
+                    status="blocked",
+                    app_id=app_settings.app_id,
+                    data=risk_block,
+                )
+                issues += 1
+            plugin = self.registry.get(app_settings.app_id)
+            if plugin is None:
+                issues += 1
+                continue
+            context = self._create_context(trace_id, app_settings, plugin)
+            started = self.session.start_app(plugin.spec.identity)
+            if not started.succeeded:
+                issues += 1
+                continue
+            context.timing.wait(float(context.option("launch_wait_seconds", 6.0)))
+            try:
+                observation = context.actions.observe(
+                    include_ui_tree=True,
+                    include_screenshot=True,
+                )
+                if observation is None:
+                    issues += 1
+                    continue
+                artifacts = context.diagnostics.capture(
+                    f"{app_settings.app_id}-observe-only",
+                    observation,
+                    metadata={"mode": "observe_only"},
+                )
+                context.emit(
+                    "app.observe.finished",
+                    "应用只读观察完成",
+                    "已保存当前页面，不执行任何点击或滑动",
+                    status="success",
+                    data={
+                        "activity": observation.activity.activity_name,
+                        "node_count": len(observation.ui_nodes),
+                    },
+                    artifacts=artifacts,
+                )
+                observed += 1
+                if safety.enabled and safety.risk_detection_enabled:
+                    signal = detect_app_risk(observation, self.ocr)
+                    if signal is not None:
+                        context.block_for_risk(signal)
+            except AppRiskDetected:
+                issues += 1
+            finally:
+                self.session.stop_app(plugin.spec.identity)
+
+        locked = self.session.press(SystemKey.SLEEP)
+        if not locked.succeeded:
+            issues += 1
+        status = "success" if not issues else ("partial" if observed else "failed")
+        self._emit_worker_event(
+            trace_id,
+            "runtime.observe.finished",
+            "只读观察结束",
+            f"只读观察完成：成功 {observed}、问题 {issues}",
+            level=EventLevel.INFO if not issues else EventLevel.WARNING,
+            status=status,
+            data={"app_observed": observed, "issue_count": issues},
+        )
+        return status
+
     def _run_cycle(
         self,
         *,
@@ -318,10 +472,55 @@ class DeviceWorker:
         jobs: list[_AppJob] = []
         issue_count = 0
         successful_app_count = 0
+        already_done_app_count = 0
+        skipped_app_count = 0
+        failed_app_count = 0
+        step_success_count = 0
+        step_already_done_count = 0
+        step_skipped_count = 0
+        step_failed_count = 0
+        safety = getattr(self.settings, "safety", SafetySettings())
         for app_settings in self.device_settings.apps:
             if not app_settings.enabled:
                 continue
             if app_ids is not None and app_settings.app_id not in app_ids:
+                continue
+            namespace = f"{self.session.descriptor.device_id}:{app_settings.app_id}"
+            risk_block = self.state.get(namespace, "runtime:risk_block", None)
+            if safety.enabled and isinstance(risk_block, dict):
+                self._emit_worker_event(
+                    trace_id,
+                    "app.risk.blocked",
+                    "应用已被风险熔断",
+                    f"{app_settings.app_id} 已冻结，需人工确认后清除风险块",
+                    level=EventLevel.ERROR,
+                    status="blocked",
+                    app_id=app_settings.app_id,
+                    data=risk_block,
+                )
+                issue_count += 1
+                failed_app_count += 1
+                continue
+            run_key = f"safety:{self._cycle_business_date.isoformat()}:run_count"
+            run_record = self.state.get(namespace, run_key, {})
+            run_count = int(run_record.get("count", 0)) if isinstance(run_record, dict) else 0
+            configured_run_limit = int(
+                app_settings.options.get("daily_run_limit", safety.daily_run_limit)
+            )
+            run_limit = min(max(1, configured_run_limit), safety.daily_run_limit)
+            if safety.enabled and run_count >= run_limit:
+                self._emit_worker_event(
+                    trace_id,
+                    "app.safety.daily_limit_reached",
+                    "应用每日运行上限",
+                    f"{app_settings.app_id} 今天已运行 {run_count} 次，跳过本轮",
+                    level=EventLevel.WARNING,
+                    status="skipped",
+                    app_id=app_settings.app_id,
+                    data={"run_count": run_count, "run_limit": run_limit},
+                )
+                issue_count += 1
+                skipped_app_count += 1
                 continue
             scheduler = getattr(self, "scheduler", None)
             if (
@@ -342,6 +541,7 @@ class DeviceWorker:
                     app_id=app_settings.app_id,
                 )
                 issue_count += 1
+                failed_app_count += 1
                 continue
             if task_scope is TaskScope.AD_REWARD:
                 app_settings = replace(
@@ -371,6 +571,7 @@ class DeviceWorker:
                     status="skipped",
                 )
                 issue_count += 1
+                skipped_app_count += 1
                 continue
             jobs.append(
                 _AppJob(
@@ -385,7 +586,7 @@ class DeviceWorker:
                 )
             )
 
-        if force and not jobs:
+        if force and not jobs and not issue_count:
             issue_count += 1
             self._emit_worker_event(
                 trace_id,
@@ -401,6 +602,16 @@ class DeviceWorker:
             context = job.context
             if not job.started:
                 job.started = True
+                if safety.enabled:
+                    namespace = context.namespace
+                    key = f"safety:{context.business_date.isoformat()}:run_count"
+                    record = self.state.get(namespace, key, {})
+                    count = int(record.get("count", 0)) if isinstance(record, dict) else 0
+                    self.state.set(
+                        namespace,
+                        key,
+                        {"count": count + 1, "last_started_at": self.clock.now().isoformat()},
+                    )
                 scheduler = getattr(self, "scheduler", None)
                 if scheduler is not None:
                     scheduler.mark_started(job.settings.app_id, job.settings.options)
@@ -429,6 +640,7 @@ class DeviceWorker:
             except Exception as error:
                 self._record_unhandled_app_error(job, error)
                 issue_count += 1
+                failed_app_count += 1
                 job.completed = True
                 self._finish_app(context, job.plugin.spec.identity)
                 current_index = self._rest_before_next_app(jobs, current_index)
@@ -454,6 +666,23 @@ class DeviceWorker:
 
             if job.execution.done:
                 workflow_result = executor.finish(context, job.execution)
+                step_success_count += sum(
+                    step.status is WorkflowStatus.SUCCESS for step in workflow_result.steps
+                )
+                step_already_done_count += sum(
+                    step.status is WorkflowStatus.ALREADY_DONE for step in workflow_result.steps
+                )
+                step_skipped_count += sum(
+                    step.status is WorkflowStatus.SKIPPED for step in workflow_result.steps
+                )
+                step_failed_count += sum(
+                    step.status not in {
+                        WorkflowStatus.SUCCESS,
+                        WorkflowStatus.ALREADY_DONE,
+                        WorkflowStatus.SKIPPED,
+                    }
+                    for step in workflow_result.steps
+                )
                 context.emit(
                     "app.finished",
                     "应用任务结束",
@@ -485,11 +714,15 @@ class DeviceWorker:
                 )
                 if workflow_result.status in {
                     WorkflowStatus.SUCCESS,
-                    WorkflowStatus.ALREADY_DONE,
-                    WorkflowStatus.SKIPPED,
                 }:
                     successful_app_count += 1
+                elif workflow_result.status is WorkflowStatus.ALREADY_DONE:
+                    already_done_app_count += 1
+                elif workflow_result.status is WorkflowStatus.SKIPPED:
+                    skipped_app_count += 1
+                    issue_count += 1
                 else:
+                    failed_app_count += 1
                     issue_count += 1
                 job.completed = True
                 self._finish_app(context, job.plugin.spec.identity)
@@ -529,18 +762,33 @@ class DeviceWorker:
         cycle_status = "success"
         cycle_level = EventLevel.INFO
         if issue_count:
-            cycle_status = "partial" if successful_app_count else "failed"
-            cycle_level = EventLevel.WARNING if successful_app_count else EventLevel.ERROR
+            completed = successful_app_count + already_done_app_count
+            cycle_status = "partial" if completed or skipped_app_count else "failed"
+            cycle_level = EventLevel.WARNING if cycle_status == "partial" else EventLevel.ERROR
+        completed = successful_app_count + already_done_app_count
         self._emit_worker_event(
             trace_id,
             "runtime.cycle.finished",
             "执行轮次结束",
-            f"本轮设备任务执行结束，完整完成 {successful_app_count} 个应用，异常 {issue_count} 处",
+            (
+                f"本轮结束：成功 {successful_app_count}、已完成 {already_done_app_count}、"
+                f"跳过 {skipped_app_count}、失败 {failed_app_count}；"
+                f"步骤成功 {step_success_count}、已完成 {step_already_done_count}、"
+                f"跳过 {step_skipped_count}、失败 {step_failed_count}"
+            ),
             level=cycle_level,
             status=cycle_status,
             data={
                 "duration_ms": max(0, int((self.clock.now() - cycle_started).total_seconds() * 1000)),
                 "app_succeeded": successful_app_count,
+                "app_already_done": already_done_app_count,
+                "app_completed": completed,
+                "app_skipped": skipped_app_count,
+                "app_failed": failed_app_count,
+                "step_succeeded": step_success_count,
+                "step_already_done": step_already_done_count,
+                "step_skipped": step_skipped_count,
+                "step_failed": step_failed_count,
                 "issue_count": issue_count,
             },
         )
@@ -577,6 +825,7 @@ class DeviceWorker:
                 ObservationProfile(),
             ),
             ocr=self.ocr,
+            safety=getattr(self.settings, "safety", SafetySettings()),
         )
         context.actions = ActionController(context, self.locator)
         return context

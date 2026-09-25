@@ -1,0 +1,113 @@
+import unittest
+
+from hym.core.config import AppRunSettings, BehaviorSettings, SafetySettings
+from hym.core.events import InMemoryEventSink
+from hym.core.models import (
+    ActionStatus,
+    ActivityInfo,
+    AppIdentity,
+    DeviceDescriptor,
+    Observation,
+    ObservationResult,
+    UiNode,
+)
+from hym.locators.hybrid import HybridLocator
+from hym.runtime.actions import ActionController
+from hym.runtime.behavior import BehaviorTiming
+from hym.runtime.context import AppContext
+from hym.runtime.safety import AppRiskDetected, AppRiskKind, SafetyLimitExceeded, detect_app_risk
+from hym.testing import DeterministicRandom, FakeClock, InMemoryStateStore
+
+
+class _Session:
+    descriptor = DeviceDescriptor("device-1")
+
+    def __init__(self, observation):
+        self.observation = observation
+
+    def observe(self, request):
+        return ObservationResult(ActionStatus.SUCCESS, self.observation)
+
+
+class _Diagnostics:
+    def capture(self, *args, **kwargs):
+        return ()
+
+
+class SafetyTest(unittest.TestCase):
+    def _context(self, observation, *, safety=None):
+        clock = FakeClock()
+        random_source = DeterministicRandom()
+        state = InMemoryStateStore()
+        context = AppContext(
+            app=AppIdentity("app", "com.example", "示例"),
+            settings=AppRunSettings("app"),
+            session=_Session(observation),
+            timing=BehaviorTiming(BehaviorSettings(), clock, random_source),
+            random_source=random_source,
+            state=state,
+            events=InMemoryEventSink(),
+            diagnostics=_Diagnostics(),
+            safety=safety,
+        )
+        context.actions = ActionController(context, HybridLocator(random_source))
+        return context, state
+
+    def test_detects_account_restriction_from_ui_text(self):
+        observation = Observation(
+            "device-1",
+            ActivityInfo("com.example", "Main"),
+            ui_nodes=(UiNode("1", None, text="账号异常，请联系客服"),),
+        )
+
+        signal = detect_app_risk(observation)
+
+        self.assertIsNotNone(signal)
+        self.assertEqual(AppRiskKind.ACCOUNT_RESTRICTED, signal.kind)
+
+    def test_observation_persists_risk_block_and_stops_workflow(self):
+        observation = Observation(
+            "device-1",
+            ActivityInfo("com.example", "Main"),
+            ui_nodes=(UiNode("1", None, text="操作过于频繁，请稍后再试"),),
+        )
+        context, state = self._context(observation)
+
+        with self.assertRaises(AppRiskDetected):
+            context.actions.observe(include_ui_tree=True, include_screenshot=False)
+
+        block = state.get(context.namespace, "runtime:risk_block")
+        self.assertEqual("activity_busy", block["kind"])
+        self.assertTrue(block["requires_manual_clear"])
+
+    def test_action_hard_limit_stops_before_next_action(self):
+        observation = Observation("device-1", ActivityInfo("com.example", "Main"))
+        safety = SafetySettings(max_actions_per_run=1, max_taps_per_run=1)
+        context, _ = self._context(observation, safety=safety)
+
+        context.enforce_action_limit("tap")
+        with self.assertRaises(SafetyLimitExceeded):
+            context.enforce_action_limit("tap")
+
+    def test_app_cannot_raise_global_hard_limit(self):
+        observation = Observation("device-1", ActivityInfo("com.example", "Main"))
+        safety = SafetySettings(max_actions_per_run=1, max_taps_per_run=10)
+        context, _ = self._context(observation, safety=safety)
+        context.settings = AppRunSettings("app", options={"max_actions_per_run": 99})
+
+        context.enforce_action_limit("tap")
+        with self.assertRaises(SafetyLimitExceeded):
+            context.enforce_action_limit("tap")
+
+    def test_generic_retry_message_is_not_a_permanent_risk_block(self):
+        observation = Observation(
+            "device-1",
+            ActivityInfo("com.example", "Main"),
+            ui_nodes=(UiNode("1", None, text="网络开小差了，请稍后再试"),),
+        )
+
+        self.assertIsNone(detect_app_risk(observation))
+
+
+if __name__ == "__main__":
+    unittest.main()

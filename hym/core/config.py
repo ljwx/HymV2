@@ -258,6 +258,27 @@ class AppRunSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class SafetySettings:
+    """跨 App 的硬限制；App options 可用同名字段进一步收紧。"""
+
+    enabled: bool = True
+    risk_detection_enabled: bool = True
+    daily_run_limit: int = 4
+    max_runtime_seconds: float = 3600.0
+    max_actions_per_run: int = 180
+    max_taps_per_run: int = 100
+    max_swipes_per_run: int = 60
+
+    def __post_init__(self) -> None:
+        if self.daily_run_limit < 1:
+            raise ValueError("单 App 每日运行上限必须大于零")
+        if self.max_runtime_seconds <= 0:
+            raise ValueError("单 App 运行时长上限必须大于零")
+        if min(self.max_actions_per_run, self.max_taps_per_run, self.max_swipes_per_run) < 1:
+            raise ValueError("动作硬上限必须大于零")
+
+
+@dataclass(frozen=True, slots=True)
 class DeviceRunSettings:
     descriptor: DeviceDescriptor
     apps: tuple[AppRunSettings, ...]
@@ -274,6 +295,7 @@ class RuntimeSettings:
     processes: ProcessSettings
     diagnostics: DiagnosticsSettings
     devices: tuple[DeviceRunSettings, ...]
+    safety: SafetySettings = field(default_factory=SafetySettings)
     interruptions: InterruptionSettings = field(default_factory=InterruptionSettings)
     log_dir: Path = Path("runtime/logs")
     state_dir: Path = Path("runtime/state")
@@ -310,6 +332,7 @@ def load_runtime_settings(path: str | Path) -> RuntimeSettings:
     reporting = ReportingSettings(**reporting_values)
     processes = ProcessSettings(**raw.get("processes", {}))
     diagnostics = DiagnosticsSettings(**raw.get("diagnostics", {}))
+    safety = SafetySettings(**raw.get("safety", {}))
     interruption_values = dict(raw.get("interruptions", {}))
     _fill_range_defaults(
         interruption_values,
@@ -339,6 +362,7 @@ def load_runtime_settings(path: str | Path) -> RuntimeSettings:
         reporting=reporting,
         processes=processes,
         diagnostics=diagnostics,
+        safety=safety,
         devices=devices,
         interruptions=interruptions,
         log_dir=_resolve_path(base_dir, paths.get("logs", "runtime/logs")),

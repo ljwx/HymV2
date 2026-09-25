@@ -35,6 +35,15 @@
     "observation_attempts": 2,
     "health_check_interval_seconds": 0.0
   },
+  "safety": {
+    "enabled": true,
+    "risk_detection_enabled": true,
+    "daily_run_limit": 4,
+    "max_runtime_seconds": 3600.0,
+    "max_actions_per_run": 180,
+    "max_taps_per_run": 100,
+    "max_swipes_per_run": 60
+  },
   "vision": {
     "enable_image_matching": true,
     "enable_ocr": true,

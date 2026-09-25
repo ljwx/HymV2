@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Iterable
 
 from hym.core.config import DeviceRunSettings, load_runtime_settings
+from hym.core.control import TaskScope
 from hym.runtime.runner import run_device_from_config
 
 
@@ -25,6 +26,8 @@ def run_supervised(
     once: bool,
     device_ids: Iterable[str] | None = None,
     app_ids: Iterable[str] | None = None,
+    task_scope: TaskScope = TaskScope.FULL,
+    observe_only: bool = False,
 ) -> int:
     """为每台设备启动独立进程，异常退出时做有限重启。"""
 
@@ -47,7 +50,7 @@ def run_supervised(
     process_context = multiprocessing.get_context("spawn")
     slots = [_WorkerSlot(device) for device in devices]
     for slot in slots:
-        _start_worker(process_context, slot, path, once, selected_apps)
+        _start_worker(process_context, slot, path, once, selected_apps, task_scope, observe_only)
 
     try:
         while any(not slot.finished for slot in slots):
@@ -60,7 +63,15 @@ def run_supervised(
                     slot.finished = True
                 elif slot.restarts < settings.processes.restart_limit:
                     slot.restarts += 1
-                    _start_worker(process_context, slot, path, once, selected_apps)
+                    _start_worker(
+                        process_context,
+                        slot,
+                        path,
+                        once,
+                        selected_apps,
+                        task_scope,
+                        observe_only,
+                    )
                 else:
                     slot.finished = True
                     print(
@@ -87,8 +98,19 @@ def _worker_entry(
     device_id: str,
     once: bool,
     app_ids: tuple[str, ...],
+    task_scope: TaskScope,
+    observe_only: bool,
 ) -> None:
-    raise SystemExit(run_device_from_config(config_path, device_id, once, app_ids=app_ids))
+    raise SystemExit(
+        run_device_from_config(
+            config_path,
+            device_id,
+            once,
+            app_ids=app_ids,
+            task_scope=task_scope,
+            observe_only=observe_only,
+        )
+    )
 
 
 def _start_worker(
@@ -97,11 +119,20 @@ def _start_worker(
     config_path: Path,
     once: bool,
     app_ids: Iterable[str],
+    task_scope: TaskScope,
+    observe_only: bool,
 ) -> None:
     selected_apps = tuple(app_ids)
     process = process_context.Process(
         target=_worker_entry,
-        args=(str(config_path), slot.device.descriptor.device_id, once, selected_apps),
+        args=(
+            str(config_path),
+            slot.device.descriptor.device_id,
+            once,
+            selected_apps,
+            task_scope,
+            observe_only,
+        ),
         name=f"hym-{_safe_id(slot.device.descriptor.device_id)}",
     )
     process.start()

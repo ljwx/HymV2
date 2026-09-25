@@ -11,6 +11,7 @@ from hym.core.ports import LocatorPort
 from hym.core.pages import PageMatchResult, PageMatchStatus, PageSpec
 from hym.core.targets import LocatorKind, ResolveResult, ResolveStatus, ResolvedTarget, TargetSpec
 from hym.runtime.context import AppContext
+from hym.runtime.safety import detect_app_risk
 
 _VISION_KINDS = {LocatorKind.OCR_TEXT, LocatorKind.IMAGE}
 _UI_KINDS = {
@@ -226,6 +227,7 @@ class ActionController:
             self.context.timing.clock.sleep(0.3)
 
     def tap_resolved(self, target: ResolvedTarget) -> bool:
+        self.context.enforce_action_limit("tap")
         point = self._touch_point(target)
         return self.context.session.tap(point, self.context.timing.touch_duration()).succeeded
 
@@ -257,6 +259,7 @@ class ActionController:
                 )
             return False
         point = self._touch_point(result.target)
+        self.context.enforce_action_limit("tap")
         action = self.context.session.tap(point, self.context.timing.touch_duration())
         self.context.emit(
             "action.tap.finished",
@@ -305,7 +308,13 @@ class ActionController:
             )
         )
         if result.succeeded:
-            return result.observation
+            observation = result.observation
+            if self.context.safety.enabled and self.context.safety.risk_detection_enabled:
+                # 常规流程只复用已经取得的 UI/OCR 文本，不为风控检测新增全屏 OCR。
+                signal = detect_app_risk(observation)
+                if signal is not None:
+                    self.context.block_for_risk(signal)
+            return observation
         self.context.emit(
             "observation.failed",
             "页面观察失败",
@@ -316,11 +325,13 @@ class ActionController:
         return None
 
     def press(self, key: SystemKey) -> bool:
+        self.context.enforce_action_limit("press")
         return self.context.session.press(key).succeeded
 
     def input_text(self, value: str) -> bool:
         if not value:
             return False
+        self.context.enforce_action_limit("text")
         action = self.context.session.input_text(value)
         self.context.emit(
             "action.text_input.finished",
@@ -334,6 +345,7 @@ class ActionController:
         return action.succeeded
 
     def swipe_up(self) -> bool:
+        self.context.enforce_action_limit("swipe")
         settings = self.context.timing.settings
         x = self.context.random.uniform(settings.swipe_x_min, settings.swipe_x_max)
         gesture = SwipeGesture(
@@ -344,6 +356,7 @@ class ActionController:
         return self.context.session.swipe(gesture).succeeded
 
     def swipe_down(self) -> bool:
+        self.context.enforce_action_limit("swipe")
         settings = self.context.timing.settings
         x = self.context.random.uniform(settings.swipe_x_min, settings.swipe_x_max)
         gesture = SwipeGesture(

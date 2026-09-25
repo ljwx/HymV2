@@ -1,12 +1,13 @@
 import unittest
 
 from hym.core.config import AppRunSettings, BehaviorSettings
+from hym.core.control import TaskScope
 from hym.core.events import InMemoryEventSink
-from hym.core.models import AppIdentity, DeviceDescriptor, WorkflowStatus
+from hym.core.models import AppIdentity, DeviceDescriptor, StepResult, WorkflowStatus
 from hym.runtime.behavior import BehaviorTiming
 from hym.runtime.context import AppContext
 from hym.runtime.interruption import InterruptionKind, InterruptionRequest, WorkflowYield
-from hym.runtime.workflow import StepDefinition, StepOutcome, WorkflowExecutor
+from hym.runtime.workflow import StepDefinition, StepOutcome, WorkflowExecutor, _workflow_status
 from hym.testing import DeterministicRandom, FakeClock, InMemoryStateStore
 
 
@@ -41,6 +42,29 @@ class WorkflowDiagnosticsTest(unittest.TestCase):
             diagnostics=self.diagnostics,
             diagnostic_failure_threshold=3,
         )
+
+    def test_scoped_workflow_does_not_hide_skipped_business_step_behind_setup(self):
+        now = self.clock.now()
+        results = (
+            StepResult("启动", WorkflowStatus.SUCCESS, now, now),
+            StepResult("签到", WorkflowStatus.SKIPPED, now, now),
+        )
+        definitions = (
+            StepDefinition(
+                "启动",
+                "启动",
+                lambda _: StepOutcome.success(),
+                task_scope=TaskScope.SETUP,
+            ),
+            StepDefinition(
+                "签到",
+                "签到",
+                lambda _: StepOutcome.success(),
+                task_scope=TaskScope.CHECK_IN,
+            ),
+        )
+
+        self.assertEqual(WorkflowStatus.SKIPPED, _workflow_status(results, definitions))
 
     def test_captures_only_after_three_consecutive_failures(self):
         step = StepDefinition("关键步骤", "关键步骤", lambda _: StepOutcome.failure("没有找到入口"))

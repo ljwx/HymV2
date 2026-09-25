@@ -306,6 +306,7 @@ class DeviceWorkerSchedulingTest(unittest.TestCase):
         worker.device_settings = SimpleNamespace(apps=app_settings)
         worker.registry = SimpleNamespace(get=plugins.get)
         worker.session = StubSession()
+        worker.state = state
         worker.clock = clock
         worker.random = random_source
         worker._create_context = (

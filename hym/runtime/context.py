@@ -7,7 +7,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, Mapping
 from uuid import uuid4
 
-from hym.core.config import AppRunSettings
+from hym.core.config import AppRunSettings, SafetySettings
 from hym.core.events import AutomationEvent, EventLevel
 from hym.core.models import AppIdentity, ArtifactRef
 from hym.core.pages import ObservationProfile
@@ -17,6 +17,7 @@ from hym.core.targets import ResolveResult
 from hym.runtime.behavior import BehaviorTiming
 from hym.runtime.diagnostics import DiagnosticsService
 from hym.runtime.session import DeviceSession
+from hym.runtime.safety import AppRiskDetected, AppRiskSignal, SafetyLimitExceeded
 
 if TYPE_CHECKING:
     from hym.runtime.actions import ActionController
@@ -49,6 +50,7 @@ class AppContext:
         business_date: date | None = None,
         observation_profile: ObservationProfile | None = None,
         ocr: OcrEnginePort | None = None,
+        safety: SafetySettings | None = None,
     ) -> None:
         self.app = app
         self.settings = settings
@@ -68,6 +70,11 @@ class AppContext:
         self.step_run_id: str | None = None
         self.observation_profile = observation_profile or ObservationProfile()
         self.ocr = ocr
+        self.safety = safety or SafetySettings()
+        self.run_started_at = self.timing.clock.now()
+        self.action_count = 0
+        self.tap_count = 0
+        self.swipe_count = 0
         self._actions: ActionController | None = None
         self.recent_locator_attempts: deque[dict[str, Any]] = deque(maxlen=50)
         self.runtime_progress: dict[str, dict[str, Any]] = {}
@@ -93,6 +100,68 @@ class AppContext:
 
     def option(self, key: str, default: Any) -> Any:
         return self.settings.options.get(key, default)
+
+    def enforce_runtime_limit(self) -> None:
+        if not self.safety.enabled:
+            return
+        elapsed = (self.timing.clock.now() - self.run_started_at).total_seconds()
+        runtime_limit = self._hard_limit("max_runtime_seconds", self.safety.max_runtime_seconds)
+        if elapsed > runtime_limit:
+            self._raise_safety_limit("runtime", elapsed, runtime_limit)
+
+    def enforce_action_limit(self, kind: str) -> None:
+        if not self.safety.enabled:
+            return
+        self.enforce_runtime_limit()
+        action_limit = int(self._hard_limit("max_actions_per_run", self.safety.max_actions_per_run))
+        if self.action_count >= action_limit:
+            self._raise_safety_limit("actions", self.action_count, action_limit)
+        if kind == "tap":
+            limit = int(self._hard_limit("max_taps_per_run", self.safety.max_taps_per_run))
+            if self.tap_count >= limit:
+                self._raise_safety_limit("taps", self.tap_count, limit)
+            self.tap_count += 1
+        elif kind == "swipe":
+            limit = int(self._hard_limit("max_swipes_per_run", self.safety.max_swipes_per_run))
+            if self.swipe_count >= limit:
+                self._raise_safety_limit("swipes", self.swipe_count, limit)
+            self.swipe_count += 1
+        self.action_count += 1
+
+    def _hard_limit(self, key: str, global_limit: float | int) -> float:
+        configured = float(self.option(key, global_limit))
+        if configured <= 0:
+            return float(global_limit)
+        return min(configured, float(global_limit))
+
+    def block_for_risk(self, signal: AppRiskSignal) -> None:
+        value = {
+            "kind": signal.kind.value,
+            "evidence": signal.evidence,
+            "detected_at": self.timing.clock.now().isoformat(),
+            "requires_manual_clear": True,
+        }
+        self.state.set(self.namespace, "runtime:risk_block", value)
+        self.emit(
+            "app.risk.detected",
+            "账号风险拦截",
+            f"检测到 {signal.kind.value}，已停止并冻结该 App 后续任务",
+            level=EventLevel.ERROR,
+            status="fatal",
+            data=value,
+        )
+        raise AppRiskDetected(signal)
+
+    def _raise_safety_limit(self, limit_type: str, value: float, limit: float) -> None:
+        self.emit(
+            "app.safety.limit_reached",
+            "应用安全上限触发",
+            f"{limit_type} 已达到硬上限，停止当前 App",
+            level=EventLevel.WARNING,
+            status="fatal",
+            data={"limit_type": limit_type, "value": value, "limit": limit},
+        )
+        raise SafetyLimitExceeded(f"{limit_type} 已达到硬上限 {limit}")
 
     def sample_seconds(
         self,

@@ -12,6 +12,7 @@ from hym.core.control import TaskScope
 from hym.core.models import ArtifactRef, StepResult, WorkflowResult, WorkflowStatus
 from hym.runtime.context import AppContext
 from hym.runtime.interruption import InterruptionRequest, WorkflowYield
+from hym.runtime.safety import AppRiskDetected, SafetyLimitExceeded
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,6 +139,7 @@ class WorkflowExecutor:
         self._ensure_started(context, execution)
         if execution.done:
             return None
+        context.enforce_runtime_limit()
         definition = execution.definition.steps[execution.next_index]
         result = self._run_step(context, execution.definition.workflow_id, definition)
         execution.results.append(result)
@@ -192,10 +194,10 @@ class WorkflowExecutor:
         self._ensure_started(context, execution)
         if not execution.done:
             raise RuntimeError("工作流仍有未执行步骤")
-        status = _workflow_status(execution.results)
+        definition = execution.definition
+        status = _workflow_status(execution.results, definition.steps)
         finished = context.timing.clock.now()
         execution.finished = True
-        definition = execution.definition
         context.emit(
             "workflow.finished",
             "工作流结束",
@@ -288,6 +290,12 @@ class WorkflowExecutor:
                 )
                 context.step_run_id = None
                 raise
+            except (AppRiskDetected, SafetyLimitExceeded) as error:
+                outcome = StepOutcome(
+                    WorkflowStatus.FATAL,
+                    str(error),
+                    {"safety_stop": True, "exception_type": type(error).__name__},
+                )
             except Exception as error:
                 outcome = StepOutcome(
                     WorkflowStatus.RETRYABLE_FAILURE,
@@ -352,7 +360,7 @@ class WorkflowExecutor:
                 )
         else:
             context.clear_step_failure(workflow_id, definition.step_id)
-        if failed and definition.recovery is not None:
+        if failed and definition.recovery is not None and not outcome.outputs.get("safety_stop"):
             try:
                 definition.recovery(context)
             except Exception as error:
@@ -403,10 +411,22 @@ class WorkflowExecutor:
         return result
 
 
-def _workflow_status(results: Sequence[StepResult]) -> WorkflowStatus:
+def _workflow_status(
+    results: Sequence[StepResult],
+    definitions: Sequence[StepDefinition] | None = None,
+) -> WorkflowStatus:
     if not results:
         return WorkflowStatus.SKIPPED
-    statuses = {result.status for result in results}
+    selected = tuple(results)
+    if definitions is not None:
+        business = tuple(
+            result
+            for result, definition in zip(results, definitions)
+            if definition.task_scope not in {TaskScope.SETUP, TaskScope.CLEANUP}
+        )
+        if business:
+            selected = business
+    statuses = {result.status for result in selected}
     if WorkflowStatus.FATAL in statuses:
         return WorkflowStatus.FATAL
     if WorkflowStatus.PARTIAL in statuses:

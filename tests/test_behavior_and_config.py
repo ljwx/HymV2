@@ -4,13 +4,33 @@ import unittest
 from pathlib import Path
 
 from hym.adapters.local import AtomicJsonStateStore
-from hym.core.config import BehaviorSettings, InterruptionSettings, load_runtime_settings
+from hym.core.config import BehaviorSettings, InterruptionSettings, SafetySettings, load_runtime_settings
 from hym.core.randomness import bounded_normal
 from hym.runtime.behavior import BehaviorTiming
 from hym.testing import DeterministicRandom, FakeClock
 
 
 class BehaviorTimingTest(unittest.TestCase):
+    def test_safety_settings_are_loaded_and_validated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "automation.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "safety": {"daily_run_limit": 2, "max_taps_per_run": 20},
+                        "devices": [{"device_id": "d1", "apps": [{"app_id": "a1"}]}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            settings = load_runtime_settings(path)
+
+            self.assertEqual(2, settings.safety.daily_run_limit)
+            self.assertEqual(20, settings.safety.max_taps_per_run)
+        with self.assertRaisesRegex(ValueError, "每日运行上限"):
+            SafetySettings(daily_run_limit=0)
+
     def test_bounded_normal_clamps_extreme_value_without_resampling(self):
         random_source = DeterministicRandom()
         random_source.normalvariate = lambda center, stddev: 99.0

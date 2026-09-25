@@ -36,6 +36,26 @@ PyCharm 可直接运行根目录 `main.py`，流程日志会实时显示在 Run 
 .venv/bin/python -m hym --once --direct --device NAB0220416035468 --app kuaishou
 ```
 
+自己验证上层流程时，建议先做只读观察，再按业务范围单独运行：
+
+```bash
+# 只启动 App、保存当前页面并锁屏；不点击、不滑动、不执行奖励任务
+.venv/bin/python -m hym --once --direct --device NAB0220416035468 --app kuaishou --observe-only
+
+# 只验证签到；还可使用 balance、ad_reward 或 main
+.venv/bin/python -m hym --once --direct --device NAB0220416035468 --app kuaishou --scope check_in
+```
+
+顶层 `safety` 是运行器硬限制：默认单 App 每天最多开始 4 次、单次最多 60 分钟、180 个动作、100 次点击和 60 次滑动。App 的同名 `options` 只能进一步收紧，不能放大这些上限。达到上限会记录 `app.safety.limit_reached` 并停止当前 App；一次性验证的部分完成结果不会被守护进程自动重跑。
+
+运行中若页面出现账号封禁/异常、登录失效、安全验证或明确的活动繁忙提示，会记录 `app.risk.detected`，并持久冻结该 App。后续轮次只记录 `app.risk.blocked`，不会再次进入任务。普通网络错误中的“稍后再试”不会单独触发永久冻结。人工确认账号可继续使用后，显式清除：
+
+```bash
+.venv/bin/python -m hym --device NAB0220416035468 --app kuaishou --clear-risk-block
+```
+
+`runtime.cycle.finished` 同时给出 App 和步骤两级的成功、已完成、跳过、失败数量；“已完成”表示有结果证据或当天状态已经确认，“跳过”不会再被汇总成成功。风险检测复用正常流程已经读取的 UI/OCR 文本，不额外增加轮询或全屏 OCR；只有 `--observe-only` 会为当前页面执行一次可选 OCR 复核。
+
 ## 常用配置
 
 配置优先级为“全局 `behavior` < 设备 `behavior` < App `behavior`”，因此可以统一调速，也可以只调整某台设备或某个 App。
