@@ -18,7 +18,14 @@ from hym.apps.specs import (
     VideoContentSpec,
     WithdrawalSpec,
 )
-from hym.apps.targets import activity_locator, coordinate_locator, ocr_locator, target, text_locator
+from hym.apps.targets import (
+    activity_locator,
+    coordinate_locator,
+    ocr_locator,
+    regex_locator,
+    target,
+    text_locator,
+)
 from hym.core.models import AppIdentity, Point, Rect, UiTreeSource
 from hym.core.pages import ObservationProfile, PageSpec
 from hym.runtime.navigation import NavigationController
@@ -108,14 +115,20 @@ def huolong_comic_spec() -> AppSpec:
                             text_locator(
                                 "待领取文本",
                                 "待领取",
-                                region=Rect(0.03, 0.37, 0.22, 0.55),
+                                region=Rect(0.02, 0.28, 0.48, 0.70),
                             ),
                             ocr_locator(
                                 "待领取OCR",
                                 "待领取",
                                 mode="exact",
-                                region=Rect(0.03, 0.37, 0.22, 0.55),
+                                region=Rect(0.02, 0.28, 0.48, 0.70),
                                 confidence=0.45,
+                            ),
+                            text_locator(
+                                "签到领取文本",
+                                "领取",
+                                region=Rect(0.02, 0.28, 0.30, 0.70),
+                                priority=22,
                             ),
                         ),
                     ),
@@ -161,8 +174,9 @@ def huolong_comic_spec() -> AppSpec:
             passive_success_targets=(
                 target(
                     "火龙免费漫剧今日签到已完成",
-                    text_locator("火龙第二天文本", "第2天"),
+                    text_locator("火龙已领取文本", "已领取", contains=True),
                     text_locator("火龙明日领取文本", "明日领取", contains=True, priority=21),
+                    regex_locator("火龙第几天文本", r"第[2-7]天", priority=22),
                 ),
             ),
         ),

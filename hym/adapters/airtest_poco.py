@@ -4,7 +4,7 @@ from collections.abc import Callable, Mapping
 import logging
 import re
 import subprocess
-from time import monotonic
+from time import monotonic, sleep
 from typing import Any
 from xml.etree import ElementTree
 
@@ -40,6 +40,8 @@ _MEDIA_VOLUME_RANGE = re.compile(r"range\s*\[\s*(\d+)\s*\.\.\s*(\d+)\s*\]", re.I
 _MEDIA_VOLUME_LEVEL = re.compile(r"volume\s+is\s+(\d+)", re.IGNORECASE)
 _MEDIA_PLAYBACK_STATE = re.compile(r"state=PlaybackState\s*\{state=(\d+)")
 _POCO_TREE_RETRY_COOLDOWN_SECONDS = 60.0
+_POCO_TREE_READ_ATTEMPTS = 3
+_POCO_TREE_RETRY_DELAY_SECONDS = 0.15
 
 
 def _read_media_volume(device: Any) -> tuple[int, int, int]:
@@ -283,15 +285,20 @@ class AirtestPocoDeviceAdapter:
                 try:
                     if request.ui_tree_source is UiTreeSource.SYSTEM:
                         ui_nodes = tuple(self._dump_accessibility_tree())
-                    elif monotonic() < self._poco_tree_unavailable_until:
+                    elif (
+                        request.ui_tree_source is UiTreeSource.AUTO
+                        and monotonic() < self._poco_tree_unavailable_until
+                    ):
                         ui_nodes = tuple(self._dump_accessibility_tree())
                         actual_tree_source = UiTreeSource.SYSTEM
                         warnings.append("应用 UI 树暂不可用，使用系统 UI 树")
                     else:
-                        hierarchy = self._manager.poco.dump()
-                        ui_nodes = tuple(_flatten_hierarchy(hierarchy))
+                        ui_nodes = tuple(self._dump_application_tree())
                 except Exception as error:
-                    if request.ui_tree_source is UiTreeSource.SYSTEM:
+                    if request.ui_tree_source in {
+                        UiTreeSource.APPLICATION,
+                        UiTreeSource.SYSTEM,
+                    }:
                         return ObservationResult(
                             ActionStatus.FAILED,
                             message=f"UI 树获取失败: {error}",
@@ -407,6 +414,22 @@ class AirtestPocoDeviceAdapter:
                 raise RuntimeError(
                     f"设备通道失败: {shell_error}; ADB 回退失败: {adb_error}"
                 ) from adb_error
+
+    def _dump_application_tree(self) -> list[UiNode]:
+        last_error: Exception | None = None
+        for attempt in range(_POCO_TREE_READ_ATTEMPTS):
+            try:
+                nodes = _flatten_hierarchy(self._manager.poco.dump())
+                if nodes:
+                    return nodes
+                raise RuntimeError("应用 UI 树为空")
+            except Exception as error:
+                last_error = error
+                if attempt + 1 < _POCO_TREE_READ_ATTEMPTS:
+                    sleep(_POCO_TREE_RETRY_DELAY_SECONDS)
+        raise RuntimeError(
+            f"应用 UI 树连续 {_POCO_TREE_READ_ATTEMPTS} 次获取失败: {last_error}"
+        ) from last_error
 
 
 def _parse_resumed_activity(raw: Any) -> ActivityInfo | None:

@@ -341,14 +341,35 @@ def douyin_spec() -> AppSpec:
                             text_locator(
                                 "钱包今日领取文本",
                                 "领取",
-                                region=Rect(0.62, 0.22, 0.96, 0.35),
+                                region=Rect(0.58, 0.20, 0.98, 0.45),
                             ),
                             ocr_locator(
                                 "钱包今日领取OCR",
                                 "领取",
                                 mode="exact",
-                                region=Rect(0.62, 0.22, 0.96, 0.35),
+                                region=Rect(0.58, 0.20, 0.98, 0.45),
                                 confidence=0.45,
+                            ),
+                            coordinate_locator("钱包今日领取坐标", Point(0.82, 0.33), priority=210),
+                        ),
+                    ),
+                    state_markers=(
+                        target(
+                            "抖音钱包今日可领",
+                            text_locator("累计金币收益文本", "累计金币收益", contains=True),
+                            text_locator(
+                                "钱包今日可领文本",
+                                "今日可领",
+                                contains=True,
+                                region=Rect(0.04, 0.18, 0.70, 0.48),
+                                priority=21,
+                            ),
+                            ocr_locator(
+                                "钱包今日可领OCR",
+                                r"今日可领|累计金币收益",
+                                mode="regex",
+                                region=Rect(0.04, 0.16, 0.98, 0.48),
+                                confidence=0.4,
                             ),
                         ),
                     ),
@@ -360,20 +381,20 @@ def douyin_spec() -> AppSpec:
                     text_locator(
                         "钱包今日已领文本",
                         "今日已领",
-                        region=Rect(0.62, 0.22, 0.96, 0.35),
+                        region=Rect(0.58, 0.20, 0.98, 0.45),
                     ),
                     ocr_locator(
                         "钱包今日已领OCR",
                         "今日已领",
                         mode="exact",
-                        region=Rect(0.62, 0.22, 0.96, 0.35),
+                        region=Rect(0.58, 0.20, 0.98, 0.45),
                         confidence=0.45,
                     ),
                     ocr_locator(
                         "钱包明日再领OCR",
                         "明日再领",
                         mode="exact",
-                        region=Rect(0.05, 0.22, 0.62, 0.35),
+                        region=Rect(0.04, 0.20, 0.65, 0.45),
                         confidence=0.45,
                     ),
                     ocr_locator(
@@ -390,7 +411,7 @@ def douyin_spec() -> AppSpec:
             max_transitions=4,
         ),
 
-        # 金币和现金各自限定在顶部账户区域，避免把下方任务奖励数字当成余额。
+        # 金币和现金位于赚钱页标题下方的账户卡片；区域保持互斥，避免读取任务奖励数字。
         balance=BalanceSpec(
             assets=(
                 BalanceAssetSpec(
@@ -398,11 +419,17 @@ def douyin_spec() -> AppSpec:
                     "金币",
                     target(
                         "抖音金币余额",
+                        regex_locator(
+                            "顶部金币数字文本",
+                            r"^\d[\d,]*$",
+                            region=Rect(0.06, 0.14, 0.38, 0.21),
+                            priority=30,
+                        ),
                         ocr_locator(
                             "顶部金币数字OCR",
                             r"\d[\d,]*",
                             mode="regex",
-                            region=Rect(0.08, 0.05, 0.40, 0.12),
+                            region=Rect(0.06, 0.14, 0.38, 0.21),
                             confidence=0.45,
                         ),
                     ),
@@ -413,11 +440,17 @@ def douyin_spec() -> AppSpec:
                     "现金",
                     target(
                         "抖音现金余额",
+                        regex_locator(
+                            "顶部现金数字文本",
+                            r"^\d+(?:\.\d+)?$",
+                            region=Rect(0.42, 0.14, 0.72, 0.21),
+                            priority=30,
+                        ),
                         ocr_locator(
                             "顶部现金数字OCR",
                             r"\d+(?:\.\d+)?",
                             mode="regex",
-                            region=Rect(0.42, 0.05, 0.72, 0.12),
+                            region=Rect(0.42, 0.14, 0.72, 0.21),
                             confidence=0.45,
                         ),
                     ),

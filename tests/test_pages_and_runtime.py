@@ -251,6 +251,7 @@ class RuntimeStateTest(unittest.TestCase):
                         open_stage.action_targets[0].target_id,
                     },
                     {
+                        confirm_stage.state_markers[0].target_id,
                         confirm_stage.action_targets[0].target_id,
                     },
                     {success.target_id},

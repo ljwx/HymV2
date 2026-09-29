@@ -459,16 +459,73 @@ class HongguoCheckInTask:
             text_locator(f"{self.spec.display_name}立即签到文本", "立即签到", contains=True),
             ocr_locator(
                 f"{self.spec.display_name}立即签到OCR",
-                r"立即签到\s*\+?\s*[1-9]\d*\s*金币",
+                r"立即签到(?:\s*\+?\s*[1-9]\d*\s*金币)?",
                 mode="regex",
-                region=Rect(0.18, 0.50, 0.82, 0.72),
+                region=Rect(0.12, 0.42, 0.88, 0.78),
                 confidence=0.4,
+            ),
+        )
+        already_done = target(
+            f"{self.spec.display_name}明日签到可领",
+            text_locator(f"{self.spec.display_name}明日签到可领文本", "明日签到可领", contains=True),
+            text_locator(f"{self.spec.display_name}明天签到可领文本", "明天签到可领", contains=True, priority=21),
+            text_locator(f"{self.spec.display_name}已签到文本", "已签到", contains=True, priority=22),
+            ocr_locator(
+                f"{self.spec.display_name}明日签到可领OCR",
+                r"明[日天]签到可领|已签到",
+                mode="regex",
+                region=Rect(0.12, 0.18, 0.88, 0.72),
+                confidence=0.4,
+                priority=80,
             ),
         )
         resolved_match = context.actions.resolve_many((action,), include_screenshot=True)
         resolved = resolved_match[1] if resolved_match is not None else None
         if resolved is None or not resolved.found or resolved.target is None:
-            return StepOutcome.skipped("当前没有可领取的签到弹窗")
+            context.timing.wait(1.8)
+            resolved_match = context.actions.resolve_many((action,), include_screenshot=True)
+            resolved = resolved_match[1] if resolved_match is not None else None
+        if resolved is None or not resolved.found or resolved.target is None:
+            if context.actions.resolve_many((already_done,), include_screenshot=True) is not None:
+                context.mark_daily_action(
+                    "check_in",
+                    DailyActionStatus.CONFIRMED,
+                    workflow_id="daily",
+                    step_id="每日签到",
+                    evidence_target_id=already_done.target_id,
+                )
+                context.mark_daily("check_in", True)
+                return StepOutcome(WorkflowStatus.ALREADY_DONE, "页面显示今天已经签到")
+            entry = target(
+                f"{self.spec.display_name}签到任务入口",
+                text_locator(
+                    f"{self.spec.display_name}每日签到文本",
+                    "每日签到",
+                    contains=True,
+                    region=Rect(0.02, 0.16, 0.70, 0.62),
+                ),
+                text_locator(
+                    f"{self.spec.display_name}签到领金币入口",
+                    "签到领金币",
+                    contains=True,
+                    region=Rect(0.02, 0.16, 0.70, 0.62),
+                    priority=21,
+                ),
+                ocr_locator(
+                    f"{self.spec.display_name}签到任务入口OCR",
+                    r"每日签到|签到领金币|去签到",
+                    mode="regex",
+                    region=Rect(0.02, 0.16, 0.72, 0.65),
+                    confidence=0.4,
+                    priority=80,
+                ),
+            )
+            if context.actions.tap_target(entry, timeout=1.5):
+                context.timing.operation_delay()
+                resolved_match = context.actions.resolve_many((action,), include_screenshot=True)
+                resolved = resolved_match[1] if resolved_match is not None else None
+            if resolved is None or not resolved.found or resolved.target is None:
+                return StepOutcome.skipped("当前没有可领取的签到弹窗")
         amount = _number(resolved.target.evidence)
         context.mark_daily_action(
             "check_in",

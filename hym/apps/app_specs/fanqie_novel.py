@@ -47,6 +47,7 @@ from hym.apps.targets import (
 from hym.core.control import TaskScope
 from hym.core.models import AppIdentity, Point, Rect, SwipeGesture, SystemKey, UiTreeSource, WorkflowStatus
 from hym.core.pages import ObservationProfile, PageSpec
+from hym.core.targets import TargetSpec
 from hym.runtime.ads import AdStateMachine
 from hym.runtime.context import AppContext, DailyActionStatus
 from hym.runtime.navigation import NavigationController
@@ -77,13 +78,30 @@ def fanqie_novel_spec() -> AppSpec:
         "番茄小说赚钱入口",
         id_locator("赚钱底栏ID", prefix + "arw"),
         text_locator("赚钱底栏文本", "赚钱", region=Rect(0.35, 0.90, 0.65, 1.0)),
+        ocr_locator(
+            "赚钱底栏OCR",
+            "赚钱",
+            mode="exact",
+            region=Rect(0.35, 0.90, 0.65, 1.0),
+            confidence=0.45,
+            priority=20,
+        ),
+        coordinate_locator("赚钱底栏坐标", Point(0.50, 0.96), priority=21),
         required=True,
     )
     task_marker = target(
         "番茄小说任务页标记",
         text_locator("福利中心文本", "福利中心"),
         text_locator("签到领金币文本", "签到领金币", priority=21),
+        text_locator("加倍视频奖励文本", "看视频领", contains=True, priority=22),
         ocr_locator("福利中心OCR", "福利中心", confidence=0.45),
+        ocr_locator(
+            "加倍视频奖励OCR",
+            r"看视频领\s*\d+\s*金币",
+            mode="regex",
+            confidence=0.35,
+            priority=81,
+        ),
         required=True,
     )
     reader_marker = target(
@@ -194,6 +212,22 @@ def fanqie_novel_spec() -> AppSpec:
                             text_locator("去签到文本", "去签到"),
                             text_locator("立即签到文本", "立即签到", priority=21),
                             ocr_locator("去签到OCR", "去签到", confidence=0.45),
+                            ocr_locator("立即签到OCR", "立即签到", confidence=0.4, priority=22),
+                            text_locator(
+                                "签到领金币入口",
+                                "签到领金币",
+                                contains=True,
+                                region=Rect(0.02, 0.12, 0.70, 0.42),
+                                priority=23,
+                            ),
+                            ocr_locator(
+                                "签到入口OCR",
+                                r"去签到|立即签到|签到领",
+                                mode="regex",
+                                region=Rect(0.02, 0.10, 0.98, 0.55),
+                                confidence=0.35,
+                                priority=24,
+                            ),
                         ),
                     ),
                     commit_action=False,
@@ -221,6 +255,8 @@ def fanqie_novel_spec() -> AppSpec:
                     text_locator("现金红包到账文本", "送你现金红包", contains=True),
                     text_locator("已签到文本", "已签到", contains=True),
                     text_locator("明日再来文本", "明日再来", priority=21),
+                    text_locator("明天再来文本", "明天再来", priority=22),
+                    text_locator("明日可领文本", "明日可领", contains=True, priority=23),
                     regex_locator("今日签到金币", r"今日签到领\d+金币", priority=22),
                     regex_locator("连续签到天数", r"已连续签到[1-9]\d*天", priority=23),
                     ocr_locator(
@@ -390,17 +426,18 @@ class FanqieNovelCheckInTask:
             return self._confirm(context, "页面签到完成标记")
 
         open_action = context.actions.resolve_many(open_stage.action_targets, include_screenshot=True)
+        video_action = context.actions.resolve_many(video_stage.action_targets, include_screenshot=True)
         if checkpoint in {DailyActionStatus.PENDING_CONFIRMATION, DailyActionStatus.UNCERTAIN}:
             if open_action is None:
                 return self._confirm(context, "签到入口已消失")
             return StepOutcome.failure("签到提交状态不确定，页面仍有签到入口")
-        if open_action is None or open_action[1].target is None:
+        if open_action is not None and open_action[1].target is not None:
+            if not context.actions.tap_resolved(open_action[1].target):
+                return StepOutcome.failure("打开签到面板失败")
+            context.timing.operation_delay()
+            video_action = context.actions.resolve_many(video_stage.action_targets, include_screenshot=True)
+        elif video_action is None or video_action[1].target is None:
             return StepOutcome.skipped("当前页面没有可领取或已完成的签到状态")
-        if not context.actions.tap_resolved(open_action[1].target):
-            return StepOutcome.failure("打开签到面板失败")
-        context.timing.operation_delay()
-
-        video_action = context.actions.resolve_many(video_stage.action_targets, include_screenshot=True)
         if video_action is None or video_action[1].target is None:
             return StepOutcome.failure("签到面板没有找到看视频签到按钮")
         context.mark_daily_action(
@@ -511,15 +548,82 @@ class FanqieNovelChestRewardTask:
         return StepOutcome.failure("任务页宝箱高奖励未能完成")
 
 
+@dataclass(frozen=True, slots=True)
+class FanqieNovelTaskPageNavigator:
+    """进入任务页时优先领取会遮挡整页的加倍视频奖励。"""
+
+    base: TaskPagePopupNavigator
+    bonus_action: TargetSpec
+    bonus_close: TargetSpec
+    ad: AdSpec
+
+    @property
+    def check_after_entry(self) -> bool:
+        return self.base.check_after_entry
+
+    @property
+    def max_dismissals(self) -> int:
+        return self.base.max_dismissals
+
+    @property
+    def popups(self) -> tuple[PopupDismissSpec, ...]:
+        return self.base.popups
+
+    def __call__(self, context: AppContext) -> bool:
+        if not self.base(context):
+            return False
+        resolved = context.actions.resolve_many(
+            (self.bonus_action,),
+            include_screenshot=True,
+        )
+        if resolved is None or resolved[1].target is None:
+            return True
+
+        attempt_key = "task_bonus_video_attempted"
+        if context.daily_value(attempt_key) is not None:
+            context.actions.tap_target(self.bonus_close, timeout=1.0)
+            context.timing.operation_delay()
+            return self.base(context)
+        if not context.actions.tap_resolved(resolved[1].target):
+            return False
+
+        context.mark_daily(attempt_key, True)
+        context.timing.operation_delay()
+        result = AdStateMachine().run(context, self.ad)
+        if result.status in {WorkflowStatus.SUCCESS, WorkflowStatus.PARTIAL}:
+            context.record_reward(
+                "fanqie_task_bonus_video",
+                "番茄任务页加倍视频奖励已领取",
+                workflow_id="daily",
+                step_id="任务页加倍视频奖励",
+            )
+        else:
+            context.actions.tap_target(self.bonus_close, timeout=1.0)
+            context.timing.operation_delay()
+        return self.base(context)
+
+
 def create_plugin() -> ComposedAppPlugin:
     spec = fanqie_novel_spec()
     navigation = NavigationController(spec)
-    welcome_popup = PopupDismissSpec(
-        marker=text_target("番茄小说任务欢迎弹窗", "看视频领", contains=True),
-        close_target=target(
-            "番茄小说任务欢迎弹窗关闭",
-            coordinate_locator("欢迎弹窗底部关闭坐标", Point(0.50, 0.75)),
+    bonus_action = target(
+        "番茄小说任务页加倍视频奖励",
+        text_locator("加倍视频奖励按钮文本", "看视频领", contains=True),
+        ocr_locator(
+            "加倍视频奖励按钮OCR",
+            r"看视频领\s*\d+\s*金币",
+            mode="regex",
+            region=Rect(0.20, 0.68, 0.80, 0.86),
+            confidence=0.35,
         ),
+    )
+    bonus_close = target(
+        "番茄小说任务页加倍视频奖励关闭",
+        query_locator(
+            "加倍视频奖励关闭描述",
+            options={"content_desc": "close button", "clickable": True},
+        ),
+        coordinate_locator("加倍视频奖励底部关闭坐标", Point(0.50, 0.86)),
     )
     jump_game_popup = PopupDismissSpec(
         marker=target(
@@ -544,11 +648,16 @@ def create_plugin() -> ComposedAppPlugin:
             coordinate_locator("预约礼包底部关闭坐标", Point(0.50, 0.74)),
         ),
     )
-    task_page = TaskPagePopupNavigator(
-        navigation,
-        (welcome_popup, jump_game_popup, reservation_popup),
-        max_dismissals=5,
-        check_after_entry=True,
+    task_page = FanqieNovelTaskPageNavigator(
+        TaskPagePopupNavigator(
+            navigation,
+            (jump_game_popup, reservation_popup),
+            max_dismissals=5,
+            check_after_entry=True,
+        ),
+        bonus_action,
+        bonus_close,
+        spec.ad,
     )
     tasks = create_daily_task_set(
         spec,

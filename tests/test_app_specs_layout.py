@@ -34,6 +34,7 @@ from hym.apps.app_specs.fanqie_audio import (
 )
 from hym.apps.app_specs.fanqie_novel import (
     FanqieNovelChestRewardTask,
+    FanqieNovelTaskPageNavigator,
     create_plugin as create_fanqie_novel_plugin,
 )
 from hym.apps.app_specs.hema_theater import create_plugin as create_hema_theater_plugin
@@ -87,7 +88,7 @@ class AppSpecLayoutTest(unittest.TestCase):
             daily_value=lambda _: None,
             daily_action_status=lambda _: DailyActionStatus.NOT_STARTED,
             actions=actions,
-            timing=SimpleNamespace(operation_delay=lambda: None),
+            timing=SimpleNamespace(operation_delay=lambda: None, wait=lambda _seconds: None),
             mark_daily_action=MagicMock(),
             mark_daily=MagicMock(),
             record_reward=MagicMock(),
@@ -377,12 +378,16 @@ class AppSpecLayoutTest(unittest.TestCase):
         self.assertIn("天天领金币", state_queries)
         self.assertIn("去领取", action_queries)
         self.assertEqual(
-            Rect(0.08, 0.05, 0.40, 0.12),
-            spec.balance.assets[0].target.locators[0].region,
+            Rect(0.06, 0.14, 0.38, 0.21),
+            spec.balance.assets[0].target.locators[1].region,
         )
         self.assertEqual(
-            Rect(0.42, 0.05, 0.72, 0.12),
-            spec.balance.assets[1].target.locators[0].region,
+            Rect(0.42, 0.14, 0.72, 0.21),
+            spec.balance.assets[1].target.locators[1].region,
+        )
+        self.assertEqual(
+            ["顶部金币数字文本", "顶部金币数字OCR"],
+            [locator.strategy_id for locator in spec.balance.assets[0].target.locators],
         )
 
     def test_fanqie_audio_stops_after_single_balance_and_withdrawal_steps(self):
@@ -731,6 +736,51 @@ class AppSpecLayoutTest(unittest.TestCase):
         self.assertEqual(50.0, spec.ad.completion_wait_seconds)
         self.assertEqual("番茄小说激励广告Activity", spec.ad.start_markers[0].target_id)
         self.assertEqual("番茄小说继续领取广告奖励", spec.ad.exit_prompt_continue_targets[0].target_id)
+
+    def test_fanqie_novel_task_page_accepts_blocking_video_bonus(self):
+        spec = fanqie_novel_spec()
+
+        self.assertIn(
+            "加倍视频奖励文本",
+            {locator.strategy_id for locator in spec.navigation.task_marker.locators},
+        )
+
+    def test_fanqie_novel_claims_blocking_video_bonus_once(self):
+        resolved_target = object()
+        actions = SimpleNamespace(
+            resolve_many=MagicMock(return_value=(object(), SimpleNamespace(target=resolved_target))),
+            tap_resolved=MagicMock(return_value=True),
+            tap_target=MagicMock(return_value=True),
+        )
+        context = SimpleNamespace(
+            actions=actions,
+            timing=SimpleNamespace(operation_delay=lambda: None),
+            daily_value=MagicMock(return_value=None),
+            mark_daily=MagicMock(),
+            record_reward=MagicMock(),
+        )
+        base = MagicMock(return_value=True)
+        base.check_after_entry = True
+        base.max_dismissals = 5
+        base.popups = ()
+        navigator = FanqieNovelTaskPageNavigator(
+            base,
+            object(),
+            object(),
+            fanqie_novel_spec().ad,
+        )
+
+        with patch(
+            "hym.apps.app_specs.fanqie_novel.AdStateMachine.run",
+            return_value=StepOutcome.success("广告完成"),
+        ):
+            reached = navigator(context)
+
+        self.assertTrue(reached)
+        self.assertEqual(2, base.call_count)
+        actions.tap_resolved.assert_called_once_with(resolved_target)
+        context.mark_daily.assert_called_once_with("task_bonus_video_attempted", True)
+        context.record_reward.assert_called_once()
 
     def test_fanqie_novel_drains_canvas_popups_before_check_in(self):
         plugin = create_fanqie_novel_plugin()

@@ -124,6 +124,18 @@ class BrokenPoco:
         raise RuntimeError("测试树失败")
 
 
+class FlakyPoco:
+    def __init__(self):
+        self.attempts = 0
+        self.healthy = StubPoco()
+
+    def dump(self):
+        self.attempts += 1
+        if self.attempts == 1:
+            raise RuntimeError("节点已失效")
+        return self.healthy.dump()
+
+
 class StubManager:
     device_ready = True
 
@@ -193,7 +205,7 @@ class AirtestPocoDeviceAdapterTest(unittest.TestCase):
         self.assertEqual("BGR", observation.screenshot.pixel_format)
         self.assertEqual(10, observation.screenshot.width)
 
-    def test_application_tree_failure_falls_back_to_system_tree(self):
+    def test_auto_tree_failure_falls_back_to_system_tree(self):
         self.manager.poco = BrokenPoco()
 
         result = self.adapter.observe(ObservationRequest(include_ui_tree=True))
@@ -202,6 +214,47 @@ class AirtestPocoDeviceAdapterTest(unittest.TestCase):
         self.assertIn("任务中心", [node.text for node in result.observation.ui_nodes])
         self.assertEqual("system", result.observation.metadata["ui_tree_source"])
         self.assertIn("已回退系统树", result.observation.metadata["warnings"][0])
+
+    def test_application_tree_failure_does_not_start_system_uiautomator(self):
+        self.manager.poco = BrokenPoco()
+
+        result = self.adapter.observe(
+            ObservationRequest(
+                include_ui_tree=True,
+                ui_tree_source=UiTreeSource.APPLICATION,
+            )
+        )
+
+        self.assertFalse(result.succeeded)
+        self.assertTrue(result.retryable)
+        self.assertIn("测试树失败", result.message)
+        self.assertFalse(
+            any(
+                call[0] == "shell" and str(call[1]).startswith("uiautomator dump")
+                for call in self.manager.dev.calls
+            )
+        )
+
+    @patch("hym.adapters.airtest_poco.sleep")
+    def test_application_tree_retries_transient_poco_failure(self, sleep_mock):
+        self.manager.poco = FlakyPoco()
+
+        result = self.adapter.observe(
+            ObservationRequest(
+                include_ui_tree=True,
+                ui_tree_source=UiTreeSource.APPLICATION,
+            )
+        )
+
+        self.assertTrue(result.succeeded)
+        self.assertEqual(2, self.manager.poco.attempts)
+        sleep_mock.assert_called_once()
+        self.assertFalse(
+            any(
+                call[0] == "shell" and str(call[1]).startswith("uiautomator dump")
+                for call in self.manager.dev.calls
+            )
+        )
 
     def test_poco_service_activity_falls_back_to_real_foreground_app(self):
         self.manager.dev.activity_output = (
