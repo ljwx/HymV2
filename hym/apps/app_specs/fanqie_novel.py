@@ -514,7 +514,32 @@ class FanqieNovelChestRewardTask:
                 confidence=0.35,
             ),
         )
-        if not context.actions.tap_target(high_reward, timeout=2.0):
+        selected_high_reward = context.actions.tap_target(high_reward, timeout=2.0)
+        if not selected_high_reward:
+            selection_popup = target(
+                "番茄小说宝箱奖励选择弹窗",
+                text_locator("选择宝箱奖励文本", "请选择宝箱奖励", contains=True),
+                ocr_locator(
+                    "选择宝箱奖励OCR",
+                    "请选择宝箱奖励",
+                    region=Rect(0.15, 0.20, 0.85, 0.40),
+                    confidence=0.35,
+                ),
+            )
+            if context.actions.resolve_many(
+                (selection_popup,),
+                include_screenshot=True,
+            ) is not None:
+                # 该弹窗由画布渲染，按钮 OCR 偶发漏字；确认弹窗后再点右侧高档。
+                selected_high_reward = context.actions.tap_target(
+                    target(
+                        "番茄小说宝箱视频高奖励坐标",
+                        coordinate_locator("宝箱右侧高奖励坐标", Point(0.71, 0.60)),
+                    ),
+                    timeout=1.0,
+                )
+
+        if not selected_high_reward:
             jump_game = target(
                 "番茄小说宝箱跳一跳推广",
                 ocr_locator(
@@ -544,7 +569,56 @@ class FanqieNovelChestRewardTask:
         assert self.spec.ad is not None
         result = AdStateMachine().run(context, self.spec.ad)
         if result.status in {WorkflowStatus.SUCCESS, WorkflowStatus.PARTIAL}:
-            return StepOutcome.success("任务页宝箱高奖励领取完成", **dict(result.outputs))
+            received = target(
+                "番茄小说宝箱奖励到账弹窗",
+                text_locator("宝箱奖励到账文本", "恭喜获得开宝箱奖励", contains=True),
+                ocr_locator(
+                    "宝箱奖励到账OCR",
+                    "恭喜获得开宝箱奖励",
+                    region=Rect(0.18, 0.22, 0.82, 0.42),
+                    confidence=0.35,
+                ),
+            )
+            reward_popup_confirmed = (
+                context.actions.resolve_many((received,), include_screenshot=True) is not None
+            )
+            if reward_popup_confirmed:
+                context.actions.tap_target(
+                    target(
+                        "番茄小说宝箱奖励到账关闭",
+                        coordinate_locator("宝箱奖励到账底部关闭坐标", Point(0.50, 0.72)),
+                    ),
+                    timeout=1.0,
+                )
+                context.timing.operation_delay()
+            cooldown = target(
+                "番茄小说宝箱冷却状态",
+                ocr_locator(
+                    "宝箱冷却倒计时OCR",
+                    r"\d{1,2}:\d{2}\s*后(?:开|开启)",
+                    mode="regex",
+                    region=Rect(0.68, 0.72, 0.98, 0.96),
+                    confidence=0.35,
+                ),
+            )
+            cooldown_confirmed = (
+                context.actions.resolve_many((cooldown,), include_screenshot=True) is not None
+            )
+            context.record_reward(
+                "fanqie_novel_chest",
+                "番茄小说任务页宝箱高奖励已领取",
+                workflow_id="daily",
+                step_id="领取任务页宝箱",
+                ad_status=result.status.value,
+                reward_popup_confirmed=reward_popup_confirmed,
+                cooldown_confirmed=cooldown_confirmed,
+            )
+            return StepOutcome.success(
+                "任务页宝箱高奖励领取完成",
+                **dict(result.outputs),
+                reward_popup_confirmed=reward_popup_confirmed,
+                cooldown_confirmed=cooldown_confirmed,
+            )
         return StepOutcome.failure("任务页宝箱高奖励未能完成")
 
 

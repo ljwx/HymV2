@@ -992,7 +992,7 @@ class AppSpecLayoutTest(unittest.TestCase):
     def test_fanqie_novel_chest_closes_jump_game_promotion(self):
         actions = SimpleNamespace(
             tap_target=MagicMock(side_effect=(True, False, True)),
-            resolve_many=MagicMock(return_value=(object(), object())),
+            resolve_many=MagicMock(side_effect=(None, (object(), object()))),
         )
         context = SimpleNamespace(
             actions=actions,
@@ -1009,6 +1009,45 @@ class AppSpecLayoutTest(unittest.TestCase):
         self.assertEqual(3, actions.tap_target.call_count)
         close_target = actions.tap_target.call_args_list[2].args[0]
         self.assertEqual((0.50, 0.69), close_target.locators[0].options["point"])
+
+    def test_fanqie_novel_chest_uses_verified_coordinate_fallback(self):
+        actions = SimpleNamespace(
+            tap_target=MagicMock(side_effect=(True, False, True, True)),
+            resolve_many=MagicMock(
+                side_effect=(
+                    (object(), object()),
+                    (object(), object()),
+                    (object(), object()),
+                )
+            ),
+        )
+        context = SimpleNamespace(
+            actions=actions,
+            timing=SimpleNamespace(operation_delay=lambda: None),
+            record_reward=MagicMock(),
+        )
+
+        with patch(
+            "hym.apps.app_specs.fanqie_novel.AdStateMachine.run",
+            return_value=StepOutcome.success("广告完成"),
+        ):
+            outcome = FanqieNovelChestRewardTask(
+                fanqie_novel_spec(),
+                lambda _: True,
+            ).run(context)
+
+        self.assertEqual(WorkflowStatus.SUCCESS, outcome.status)
+        coordinate_target = actions.tap_target.call_args_list[2].args[0]
+        self.assertEqual((0.71, 0.60), coordinate_target.locators[0].options["point"])
+        context.record_reward.assert_called_once_with(
+            "fanqie_novel_chest",
+            "番茄小说任务页宝箱高奖励已领取",
+            workflow_id="daily",
+            step_id="领取任务页宝箱",
+            ad_status="success",
+            reward_popup_confirmed=True,
+            cooldown_confirmed=True,
+        )
 
     def test_registry_rejects_cross_app_target_id_collision(self):
         first_spec = kuaishou_spec()
