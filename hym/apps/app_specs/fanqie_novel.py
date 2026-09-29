@@ -549,6 +549,83 @@ class FanqieNovelChestRewardTask:
 
 
 @dataclass(frozen=True, slots=True)
+class FanqieNovelMealSubsidyTask:
+    """领取当前饭点的直接金币，不追加观看低额补领广告。"""
+
+    go_task_page: TaskPagePopupNavigator
+
+    def run(self, context: AppContext) -> StepOutcome:
+        if not self.go_task_page(context):
+            return StepOutcome.skipped("领取饭点补贴时无法进入任务页")
+        entry = target(
+            "番茄小说饭点补贴入口",
+            text_locator(
+                "饭点补贴去领取文本",
+                "去领取",
+                region=Rect(0.65, 0.58, 0.98, 0.75),
+            ),
+            ocr_locator(
+                "饭点补贴去领取OCR",
+                "去领取",
+                mode="exact",
+                region=Rect(0.65, 0.58, 0.98, 0.75),
+                confidence=0.4,
+            ),
+        )
+        if not context.actions.tap_target(entry, timeout=1.5):
+            return StepOutcome.skipped("当前没有可领取的饭点补贴")
+        context.timing.operation_delay()
+
+        claim = target(
+            "番茄小说当前饭点补贴",
+            ocr_locator(
+                "当前饭点补贴OCR",
+                r"领(?:早餐|午餐|晚餐|夜宵)补贴\s*\d+\s*金币",
+                mode="regex",
+                region=Rect(0.08, 0.52, 0.92, 0.76),
+                confidence=0.35,
+            ),
+        )
+        resolved = context.actions.resolve_many((claim,), include_screenshot=True)
+        if resolved is None or resolved[1].target is None:
+            context.actions.press(SystemKey.BACK)
+            return StepOutcome.skipped("当前饭点补贴已经领取或尚未开放")
+        if not context.actions.tap_resolved(resolved[1].target):
+            return StepOutcome.failure("点击当前饭点补贴失败")
+        context.timing.operation_delay()
+
+        received = target(
+            "番茄小说饭点补贴到账",
+            text_locator("饭点补贴恭喜获得文本", "恭喜获得"),
+            ocr_locator(
+                "饭点补贴恭喜获得OCR",
+                "恭喜获得",
+                mode="exact",
+                region=Rect(0.20, 0.28, 0.80, 0.48),
+                confidence=0.4,
+            ),
+        )
+        if context.actions.resolve_many((received,), include_screenshot=True) is None:
+            return StepOutcome.failure("领取饭点补贴后没有确认到账")
+        context.actions.tap_target(
+            target(
+                "番茄小说饭点补贴到账关闭",
+                coordinate_locator("饭点补贴到账关闭坐标", Point(0.50, 0.70)),
+            ),
+            timeout=1.0,
+        )
+        context.timing.operation_delay()
+        context.record_reward(
+            "fanqie_meal_subsidy",
+            "番茄饭点补贴已直接领取",
+            workflow_id="daily",
+            step_id="领取饭点补贴",
+        )
+        context.actions.press(SystemKey.BACK)
+        return StepOutcome.success("饭点补贴直接金币领取完成")
+
+
+@dataclass(frozen=True, slots=True)
 class FanqieNovelTaskPageNavigator:
     """进入任务页时优先领取会遮挡整页的加倍视频奖励。"""
 
@@ -648,10 +725,27 @@ def create_plugin() -> ComposedAppPlugin:
             coordinate_locator("预约礼包底部关闭坐标", Point(0.50, 0.74)),
         ),
     )
+    raffle_popup = PopupDismissSpec(
+        marker=target(
+            "番茄小说抽奖赢好礼弹窗",
+            text_locator("抽奖赢好礼文本", "抽奖赢好礼", contains=True),
+            ocr_locator(
+                "抽奖赢好礼OCR",
+                r"抽奖\s*赢好礼|前往抽奖",
+                mode="regex",
+                region=Rect(0.15, 0.28, 0.85, 0.70),
+                confidence=0.4,
+            ),
+        ),
+        close_target=target(
+            "番茄小说抽奖赢好礼关闭",
+            coordinate_locator("抽奖赢好礼底部关闭坐标", Point(0.50, 0.74)),
+        ),
+    )
     task_page = FanqieNovelTaskPageNavigator(
         TaskPagePopupNavigator(
             navigation,
-            (jump_game_popup, reservation_popup),
+            (raffle_popup, jump_game_popup, reservation_popup),
             max_dismissals=5,
             check_after_entry=True,
         ),
@@ -669,6 +763,13 @@ def create_plugin() -> ComposedAppPlugin:
 
     def extra_steps(context: AppContext):
         return (
+            StepDefinition(
+                "领取饭点补贴",
+                "领取当前饭点直接金币",
+                FanqieNovelMealSubsidyTask(task_page).run,
+                recovery=navigation.recover_home,
+                task_scope=TaskScope.FULL_ONLY,
+            ),
             StepDefinition(
                 "领取任务页宝箱",
                 "领取任务页宝箱",

@@ -177,6 +177,33 @@ class RewardTaskTest(unittest.TestCase):
         self.assertEqual(WorkflowStatus.ALREADY_DONE, second.status)
         self.assertEqual([True], navigation_calls)
 
+    def test_failed_balance_observation_can_retry_once_when_configured(self):
+        daily = {}
+        navigation_calls = []
+        current = context(StubActions())
+        current.daily_value = lambda key: daily.get(key)
+        current.mark_daily = lambda key, value: daily.__setitem__(
+            key,
+            {"value": value},
+        )
+        current.option = lambda key, default: (
+            2 if key == "balance_observation_attempts_per_day" else default
+        )
+        current.emit = lambda *args, **kwargs: None
+        task = BalanceTask(
+            qutoutiao_spec(),
+            lambda _: navigation_calls.append(True) or False,
+        )
+
+        first = task.run(current)
+        second = task.run(current)
+        third = task.run(current)
+
+        self.assertEqual(WorkflowStatus.SKIPPED, first.status)
+        self.assertEqual(WorkflowStatus.SKIPPED, second.status)
+        self.assertEqual(WorkflowStatus.ALREADY_DONE, third.status)
+        self.assertEqual([True, True], navigation_calls)
+
     def test_duration_reward_reports_unconfirmed_without_follow_up_clicks(self):
         spec = kuaishou_spec()
         actions = StubActions(reward_exists=False)

@@ -34,6 +34,7 @@ from hym.apps.app_specs.fanqie_audio import (
 )
 from hym.apps.app_specs.fanqie_novel import (
     FanqieNovelChestRewardTask,
+    FanqieNovelMealSubsidyTask,
     FanqieNovelTaskPageNavigator,
     create_plugin as create_fanqie_novel_plugin,
 )
@@ -402,6 +403,22 @@ class AppSpecLayoutTest(unittest.TestCase):
         self.assertEqual("记录余额", steps[-3].step_id)
         self.assertEqual("更新提现信息", steps[-2].step_id)
         self.assertEqual("停止应用", steps[-1].step_id)
+
+    def test_baidu_lite_ad_entry_prefers_current_action_button(self):
+        spec = baidu_lite_spec()
+
+        self.assertEqual(
+            ["广告去完成按钮文本", "广告去完成按钮OCR"],
+            [locator.strategy_id for locator in spec.ad_entry.locators[:2]],
+        )
+        self.assertEqual(
+            Rect(0.65, 0.47, 0.98, 0.67),
+            spec.ad_entry.locators[0].region,
+        )
+        self.assertIn(
+            "百度极速版主页面底栏",
+            {target.target_id for target in spec.ad.exit_targets},
+        )
 
     def test_fanqie_audio_uses_limited_bonus_task_page_navigator(self):
         plugin = create_fanqie_audio_plugin()
@@ -780,6 +797,44 @@ class AppSpecLayoutTest(unittest.TestCase):
         self.assertEqual(2, base.call_count)
         actions.tap_resolved.assert_called_once_with(resolved_target)
         context.mark_daily.assert_called_once_with("task_bonus_video_attempted", True)
+        context.record_reward.assert_called_once()
+
+    def test_fanqie_novel_task_page_dismisses_raffle_popup(self):
+        plugin = create_fanqie_novel_plugin()
+        check_in_task = plugin.workflow.tasks.check_in.__self__
+
+        popup_ids = {
+            popup.marker.target_id
+            for popup in check_in_task.go_task_page.popups
+            if popup.marker is not None
+        }
+
+        self.assertIn("番茄小说抽奖赢好礼弹窗", popup_ids)
+
+    def test_fanqie_novel_meal_subsidy_claims_direct_reward_only(self):
+        claim_target = object()
+        actions = SimpleNamespace(
+            tap_target=MagicMock(return_value=True),
+            resolve_many=MagicMock(
+                side_effect=(
+                    (object(), SimpleNamespace(target=claim_target)),
+                    (object(), SimpleNamespace(target=object())),
+                )
+            ),
+            tap_resolved=MagicMock(return_value=True),
+            press=MagicMock(return_value=True),
+        )
+        context = SimpleNamespace(
+            actions=actions,
+            timing=SimpleNamespace(operation_delay=MagicMock()),
+            record_reward=MagicMock(),
+        )
+
+        outcome = FanqieNovelMealSubsidyTask(lambda _: True).run(context)
+
+        self.assertEqual(WorkflowStatus.SUCCESS, outcome.status)
+        actions.tap_resolved.assert_called_once_with(claim_target)
+        self.assertEqual(3, context.timing.operation_delay.call_count)
         context.record_reward.assert_called_once()
 
     def test_fanqie_novel_drains_canvas_popups_before_check_in(self):

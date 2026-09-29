@@ -249,10 +249,12 @@ class BalanceTask:
         if spec is None:
             return StepOutcome.skipped("当前应用没有余额流程")
         attempted = context.daily_value("balance_observation_attempted")
-        if not record_each_run and _has_daily_boolean(attempted):
+        attempt_count = _daily_attempt_count(attempted)
+        max_attempts = max(1, int(option("balance_observation_attempts_per_day", 1)))
+        if not record_each_run and attempt_count >= max_attempts:
             return StepOutcome(WorkflowStatus.ALREADY_DONE, "今天已经尝试记录过余额")
         if not record_each_run:
-            context.mark_daily("balance_observation_attempted", True)
+            context.mark_daily("balance_observation_attempted", attempt_count + 1)
         if not self.go_task_page(context):
             return _optional_reward_unavailable(context, "记录余额", "记录余额时无法进入任务页")
         if spec.enter_target is not None:
@@ -390,6 +392,17 @@ def _has_recorded_balance(recorded: object) -> bool:
     if not isinstance(value, dict):
         return False
     return bool(value.get("balances") or value.get("value"))
+
+
+def _daily_attempt_count(recorded: object) -> int:
+    if not isinstance(recorded, dict):
+        return 0
+    value = recorded.get("value")
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return max(0, value)
+    return 0
 
 
 def _has_daily_boolean(recorded: object) -> bool:

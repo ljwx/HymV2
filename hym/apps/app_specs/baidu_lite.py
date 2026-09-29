@@ -168,6 +168,7 @@ def baidu_lite_spec() -> AppSpec:
         exit_targets=(
             task_marker,
             video_page,
+            bottom_bar,
             text_target("百度极速版广告奖励阶段结束", "已领取", contains=True),
         ),
         exit_after_wait_with_back=True,
@@ -371,8 +372,20 @@ def baidu_lite_spec() -> AppSpec:
         ad=ad,
         ad_entry=target(
             "百度极速版广告奖励入口",
-            text_locator("看广告赚钱文本", "看广告赚钱", contains=True),
-            ocr_locator("看广告赚钱OCR", "看广告赚钱", confidence=0.45),
+            text_locator(
+                "广告去完成按钮文本",
+                "去完成",
+                region=Rect(0.65, 0.47, 0.98, 0.67),
+            ),
+            ocr_locator(
+                "广告去完成按钮OCR",
+                "去完成",
+                mode="exact",
+                region=Rect(0.65, 0.47, 0.98, 0.67),
+                confidence=0.45,
+            ),
+            text_locator("看广告赚钱文本", "看广告赚钱", contains=True, priority=30),
+            ocr_locator("看广告赚钱OCR", "看广告赚钱", confidence=0.45, priority=80),
         ),
         duration_reward=None,
         content=VideoContentSpec(

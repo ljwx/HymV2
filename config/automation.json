@@ -107,6 +107,7 @@
           "app_id": "kuaishou",
           "enabled": true,
           "options": {
+            "balance_observation_attempts_per_day": 2,
             "first_check_in_probability": 1.0,
             "execute_ad_probability": 0.8,
             "like_probability": 0.17,
@@ -189,6 +190,7 @@
           "app_id": "douyin",
           "enabled": true,
           "options": {
+            "balance_observation_attempts_per_day": 2,
             "first_check_in_probability": 1.0,
             "execute_ad_probability": 0.8,
             "like_probability": 0.17,
@@ -324,6 +326,7 @@
           "app_id": "fanqie_novel",
           "enabled": true,
           "options": {
+            "balance_observation_attempts_per_day": 2,
             "first_check_in_probability": 1.0,
             "execute_ad_probability": 0.35,
             "novel_page_count_min": 4,
@@ -410,6 +413,7 @@
           "app_id": "baidu_lite",
           "enabled": true,
           "options": {
+            "balance_observation_attempts_per_day": 2,
             "first_check_in_probability": 1.0,
             "execute_ad_probability": 0.5,
             "content_count_min": 8,
@@ -644,6 +648,7 @@
           "app_id": "baidu_audio",
           "enabled": true,
           "options": {
+            "balance_observation_attempts_per_day": 2,
             "allow_interruptions": false,
             "first_check_in_probability": 1.0,
             "content_count_min": 8,
