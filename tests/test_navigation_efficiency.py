@@ -1,10 +1,15 @@
 import unittest
 import re
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from hym.apps.app_specs.baidu_lite import baidu_lite_spec
+from hym.apps.app_specs.baidu_lite import (
+    BaiduLiteNavigationController,
+    baidu_lite_spec,
+    create_plugin as create_baidu_lite_plugin,
+)
 from hym.apps.app_specs.fanqie_audio import FanqieAudioPlayback, fanqie_audio_spec
 from hym.apps.app_specs.qutoutiao import QutoutiaoTaskPageNavigator
 from hym.apps.app_specs.ximalaya import XimalayaPlayback
@@ -132,6 +137,7 @@ class StubActions:
 class StubTiming:
     def __init__(self):
         self.operation_delays = 0
+        self.waits = []
         self.elapsed = 0.0
         self.started = datetime(2026, 1, 1, tzinfo=timezone.utc)
         self.clock = SimpleNamespace(sleep=self._sleep, now=self._now)
@@ -149,7 +155,7 @@ class StubTiming:
         return seconds
 
     def wait(self, seconds):
-        pass
+        self.waits.append(seconds)
 
     def range_seconds(
         self,
@@ -196,6 +202,15 @@ def _context(actions):
         float(context.option(f"{prefix}_min", minimum)),
         float(context.option(f"{prefix}_max", maximum)),
     )
+
+    def wait_for_page(default_seconds=None):
+        seconds = context.option("page_wait_seconds", default_seconds)
+        if seconds is None:
+            context.timing.operation_delay()
+        else:
+            context.timing.wait(float(seconds))
+
+    context.wait_for_page = wait_for_page
     return context
 
 
@@ -281,8 +296,8 @@ class NavigationEfficiencyTest(unittest.TestCase):
 
         self.assertTrue(NavigationController(spec).go_home(_context(actions), select_tab=True))
 
-        self.assertEqual(1, actions.observation_count)
-        self.assertEqual([], actions.tapped)
+        self.assertEqual(2, actions.observation_count)
+        self.assertEqual([spec.navigation.home_tab.target_id], actions.tapped)
         self.assertEqual([], actions.pressed)
 
     def test_bottom_bar_without_home_tab_is_recovered_with_back(self):
@@ -363,6 +378,185 @@ class NavigationEfficiencyTest(unittest.TestCase):
 
         go_home.assert_called_once_with(context, select_tab=False)
         actions.tap_target.assert_called_once_with(spec.navigation.task_entry, timeout=2.0)
+
+    def test_device_page_wait_overrides_app_navigation_default(self):
+        spec = baidu_lite_spec()
+        observation = Observation(
+            "device-1",
+            ActivityInfo(spec.identity.package_name, "MainActivity"),
+        )
+        actions = SimpleNamespace(
+            match_page=Mock(
+                side_effect=(
+                    PageMatchResult("baidu_lite.task", PageMatchStatus.NOT_MATCHED, observation),
+                    PageMatchResult("baidu_lite.task", PageMatchStatus.MATCHED, observation),
+                )
+            ),
+            tap_target=Mock(return_value=True),
+            tap_first=Mock(return_value=None),
+        )
+        context = _context(actions)
+        context.option = lambda key, default: 5.0 if key == "page_wait_seconds" else default
+
+        with patch.object(NavigationController, "go_home", return_value=True):
+            self.assertTrue(NavigationController(spec).go_task_page(context))
+
+        self.assertEqual([5.0], context.timing.waits)
+
+    def test_task_page_rechecks_immediately_after_unknown_overlay_back(self):
+        spec = baidu_lite_spec()
+        package = spec.identity.package_name
+        actions = StubActions(
+            [
+                set(),
+                {spec.navigation.task_entry.target_id},
+                set(),
+                {spec.navigation.task_marker.target_id},
+            ],
+            packages=[package] * 4,
+            activities=["MainActivity"] * 4,
+        )
+        context = _context(actions)
+
+        with patch.object(NavigationController, "go_home", return_value=True):
+            self.assertTrue(NavigationController(spec).go_task_page(context))
+
+        self.assertEqual([SystemKey.BACK], actions.pressed)
+        self.assertEqual(4, actions.observation_count)
+        self.assertTrue(
+            any(event[0][0] == "navigation.page.recovered" for event in context.events)
+        )
+
+    def test_task_page_retries_entry_before_back_when_still_on_home(self):
+        spec = baidu_lite_spec()
+        package = spec.identity.package_name
+        home = {spec.navigation.home_marker.target_id}
+        actions = StubActions(
+            [
+                set(),
+                {spec.navigation.task_entry.target_id},
+                home,
+                {spec.navigation.task_entry.target_id},
+                {spec.navigation.task_marker.target_id},
+            ],
+            packages=[package] * 5,
+            activities=["MainActivity"] * 5,
+        )
+        context = _context(actions)
+
+        with patch.object(NavigationController, "go_home", return_value=True) as go_home:
+            self.assertTrue(NavigationController(spec).go_task_page(context))
+
+        self.assertEqual(2, go_home.call_count)
+        self.assertEqual([], actions.pressed)
+        self.assertEqual(
+            [spec.navigation.task_entry.target_id] * 2,
+            actions.tapped,
+        )
+
+    def test_task_page_prefers_known_dismiss_target_over_back(self):
+        base_spec = baidu_lite_spec()
+        close_target = base_spec.navigation.home_tab
+        spec = replace(
+            base_spec,
+            navigation=replace(
+                base_spec.navigation,
+                task_dismiss=(close_target,),
+            ),
+        )
+        package = spec.identity.package_name
+        actions = StubActions(
+            [
+                set(),
+                {spec.navigation.task_entry.target_id},
+                {close_target.target_id},
+                {spec.navigation.task_marker.target_id},
+            ],
+            packages=[package] * 4,
+            activities=["MainActivity"] * 4,
+        )
+
+        with patch.object(NavigationController, "go_home", return_value=True):
+            self.assertTrue(NavigationController(spec).go_task_page(_context(actions)))
+
+        self.assertEqual(
+            [spec.navigation.task_entry.target_id, close_target.target_id],
+            actions.tapped,
+        )
+        self.assertEqual([], actions.pressed)
+
+    def test_task_page_unknown_recovery_stops_at_configured_back_limit(self):
+        spec = baidu_lite_spec()
+        package = spec.identity.package_name
+        observation_count = spec.navigation.task_recovery_back_attempts + 3
+        actions = StubActions(
+            (
+                set(),
+                {spec.navigation.task_entry.target_id},
+            )
+            + (set(),) * (spec.navigation.task_recovery_back_attempts + 1),
+            packages=[package] * observation_count,
+            activities=["MainActivity"] * observation_count,
+        )
+
+        with patch.object(NavigationController, "go_home", return_value=True):
+            self.assertFalse(NavigationController(spec).go_task_page(_context(actions)))
+
+        self.assertEqual(
+            [SystemKey.BACK] * spec.navigation.task_recovery_back_attempts,
+            actions.pressed,
+        )
+        self.assertEqual(observation_count, actions.observation_count)
+
+    def test_baidu_closes_continuous_watch_popup_after_entering_video(self):
+        plugin = create_baidu_lite_plugin()
+        navigation = plugin.workflow.navigation
+        self.assertIsInstance(navigation, BaiduLiteNavigationController)
+        popup = navigation.video_popups[0]
+        actions = StubActions(
+            [
+                {
+                    plugin.spec.navigation.home_marker.target_id,
+                    plugin.spec.navigation.home_tab.target_id,
+                },
+                {popup.marker.target_id, popup.close_target.target_id},
+                {plugin.spec.video.feed_marker.target_id},
+            ],
+            packages=[plugin.spec.identity.package_name] * 3,
+            activities=["MainActivity", "VideoTabActivity", "MainActivity"],
+        )
+
+        self.assertTrue(navigation.go_home(_context(actions), select_tab=True))
+
+        self.assertEqual(
+            [plugin.spec.navigation.home_tab.target_id, popup.close_target.target_id],
+            actions.tapped,
+        )
+        self.assertEqual([], actions.pressed)
+
+    def test_baidu_retries_video_tab_when_first_click_stays_on_discovery_feed(self):
+        plugin = create_baidu_lite_plugin()
+        navigation = plugin.workflow.navigation
+        actions = SimpleNamespace(
+            observe_for=Mock(return_value=None),
+            needs_screenshot=Mock(return_value=False),
+            match_page=Mock(
+                side_effect=(
+                    SimpleNamespace(matched=False),
+                    SimpleNamespace(matched=True),
+                )
+            ),
+            tap_target=Mock(return_value=True),
+        )
+        context = _context(actions)
+
+        with patch.object(NavigationController, "go_home", return_value=True):
+            self.assertTrue(navigation.go_home(context, select_tab=True))
+
+        actions.tap_target.assert_called_once_with(
+            plugin.spec.navigation.home_tab,
+            timeout=2.0,
+        )
 
     def test_home_relaunches_once_when_foreground_left_app(self):
         actions = StubActions(
@@ -533,7 +727,12 @@ class NavigationEfficiencyTest(unittest.TestCase):
         self.assertEqual(2, go_task_page.call_count)
 
     def test_douyin_sign_in_ocr_accepts_observed_confidence(self):
-        target_spec = douyin_spec().check_in.stages[1].action_targets[0]
+        stage = next(
+            stage
+            for stage in douyin_spec().check_in.stages
+            if stage.stage_id == "领取今日签到金币"
+        )
+        target_spec = stage.action_targets[0]
         ocr = next(locator for locator in target_spec.locators if locator.kind is LocatorKind.OCR_TEXT)
 
         self.assertEqual("领取", ocr.query)

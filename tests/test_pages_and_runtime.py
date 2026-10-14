@@ -20,6 +20,7 @@ from hym.core.models import (
     Rect,
     UiNode,
     UiTreeSource,
+    WorkflowStatus,
 )
 from hym.core.pages import ObservationProfile, PageMatchStatus, PageSpec
 from hym.core.targets import LocatorKind, LocatorSpec, ResolveResult, ResolveStatus, ResolvedTarget, TargetSpec
@@ -179,6 +180,21 @@ class RuntimeStateTest(unittest.TestCase):
             context.daily_action_status("check_in"),
         )
 
+    def test_daily_action_checkpoint_reports_evidence_details(self):
+        context, _ = create_actions(StubSession())
+
+        context.mark_daily_action(
+            "check_in",
+            DailyActionStatus.CONFIRMED,
+            evidence_target_id="签到到账提示",
+            evidence_kind="explicit_success",
+        )
+
+        event = context.events.events[-1]
+        self.assertEqual("action.checkpoint.changed", event.event_type)
+        self.assertEqual("签到到账提示", event.data["evidence_target_id"])
+        self.assertEqual("explicit_success", event.data["evidence_kind"])
+
     def test_device_lease_rejects_second_worker(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "device.lock"
@@ -240,7 +256,12 @@ class RuntimeStateTest(unittest.TestCase):
         context, _ = create_actions(StubSession())
         spec = douyin_spec()
         task = CheckInTask(spec, lambda _: True)
-        open_stage, confirm_stage = spec.check_in.stages
+        open_stage = next(
+            stage for stage in spec.check_in.stages if stage.stage_id == "打开钱包签到页"
+        )
+        confirm_stage = next(
+            stage for stage in spec.check_in.stages if stage.stage_id == "领取今日签到金币"
+        )
         success = spec.check_in.success_targets[0]
 
         class MultiStageActions:
@@ -334,6 +355,48 @@ class RuntimeStateTest(unittest.TestCase):
         self.assertEqual("success", outcome.status.value)
         self.assertEqual([action.target_id], context.actions.tapped)
 
+    def test_transient_passive_check_in_state_is_not_confirmed(self):
+        context, _ = create_actions(StubSession())
+        spec = qutoutiao_spec()
+        task = CheckInTask(spec, lambda _: True)
+        passive = spec.check_in.passive_success_targets[0]
+
+        class TransientPassiveActions:
+            def __init__(self):
+                self.observations = 0
+
+            def observe_for(self, targets, *, include_screenshot):
+                self.observations += 1
+                return Observation("device-1", ActivityInfo("com.example", "MainActivity"))
+
+            def resolve_in(self, target, observation):
+                if self.observations == 1 and target.target_id == passive.target_id:
+                    return ResolveResult(
+                        ResolveStatus.FOUND,
+                        ResolvedTarget(
+                            target.target_id,
+                            "测试",
+                            Point(0.5, 0.5),
+                            1.0,
+                            observation.observation_id,
+                        ),
+                    )
+                return ResolveResult(ResolveStatus.NOT_FOUND)
+
+            def needs_screenshot(self, targets):
+                return False
+
+            def resolve_many(self, targets, *, include_screenshot):
+                return None
+
+        context.actions = TransientPassiveActions()
+
+        outcome = task.run(context)
+
+        self.assertEqual(WorkflowStatus.SKIPPED, outcome.status)
+        self.assertIsNone(context.daily_value("check_in"))
+        self.assertEqual(DailyActionStatus.NOT_STARTED, context.daily_action_status("check_in"))
+
 
 class ExtensibilityTest(unittest.TestCase):
     def test_content_handler_can_be_replaced_without_changing_workflow(self):
@@ -363,8 +426,14 @@ class ExtensibilityTest(unittest.TestCase):
 
         self.assertEqual(1, douyin.navigation.home_page.minimum_markers)
         self.assertEqual(
-            (douyin.navigation.home_tab, douyin.content.feed_marker),
+            (douyin.navigation.home_marker,),
             douyin.navigation.home_page.markers,
+        )
+        self.assertTrue(
+            any(
+                locator.kind is LocatorKind.OCR_TEXT
+                for locator in douyin.navigation.home_marker.locators
+            )
         )
         self.assertTrue(
             any(

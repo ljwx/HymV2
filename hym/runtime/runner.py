@@ -642,6 +642,16 @@ class DeviceWorker:
                 continue
             except Exception as error:
                 context.pause_run_budget()
+                if getattr(self.session, "connection_exhausted", False):
+                    return self._finish_connection_lost_cycle(
+                        trace_id,
+                        cycle_started,
+                        job.settings.app_id,
+                        successful_app_count=successful_app_count,
+                        already_done_app_count=already_done_app_count,
+                        skipped_app_count=skipped_app_count,
+                        failed_app_count=failed_app_count,
+                    )
                 self._record_unhandled_app_error(job, error)
                 issue_count += 1
                 failed_app_count += 1
@@ -649,6 +659,18 @@ class DeviceWorker:
                 self._finish_app(context, job.plugin.spec.identity)
                 current_index = self._rest_before_next_app(jobs, current_index)
                 continue
+
+            if getattr(self.session, "connection_exhausted", False):
+                context.pause_run_budget()
+                return self._finish_connection_lost_cycle(
+                    trace_id,
+                    cycle_started,
+                    job.settings.app_id,
+                    successful_app_count=successful_app_count,
+                    already_done_app_count=already_done_app_count,
+                    skipped_app_count=skipped_app_count,
+                    failed_app_count=failed_app_count,
+                )
 
             remote_runtime = getattr(self, "remote_runtime", None)
             pause_request = remote_runtime.pause_request(
@@ -800,6 +822,38 @@ class DeviceWorker:
             },
         )
         return cycle_status
+
+    def _finish_connection_lost_cycle(
+        self,
+        trace_id: str,
+        cycle_started,
+        app_id: str,
+        *,
+        successful_app_count: int,
+        already_done_app_count: int,
+        skipped_app_count: int,
+        failed_app_count: int,
+    ) -> str:
+        self._emit_worker_event(
+            trace_id,
+            "runtime.cycle.finished",
+            "执行轮次结束",
+            f"设备连接重试已耗尽，本轮在 {app_id} 处终止",
+            level=EventLevel.ERROR,
+            status="failed",
+            data={
+                "duration_ms": max(0, int((self.clock.now() - cycle_started).total_seconds() * 1000)),
+                "app_succeeded": successful_app_count,
+                "app_already_done": already_done_app_count,
+                "app_completed": successful_app_count + already_done_app_count,
+                "app_skipped": skipped_app_count,
+                "app_failed": failed_app_count + 1,
+                "issue_count": 1,
+                "failed_app_id": app_id,
+                "reason": "device_connection_exhausted",
+            },
+        )
+        return "failed"
 
     def _finish_cycle(self, jobs: list[_AppJob], trace_id: str) -> int:
         return finish_cycle(self.session, jobs, trace_id, self._emit_worker_event)

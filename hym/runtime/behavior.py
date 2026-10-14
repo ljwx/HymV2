@@ -66,6 +66,15 @@ class BehaviorTiming:
         self.clock.sleep(duration)
         return duration
 
+    def wait_at_least(self, base_seconds: float) -> float:
+        """Wait at least the scaled baseline while retaining upward jitter."""
+
+        minimum = self.baseline_seconds(base_seconds)
+        maximum = minimum * (1 + self.settings.jitter_ratio)
+        duration = bounded_normal(self.random, minimum, maximum, center=minimum)
+        self.clock.sleep(duration)
+        return duration
+
     def touch_duration(self) -> float:
         return bounded_normal(
             self.random,

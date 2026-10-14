@@ -54,6 +54,19 @@ from hym.runtime.navigation import NavigationController
 from hym.runtime.workflow import StepDefinition, StepOutcome
 
 
+def _audio_reader_marker() -> TargetSpec:
+    return target(
+        "番茄小说真人讲书页标记",
+        activity_locator(
+            "真人讲书Activity",
+            r"component\.audio\.impl\.ui\.page\.AudioPlayActivity$",
+            package_name="com.dragon.read",
+            priority=5,
+        ),
+        text_locator("边听边读文本", "边听边读", priority=21),
+    )
+
+
 def fanqie_novel_spec() -> AppSpec:
     package_name = "com.dragon.read"
     prefix = f"{package_name}:id/"
@@ -104,6 +117,14 @@ def fanqie_novel_spec() -> AppSpec:
         ),
         required=True,
     )
+    balance_page_marker = target(
+        "番茄小说余额页标记",
+        text_locator("金币收益文本", "金币收益", contains=True),
+        text_locator("现金收益文本", "现金收益", contains=True, priority=21),
+        ocr_locator("金币收益OCR", "金币收益", confidence=0.45, priority=80),
+        ocr_locator("现金收益OCR", "现金收益", confidence=0.45, priority=81),
+        required=True,
+    )
     reader_marker = target(
         "番茄小说阅读页标记",
         activity_locator(
@@ -112,6 +133,7 @@ def fanqie_novel_spec() -> AppSpec:
             package_name=package_name,
             priority=5,
         ),
+        *_audio_reader_marker().locators,
         text_locator("评论入口文本", "开启评论"),
         regex_locator("阅读页码", r"[1-9]\d*/[1-9]\d*", priority=21),
         required=True,
@@ -119,6 +141,9 @@ def fanqie_novel_spec() -> AppSpec:
     ad_close = target(
         "番茄小说广告关闭",
         text_locator("广告关闭文本", "关闭"),
+    )
+    ad_close_fallback = target(
+        "番茄小说广告关闭坐标兜底",
         coordinate_locator("广告右上角关闭坐标", Point(0.94, 0.06)),
     )
     ad_exit_prompt = target(
@@ -171,7 +196,7 @@ def fanqie_novel_spec() -> AppSpec:
         exit_prompt_markers=(ad_exit_prompt,),
         exit_prompt_continue_targets=(ad_continue,),
         exit_prompt_close_targets=(ad_exit,),
-        final_close_targets=(ad_exit, ad_close),
+        final_close_targets=(ad_exit, ad_close, ad_close_fallback),
         exit_targets=(task_marker, home_tab),
         exit_after_wait_with_back=True,
         completion_wait_seconds=50.0,
@@ -238,12 +263,26 @@ def fanqie_novel_spec() -> AppSpec:
                         target(
                             "番茄小说看视频签到按钮",
                             text_locator("看视频签到文本", "看视频签到", contains=True),
+                            text_locator(
+                                "看视频领签到奖励文本",
+                                "看视频领",
+                                contains=True,
+                                priority=21,
+                            ),
                             ocr_locator(
                                 "看视频签到OCR",
                                 r"看视频签到\s*\+?\d+\s*金币",
                                 mode="regex",
                                 region=Rect(0.18, 0.55, 0.82, 0.72),
                                 confidence=0.3,
+                            ),
+                            ocr_locator(
+                                "看视频领签到奖励OCR",
+                                r"看视频(?:签到|领|再得).*\d+\s*金币",
+                                mode="regex",
+                                region=Rect(0.12, 0.48, 0.88, 0.82),
+                                confidence=0.3,
+                                priority=81,
                             ),
                         ),
                     ),
@@ -286,7 +325,7 @@ def fanqie_novel_spec() -> AppSpec:
                             "金币余额OCR",
                             r"\d+(?:\.\d+)?",
                             mode="regex",
-                            region=Rect(0.04, 0.07, 0.35, 0.25),
+                            region=Rect(0.06, 0.15, 0.27, 0.21),
                             confidence=0.4,
                         ),
                     ),
@@ -301,21 +340,15 @@ def fanqie_novel_spec() -> AppSpec:
                             "现金余额OCR",
                             r"\d+(?:\.\d+)?",
                             mode="regex",
-                            region=Rect(0.30, 0.07, 0.70, 0.25),
+                            region=Rect(0.35, 0.15, 0.61, 0.21),
                             confidence=0.4,
-                        ),
-                        ocr_locator(
-                            "现金为零提示OCR",
-                            "0点自动兑现金",
-                            region=Rect(0.05, 0.15, 0.70, 0.28),
-                            confidence=0.4,
-                            priority=81,
                         ),
                     ),
                     scale=2,
                     unit="元",
                 ),
             ),
+            page_marker=balance_page_marker,
         ),
         withdrawal=WithdrawalSpec(
             entry_sequence=(
@@ -328,6 +361,7 @@ def fanqie_novel_spec() -> AppSpec:
             available_region=Rect(0.05, 0.12, 0.55, 0.28),
             minimum_region=Rect(0.05, 0.30, 0.95, 0.47),
             details_region=Rect(0.03, 0.28, 0.97, 0.88),
+            available_amount_pattern=r"(?:可提现|现金|余额)?\s*[¥￥]?\s*(\d[\d,]*(?:\.\d+)?)\s*元",
         ),
         ad=ad,
         ad_entry=target(
@@ -354,6 +388,7 @@ class FanqieNovelContentTask:
         if content is None:
             return StepOutcome.failure("番茄小说缺少阅读规格")
         progress = context.step_progress("浏览内容")
+        audio_reader = _audio_reader_marker()
         resumed_reader = bool(progress) and context.actions.exists(
             content.detail_marker,
             timeout=2.0,
@@ -371,26 +406,31 @@ class FanqieNovelContentTask:
             if not context.actions.exists(content.detail_marker, timeout=3.0):
                 return StepOutcome.failure("进入书籍后没有识别到阅读页")
 
+        audio_mode = context.actions.exists(audio_reader, timeout=1.0)
+
         if "target_pages" not in progress:
             progress.update(
                 {
-                    "content_kind": "novel",
+                    "content_kind": "audio_reader" if audio_mode else "novel",
                     "target_pages": context.sample_count("novel_page_count", 4, 7),
                     "next_page": 1,
                 }
             )
+        else:
+            audio_mode = progress.get("content_kind") == "audio_reader"
         pages = int(progress["target_pages"])
         for index in range(int(progress.get("next_page", 1)), pages + 1):
             context.timing.clock.sleep(
                 context.sample_seconds("novel_page_seconds", 8.0, 14.0, default_center=10.0)
             )
-            if index < pages:
+            if index < pages and not audio_mode:
                 self._turn_page(context)
             progress["next_page"] = index + 1
             context.reach_safe_point("content.novel.page", page_index=index, target_pages=pages)
         context.actions.press(SystemKey.BACK)
         context.clear_step_progress("浏览内容")
-        return StepOutcome.success("小说阅读完成", pages=pages)
+        message = "真人讲书收听完成" if audio_mode else "小说阅读完成"
+        return StepOutcome.success(message, pages=pages, audio_mode=audio_mode)
 
     @staticmethod
     def _turn_page(context: AppContext) -> None:
@@ -506,12 +546,26 @@ class FanqieNovelChestRewardTask:
         context.timing.operation_delay()
         high_reward = target(
             "番茄小说宝箱视频高奖励",
+            regex_locator(
+                "直接看视频领金币文本",
+                r"看视频领\s*\d+\s*金币",
+                region=Rect(0.18, 0.62, 0.82, 0.86),
+                priority=20,
+            ),
             ocr_locator(
                 "选择视频金币OCR",
                 r"选\s*\d+\s*金币",
                 mode="regex",
                 region=Rect(0.50, 0.42, 0.95, 0.68),
                 confidence=0.35,
+            ),
+            ocr_locator(
+                "直接看视频领金币OCR",
+                r"看视频领\s*\d+\s*金币",
+                mode="regex",
+                region=Rect(0.18, 0.62, 0.82, 0.86),
+                confidence=0.35,
+                priority=81,
             ),
         )
         selected_high_reward = context.actions.tap_target(high_reward, timeout=2.0)
@@ -568,42 +622,47 @@ class FanqieNovelChestRewardTask:
         context.timing.operation_delay()
         assert self.spec.ad is not None
         result = AdStateMachine().run(context, self.spec.ad)
-        if result.status in {WorkflowStatus.SUCCESS, WorkflowStatus.PARTIAL}:
-            received = target(
-                "番茄小说宝箱奖励到账弹窗",
-                text_locator("宝箱奖励到账文本", "恭喜获得开宝箱奖励", contains=True),
-                ocr_locator(
-                    "宝箱奖励到账OCR",
-                    "恭喜获得开宝箱奖励",
-                    region=Rect(0.18, 0.22, 0.82, 0.42),
-                    confidence=0.35,
+        received = target(
+            "番茄小说宝箱奖励到账弹窗",
+            text_locator("宝箱奖励到账文本", "恭喜获得开宝箱奖励", contains=True),
+            ocr_locator(
+                "宝箱奖励到账OCR",
+                "恭喜获得开宝箱奖励",
+                region=Rect(0.18, 0.22, 0.82, 0.42),
+                confidence=0.35,
+            ),
+        )
+        reward_popup_confirmed = (
+            context.actions.resolve_many((received,), include_screenshot=True) is not None
+        )
+        if reward_popup_confirmed:
+            context.actions.tap_target(
+                target(
+                    "番茄小说宝箱奖励到账关闭",
+                    coordinate_locator("宝箱奖励到账底部关闭坐标", Point(0.50, 0.72)),
                 ),
+                timeout=1.0,
             )
-            reward_popup_confirmed = (
-                context.actions.resolve_many((received,), include_screenshot=True) is not None
-            )
-            if reward_popup_confirmed:
-                context.actions.tap_target(
-                    target(
-                        "番茄小说宝箱奖励到账关闭",
-                        coordinate_locator("宝箱奖励到账底部关闭坐标", Point(0.50, 0.72)),
-                    ),
-                    timeout=1.0,
-                )
-                context.timing.operation_delay()
-            cooldown = target(
-                "番茄小说宝箱冷却状态",
-                ocr_locator(
-                    "宝箱冷却倒计时OCR",
-                    r"\d{1,2}:\d{2}\s*后(?:开|开启)",
-                    mode="regex",
-                    region=Rect(0.68, 0.72, 0.98, 0.96),
-                    confidence=0.35,
-                ),
-            )
-            cooldown_confirmed = (
-                context.actions.resolve_many((cooldown,), include_screenshot=True) is not None
-            )
+            context.timing.operation_delay()
+        elif result.status not in {WorkflowStatus.SUCCESS, WorkflowStatus.PARTIAL}:
+            context.actions.press(SystemKey.BACK)
+            context.timing.operation_delay()
+            self.go_task_page(context)
+
+        cooldown = target(
+            "番茄小说宝箱冷却状态",
+            ocr_locator(
+                "宝箱冷却倒计时OCR",
+                r"\d{1,2}:\d{2}\s*后(?:开|开启)",
+                mode="regex",
+                region=Rect(0.68, 0.72, 0.98, 0.96),
+                confidence=0.35,
+            ),
+        )
+        cooldown_confirmed = (
+            context.actions.resolve_many((cooldown,), include_screenshot=True) is not None
+        )
+        if reward_popup_confirmed or cooldown_confirmed:
             context.record_reward(
                 "fanqie_novel_chest",
                 "番茄小说任务页宝箱高奖励已领取",
@@ -619,7 +678,17 @@ class FanqieNovelChestRewardTask:
                 reward_popup_confirmed=reward_popup_confirmed,
                 cooldown_confirmed=cooldown_confirmed,
             )
-        return StepOutcome.failure("任务页宝箱高奖励未能完成")
+        if result.status in {WorkflowStatus.SUCCESS, WorkflowStatus.PARTIAL}:
+            return StepOutcome(
+                WorkflowStatus.PARTIAL,
+                "宝箱广告已观看，但没有识别到到账弹窗或冷却状态",
+                {"ad_status": result.status.value},
+            )
+        return StepOutcome.failure(
+            "任务页宝箱高奖励未能确认到账",
+            ad_status=result.status.value,
+            ad_message=result.message,
+        )
 
 
 @dataclass(frozen=True, slots=True)

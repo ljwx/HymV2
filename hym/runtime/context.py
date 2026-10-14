@@ -104,6 +104,17 @@ class AppContext:
     def option(self, key: str, default: Any) -> Any:
         return self.settings.options.get(key, default)
 
+    def wait_for_page(self, default_seconds: float | None = None) -> None:
+        """Use a device/App page wait override while preserving legacy defaults."""
+
+        configured = self.option("page_wait_seconds", None)
+        if configured is not None:
+            self.timing.wait_at_least(float(configured))
+        elif default_seconds is not None:
+            self.timing.wait(default_seconds)
+        else:
+            self.timing.operation_delay()
+
     def enforce_runtime_limit(self) -> None:
         if not self.safety.enabled:
             return
@@ -348,7 +359,11 @@ class AppContext:
             workflow_id=workflow_id,
             step_id=step_id,
             status=status.value,
-            data={"action_id": action_id, "action_status": status.value},
+            data={
+                "action_id": action_id,
+                "action_status": status.value,
+                **details,
+            },
         )
 
     def record_locator_result(self, target_id: str, result: ResolveResult) -> None:

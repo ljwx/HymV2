@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from hym.adapters.airtest_poco import AirtestPocoDeviceAdapter
@@ -6,6 +7,7 @@ from hym.core.models import (
     ActionStatus,
     AppIdentity,
     DeviceDescriptor,
+    ImageFrame,
     ObservationRequest,
     Point,
     SwipeGesture,
@@ -55,6 +57,13 @@ class StubDev:
 
     def wake(self):
         self.calls.append(("wake",))
+
+    def is_locked(self):
+        self.calls.append(("is_locked",))
+        return False
+
+    def unlock(self):
+        self.calls.append(("unlock",))
 
     def shell(self, command):
         self.calls.append(("shell", command))
@@ -158,6 +167,9 @@ class StubManager:
     def stop_app(self, package_name):
         self.stopped.append(package_name)
 
+    def swipe_up_unlock(self):
+        self.started.append("swipe_up_unlock")
+
 
 class AirtestPocoDeviceAdapterTest(unittest.TestCase):
     def setUp(self):
@@ -205,6 +217,36 @@ class AirtestPocoDeviceAdapterTest(unittest.TestCase):
         self.assertEqual("BGR", observation.screenshot.pixel_format)
         self.assertEqual(10, observation.screenshot.width)
 
+    @patch("hym.adapters.airtest_poco._decode_png_frame")
+    @patch("hym.adapters.airtest_poco.subprocess.run")
+    def test_screenshot_can_use_bounded_adb_subprocess(self, run_mock, decode_mock):
+        run_mock.return_value.stdout = b"png"
+        decode_mock.return_value = ImageFrame(1, 1, b"\x00\x00\x00")
+        adapter = AirtestPocoDeviceAdapter(
+            DeviceDescriptor(
+                "device-1",
+                connection="serial-1",
+                metadata={
+                    "screenshot_via_adb_subprocess": True,
+                    "screenshot_timeout_seconds": 7.0,
+                },
+            ),
+            manager=self.manager,
+        )
+
+        result = adapter.observe(
+            ObservationRequest(include_ui_tree=False, include_screenshot=True)
+        )
+
+        self.assertTrue(result.succeeded)
+        run_mock.assert_called_once_with(
+            ["adb", "-s", "serial-1", "exec-out", "screencap", "-p"],
+            check=True,
+            capture_output=True,
+            timeout=7.0,
+        )
+        decode_mock.assert_called_once_with(b"png")
+
     def test_auto_tree_failure_falls_back_to_system_tree(self):
         self.manager.poco = BrokenPoco()
 
@@ -228,6 +270,73 @@ class AirtestPocoDeviceAdapterTest(unittest.TestCase):
         self.assertFalse(result.succeeded)
         self.assertTrue(result.retryable)
         self.assertIn("测试树失败", result.message)
+        self.assertFalse(
+            any(
+                call[0] == "shell" and str(call[1]).startswith("uiautomator dump")
+                for call in self.manager.dev.calls
+            )
+        )
+
+    def test_application_tree_failure_can_fallback_for_unstable_device(self):
+        self.manager.poco = BrokenPoco()
+        adapter = AirtestPocoDeviceAdapter(
+            DeviceDescriptor(
+                "device-1",
+                connection="serial-1",
+                metadata={"system_ui_tree_fallback_on_poco_failure": True},
+            ),
+            manager=self.manager,
+        )
+
+        result = adapter.observe(
+            ObservationRequest(
+                include_ui_tree=True,
+                ui_tree_source=UiTreeSource.APPLICATION,
+            )
+        )
+
+        self.assertTrue(result.succeeded)
+        self.assertEqual("system", result.observation.metadata["ui_tree_source"])
+        self.assertIn("已回退系统树", result.observation.metadata["warnings"][0])
+        self.assertTrue(
+            any(
+                call[0] == "shell" and str(call[1]).startswith("uiautomator dump")
+                for call in self.manager.dev.calls
+            )
+        )
+        self.assertIn(
+            ("shell", "am force-stop com.netease.open.pocoservice"),
+            self.manager.dev.calls,
+        )
+
+    def test_application_tree_failure_can_degrade_to_screenshot_without_system_tree(self):
+        self.manager.poco = BrokenPoco()
+        adapter = AirtestPocoDeviceAdapter(
+            DeviceDescriptor(
+                "device-1",
+                connection="serial-1",
+                metadata={
+                    "system_ui_tree_fallback_on_poco_failure": True,
+                    "skip_system_ui_tree_after_poco_failure": True,
+                    "allow_partial_observation_on_ui_tree_failure": True,
+                },
+            ),
+            manager=self.manager,
+        )
+
+        result = adapter.observe(
+            ObservationRequest(
+                include_ui_tree=True,
+                include_screenshot=False,
+                ui_tree_source=UiTreeSource.APPLICATION,
+            )
+        )
+
+        self.assertTrue(result.succeeded)
+        self.assertEqual((), result.observation.ui_nodes)
+        self.assertIsNotNone(result.observation.screenshot)
+        self.assertFalse(result.observation.metadata["ui_tree_available"])
+        self.assertIn("截图降级观察", result.observation.metadata["warnings"][0])
         self.assertFalse(
             any(
                 call[0] == "shell" and str(call[1]).startswith("uiautomator dump")
@@ -315,14 +424,53 @@ class AirtestPocoDeviceAdapterTest(unittest.TestCase):
         self.assertIn(("shell", "settings put system screen_brightness_mode 0"), self.manager.dev.calls)
         self.assertIn(("shell", "settings put system screen_brightness 102"), self.manager.dev.calls)
 
-    def test_disconnect_keeps_adb_transport_connected(self):
+    def test_disconnect_releases_airtest_helpers_without_stopping_adb(self):
         agent = self.manager.poco.agent
 
         result = self.adapter.disconnect()
 
         self.assertTrue(result.succeeded)
         self.assertTrue(agent.stopped)
-        self.assertNotIn(("disconnect",), self.manager.dev.calls)
+        self.assertIn(("disconnect",), self.manager.dev.calls)
+        self.assertIn(
+            ("shell", "pkill -f '[r]otationwatcher.jar' || true"),
+            self.manager.dev.calls,
+        )
+        self.assertIn(
+            ("shell", "pkill -f '[m]axpresent.jar' || true"),
+            self.manager.dev.calls,
+        )
+        self.assertIn(
+            ("shell", "am force-stop com.netease.open.pocoservice"),
+            self.manager.dev.calls,
+        )
+
+    def test_disconnect_accepts_partially_initialized_manager(self):
+        adapter = AirtestPocoDeviceAdapter(
+            DeviceDescriptor("device-1", connection="serial-1"),
+            manager=SimpleNamespace(device_ready=False),
+        )
+
+        result = adapter.disconnect()
+
+        self.assertTrue(result.succeeded)
+
+    def test_disconnect_cleans_helpers_when_airtest_teardown_fails(self):
+        def fail_disconnect():
+            self.manager.dev.calls.append(("disconnect",))
+            raise RuntimeError("截图通道退出失败")
+
+        self.manager.dev.disconnect = fail_disconnect
+
+        result = self.adapter.disconnect()
+
+        self.assertFalse(result.succeeded)
+        self.assertFalse(result.retryable)
+        self.assertIn("释放 Airtest 通道", result.message)
+        self.assertIn(
+            ("shell", "am force-stop com.netease.open.pocoservice"),
+            self.manager.dev.calls,
+        )
 
     def test_ui_tree_failure_is_retryable_so_session_can_reconnect(self):
         self.manager.poco = BrokenPoco()
@@ -350,6 +498,53 @@ class AirtestPocoDeviceAdapterTest(unittest.TestCase):
 
         self.assertTrue(disconnected.succeeded)
         self.assertEqual("30000", self.manager.dev.screen_off_timeout)
+
+    @patch("hym.adapters.airtest_poco.sleep")
+    def test_unlock_dismisses_emui_proximity_overlay_with_bounded_swipes(self, sleep_mock):
+        self.manager.dev.activity_output = "mCurrentFocus=Window{123 u0 Emui:ProximityWnd}"
+
+        result = self.adapter.unlock()
+
+        self.assertTrue(result.succeeded)
+        swipe = ("shell", "input swipe 500 1760 830 1760 450")
+        self.assertEqual(2, self.manager.dev.calls.count(swipe))
+        self.assertEqual(2, sleep_mock.call_count)
+
+    @patch("hym.adapters.airtest_poco.sleep")
+    @patch("hym.adapters.airtest_poco.subprocess.run")
+    def test_connect_can_wait_for_stale_poco_registration_to_clear(
+        self,
+        run_mock,
+        sleep_mock,
+    ):
+        manager = StubManager()
+        adapter = AirtestPocoDeviceAdapter(
+            DeviceDescriptor(
+                "device-1",
+                connection="serial-1",
+                metadata={"poco_restart_settle_seconds": 2.0},
+            ),
+            manager_factory=lambda descriptor: manager,
+        )
+
+        result = adapter.connect()
+
+        self.assertTrue(result.succeeded)
+        run_mock.assert_called_once_with(
+            [
+                "adb",
+                "-s",
+                "serial-1",
+                "shell",
+                "am",
+                "force-stop",
+                "com.netease.open.pocoservice",
+            ],
+            check=False,
+            capture_output=True,
+            timeout=10,
+        )
+        sleep_mock.assert_called_once_with(2.0)
 
     def test_system_tree_can_be_selected_per_observation(self):
         result = self.adapter.observe(

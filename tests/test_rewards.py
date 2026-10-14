@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from hym.apps.app_specs import kuaishou_spec, qutoutiao_spec
 from hym.apps.app_specs.toutiao_lite import ToutiaoNovelBonusTask
 from hym.core.models import ActivityInfo, ImageFrame, Observation, OcrText, Rect, WorkflowStatus
+from hym.locators.hybrid import HybridLocator
 from hym.runtime.context import DailyActionStatus
 from hym.runtime.rewards import (
     AdRewardTask,
@@ -12,8 +13,10 @@ from hym.runtime.rewards import (
     CheckInTask,
     DurationRewardTask,
     WithdrawalTask,
+    _default_available_amount_pattern,
     _first_amount_in_region,
 )
+from hym.testing import DeterministicRandom
 
 
 class StubActions:
@@ -62,7 +65,7 @@ class StubState:
 
 def context(actions):
     rewards = []
-    return SimpleNamespace(
+    current = SimpleNamespace(
         actions=actions,
         timing=StubTiming(),
         daily_value=lambda key: None,
@@ -71,9 +74,45 @@ def context(actions):
             (reward_type, message, data)
         ),
     )
+    current.wait_for_page = lambda default_seconds=None: current.timing.wait(default_seconds)
+    return current
 
 
 class RewardTaskTest(unittest.TestCase):
+    def test_check_in_transition_evidence_requires_committed_action(self):
+        spec = kuaishou_spec()
+        locator = HybridLocator(DeterministicRandom())
+        current = SimpleNamespace(
+            actions=SimpleNamespace(resolve_in=locator.resolve),
+        )
+        observation = Observation(
+            "device-1",
+            ActivityInfo(
+                "com.kuaishou.nebula",
+                "com.yxcorp.gifshow.HomeActivity",
+            ),
+        )
+        task = CheckInTask(spec, lambda _: True)
+
+        before = task._match_state(
+            current,
+            spec.check_in,
+            (),
+            observation,
+            committed=False,
+        )
+        after = task._match_state(
+            current,
+            spec.check_in,
+            (),
+            observation,
+            committed=True,
+        )
+
+        self.assertIsNone(before)
+        self.assertEqual("success", after[0])
+        self.assertEqual("快手签到后返回视频页", after[2].target_id)
+
     def test_withdrawal_available_amount_can_require_currency_unit(self):
         texts = (
             OcrText("7873火龙币", Rect(0.10, 0.18, 0.30, 0.22), 0.99, "test"),
@@ -88,6 +127,47 @@ class RewardTaskTest(unittest.TestCase):
         )
 
         self.assertEqual(78, amount)
+
+    def test_default_withdrawal_pattern_ignores_coin_count(self):
+        texts = (
+            OcrText("210金币", Rect(0.10, 0.18, 0.30, 0.22), 0.99, "test"),
+            OcrText("可提现0.38元", Rect(0.10, 0.23, 0.30, 0.27), 0.99, "test"),
+        )
+
+        amount = _first_amount_in_region(
+            texts,
+            Rect(0.05, 0.10, 0.60, 0.30),
+            2,
+            pattern=_default_available_amount_pattern("元"),
+        )
+
+        self.assertEqual(38, amount)
+
+    def test_withdrawal_parser_without_semantic_pattern_fails_closed(self):
+        texts = (OcrText("210", Rect(0.10, 0.18, 0.30, 0.22), 0.99, "test"),)
+
+        amount = _first_amount_in_region(
+            texts,
+            Rect(0.05, 0.10, 0.60, 0.30),
+            2,
+        )
+
+        self.assertIsNone(amount)
+
+    def test_withdrawal_amount_supports_split_currency_unit(self):
+        texts = (
+            OcrText("可提现3.20", Rect(0.10, 0.18, 0.25, 0.22), 0.99, "test"),
+            OcrText("元", Rect(0.26, 0.18, 0.30, 0.22), 0.99, "test"),
+        )
+
+        amount = _first_amount_in_region(
+            texts,
+            Rect(0.05, 0.10, 0.60, 0.30),
+            2,
+            pattern=_default_available_amount_pattern("元"),
+        )
+
+        self.assertEqual(320, amount)
 
     def test_optional_reward_navigation_failures_are_skipped(self):
         events = []
@@ -257,7 +337,7 @@ class RewardTaskTest(unittest.TestCase):
             random=SimpleNamespace(random=lambda: 0.0),
             ocr=SimpleNamespace(
                 recognize=lambda frame: (
-                    OcrText("3.20", Rect(0.10, 0.18, 0.25, 0.22), 0.99, "test"),
+                    OcrText("可提现3.20元", Rect(0.10, 0.18, 0.25, 0.22), 0.99, "test"),
                     OcrText("0.5元", Rect(0.10, 0.42, 0.25, 0.47), 0.99, "test"),
                     OcrText("连续签到3天", Rect(0.08, 0.48, 0.27, 0.52), 0.99, "test"),
                     OcrText("15元", Rect(0.40, 0.42, 0.55, 0.47), 0.99, "test"),
@@ -268,6 +348,7 @@ class RewardTaskTest(unittest.TestCase):
             ),
             emit=lambda *args, **kwargs: events.append((args, kwargs)),
         )
+        current.wait_for_page = lambda default_seconds=None: current.timing.wait(default_seconds)
 
         outcome = WithdrawalTask(spec, lambda _: True).run(current)
 

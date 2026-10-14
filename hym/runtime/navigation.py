@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from hym.apps.specs import AppSpec, PopupDismissSpec
 from hym.core.events import EventLevel
 from hym.core.models import Observation, SystemKey, UiTreeSource
-from hym.core.pages import PageSpec
+from hym.core.pages import PageMatchResult, PageSpec
 from hym.core.targets import LocatorKind, LocatorSpec, TargetSpec
 from hym.runtime.context import AppContext
 
@@ -211,11 +211,11 @@ class NavigationController:
                 result = context.actions.resolve_in(navigation.home_tab, observation)
                 if result.found and result.target is not None:
                     context.actions.tap_resolved(result.target)
-                    context.timing.operation_delay()
+                    context.wait_for_page()
                     return True
                 # 沉浸页可能只保留底栏容器，下一次观察再找标签。
                 if context.actions.tap_target(navigation.home_tab, timeout=1.0):
-                    context.timing.operation_delay()
+                    context.wait_for_page()
                     return True
 
             if observation is not None:
@@ -234,7 +234,7 @@ class NavigationController:
                     if tab_result.found and tab_result.target is not None:
                         if context.actions.tap_resolved(tab_result.target):
                             home_tab_attempted = True
-                            context.timing.operation_delay()
+                            context.wait_for_page()
                             continue
             context.actions.press(SystemKey.BACK)
             context.timing.operation_delay()
@@ -244,6 +244,11 @@ class NavigationController:
         navigation = self.spec.navigation
         if navigation.task_entry is None or navigation.task_marker is None:
             return False
+        home_page = navigation.home_page or PageSpec(
+            f"{self.spec.identity.app_id}.home",
+            self.spec.identity.package_name,
+            (navigation.home_marker,),
+        )
         task_page = navigation.task_page or PageSpec(
             f"{self.spec.identity.app_id}.task",
             self.spec.identity.package_name,
@@ -251,39 +256,125 @@ class NavigationController:
         )
         current_result = context.actions.match_page(task_page, visual_fallback=False)
         if current_result.matched:
-            target_id = context.actions.tap_first(navigation.task_dismiss, timeout=0)
-            if target_id is not None:
-                self.emit_popup_dismissed(context, target_id)
+            return self._dismiss_then_match_task_page(
+                context,
+                task_page,
+                page_result=current_result,
+            ).matched
+
+        back_attempts = 0
+        source_stalls = 0
+        for entry_attempt in range(1, navigation.task_entry_attempts + 1):
+            if not self.go_home(
+                context,
+                select_tab=navigation.select_home_tab_before_task,
+            ):
+                return False
+            if entry_attempt > 1:
+                context.emit(
+                    "navigation.task_entry.retrying",
+                    "重试任务页入口",
+                    f"{self.spec.display_name}任务页未到达，重新点击入口",
+                    workflow_id="daily",
+                    status="recovering",
+                    data={"attempt": entry_attempt},
+                )
+            if not context.actions.tap_target(navigation.task_entry, timeout=2.0):
+                continue
+            context.wait_for_page(navigation.page_wait_seconds)
+            page_result = self._dismiss_then_match_task_page(context, task_page)
+            if page_result.matched:
+                return True
+            if page_result.observation is None:
+                continue
+
+            source_matched = context.actions.match_page(
+                home_page,
+                observation=page_result.observation,
+                visual_fallback=False,
+            ).matched
+            if source_matched:
+                source_stalls += 1
+                # 第一次仍在首页通常只是点击未生效，直接重试比按返回更稳妥。
+                if source_stalls == 1:
+                    continue
+
+            while back_attempts < navigation.task_recovery_back_attempts:
+                back_attempts += 1
+                context.emit(
+                    "navigation.page.back_recovery",
+                    "返回恢复页面",
+                    f"{self.spec.display_name}任务页状态未知，尝试返回后重新识别",
+                    level=EventLevel.WARNING,
+                    workflow_id="daily",
+                    status="recovering",
+                    data={
+                        "page_id": task_page.page_id,
+                        "attempt": back_attempts,
+                    },
+                )
+                context.actions.press(SystemKey.BACK)
                 context.timing.operation_delay()
-            return True
-        if not self.go_home(
-            context,
-            select_tab=navigation.select_home_tab_before_task,
-        ):
-            return False
-        if not context.actions.tap_target(navigation.task_entry, timeout=2.0):
-            return False
-        context.timing.wait(navigation.page_wait_seconds)
-        page_result = context.actions.match_page(
-            task_page,
-            extra_targets=navigation.task_dismiss,
-        )
+
+                # 返回动作可能关闭未知弹窗，也可能直接回到来源页；每次都重新观察。
+                page_result = self._dismiss_then_match_task_page(context, task_page)
+                if page_result.matched:
+                    context.emit(
+                        "navigation.page.recovered",
+                        "页面恢复成功",
+                        f"已恢复到{self.spec.display_name}任务页",
+                        workflow_id="daily",
+                        status="success",
+                        data={
+                            "page_id": task_page.page_id,
+                            "back_attempts": back_attempts,
+                        },
+                    )
+                    return True
+                if page_result.observation is None:
+                    break
+                if self._foreground_left_app(page_result.observation):
+                    break
+                if context.actions.match_page(
+                    home_page,
+                    observation=page_result.observation,
+                    visual_fallback=False,
+                ).matched:
+                    break
+            else:
+                # 未知页面连续返回仍未恢复，不再叠加 go_home 的返回链。
+                return False
+        return False
+
+    def _dismiss_then_match_task_page(
+        self,
+        context: AppContext,
+        task_page: PageSpec,
+        *,
+        page_result: PageMatchResult | None = None,
+    ) -> PageMatchResult:
+        """识别任务页并处理已知遮挡；发生动作后始终重新观察。"""
+
+        dismiss_targets = self.spec.navigation.task_dismiss
+        if page_result is None:
+            page_result = context.actions.match_page(
+                task_page,
+                extra_targets=dismiss_targets,
+            )
         observation = page_result.observation
         target_id = None
-        if observation is not None:
-            target_id = self.tap_first_in(context, navigation.task_dismiss, observation)
-            if target_id is not None:
-                self.emit_popup_dismissed(context, target_id)
-                context.timing.operation_delay()
-            elif page_result.matched:
-                return True
+        if observation is not None and dismiss_targets:
+            target_id = self.tap_first_in(context, dismiss_targets, observation)
+
         # 结构定位失败时才允许图片策略补一次。
-        if observation is None or target_id is None:
-            fallback_id = context.actions.tap_first(navigation.task_dismiss, timeout=0)
-            if fallback_id is not None:
-                self.emit_popup_dismissed(context, fallback_id)
-                context.timing.operation_delay()
-        return context.actions.match_page(task_page).matched
+        if target_id is None and dismiss_targets:
+            target_id = context.actions.tap_first(dismiss_targets, timeout=0)
+        if target_id is None:
+            return page_result
+
+        self.emit_popup_dismissed(context, target_id)
+        context.timing.operation_delay()
+        return context.actions.match_page(task_page)
 
     def recover_home(self, context: AppContext) -> None:
         if self.go_home(context):

@@ -11,6 +11,7 @@ from hym.core.events import EventLevel
 from hym.core.control import TaskScope
 from hym.core.models import ArtifactRef, StepResult, WorkflowResult, WorkflowStatus
 from hym.runtime.context import AppContext
+from hym.runtime.session import DeviceConnectionLost
 from hym.runtime.interruption import InterruptionRequest, WorkflowYield
 from hym.runtime.safety import AppRiskDetected, SafetyLimitExceeded
 
@@ -290,6 +291,12 @@ class WorkflowExecutor:
                 )
                 context.step_run_id = None
                 raise
+            except DeviceConnectionLost as error:
+                outcome = StepOutcome(
+                    WorkflowStatus.FATAL,
+                    f"设备连接已断开: {error}",
+                    {"connection_lost": True, "exception_type": type(error).__name__},
+                )
             except (AppRiskDetected, SafetyLimitExceeded) as error:
                 outcome = StepOutcome(
                     WorkflowStatus.FATAL,

@@ -121,6 +121,9 @@ class WechatPlugin:
     def _recover_home(self, context: AppContext) -> None:
         self._go_home(context)
 
+    def _wait_for_page(self, context: AppContext) -> None:
+        context.wait_for_page(self.settings.page_wait_seconds)
+
     def _go_home(self, context: AppContext) -> bool:
         for attempt in range(self.settings.root_attempts + 1):
             if context.actions.match_page(targets.HOME_PAGE).matched:
@@ -136,10 +139,10 @@ class WechatPlugin:
             return StepOutcome.failure("无法返回微信首页")
         if not context.actions.tap_target(targets.DISCOVER_TAB, timeout=1.5):
             return StepOutcome.failure("没有找到发现标签")
-        context.timing.operation_delay()
+        context.wait_for_page()
         if not context.actions.tap_target(targets.MOMENTS_ENTRY, timeout=2.0):
             return StepOutcome.failure("没有找到朋友圈入口")
-        context.timing.wait(self.settings.page_wait_seconds)
+        self._wait_for_page(context)
         moments_reached = False
         match_message = ""
         for attempt in range(3):
@@ -149,7 +152,7 @@ class WechatPlugin:
                 moments_reached = True
                 break
             if attempt < 2:
-                context.timing.wait(self.settings.page_wait_seconds)
+                self._wait_for_page(context)
         if not moments_reached:
             return StepOutcome.failure(f"进入后没有识别到朋友圈页面: {match_message}")
 
@@ -190,13 +193,13 @@ class WechatPlugin:
             return self._wallet_unavailable(context, "查看零钱时无法返回微信首页")
         if not context.actions.tap_target(targets.ME_TAB, timeout=1.5):
             return self._wallet_unavailable(context, "没有找到我的标签")
-        context.timing.operation_delay()
+        context.wait_for_page()
         if context.actions.tap_first(targets.SERVICE_ENTRIES, timeout=2.0) is None:
             return self._wallet_unavailable(context, "没有找到服务或支付入口")
-        context.timing.wait(self.settings.page_wait_seconds)
+        self._wait_for_page(context)
         if not context.actions.tap_target(targets.WALLET_ENTRY, timeout=2.0):
             return self._wallet_unavailable(context, "没有找到钱包入口")
-        context.timing.wait(self.settings.page_wait_seconds)
+        self._wait_for_page(context)
 
         observation = context.actions.observe(include_ui_tree=False, include_screenshot=True)
         if observation is None or observation.screenshot is None:
@@ -231,7 +234,7 @@ class WechatPlugin:
 
         if not context.actions.tap_target(targets.BILL_ENTRY, timeout=2.0):
             return self._wallet_balance_only(context, balance_minor, "没有找到微信账单入口")
-        context.timing.wait(self.settings.page_wait_seconds)
+        self._wait_for_page(context)
         transactions = self._read_transactions(context)
         if not transactions:
             return self._wallet_balance_only(context, balance_minor, "没有识别到微信账单交易")
@@ -317,7 +320,7 @@ class WechatPlugin:
                     return list(found.values())[: settings.transaction_limit]
             if page + 1 >= settings.max_bill_pages or not context.actions.swipe_up():
                 break
-            context.timing.wait(self.settings.page_wait_seconds)
+            self._wait_for_page(context)
         return list(found.values())[: settings.transaction_limit]
 
     def _chat(self, context: AppContext) -> StepOutcome:
@@ -329,18 +332,18 @@ class WechatPlugin:
             return StepOutcome.failure("聊天前无法返回微信首页")
         if not context.actions.tap_target(targets.CHAT_TAB, timeout=1.5):
             return StepOutcome.failure("没有找到微信聊天标签")
-        context.timing.operation_delay()
+        context.wait_for_page()
         if not context.actions.tap_target(targets.SEARCH_ENTRY, timeout=2.0):
             return StepOutcome.failure("没有找到微信搜索入口")
-        context.timing.operation_delay()
+        context.wait_for_page()
         if not context.actions.tap_target(targets.SEARCH_INPUT, timeout=1.5):
             return StepOutcome.failure("没有找到微信搜索输入框")
         if not context.actions.input_text(friend_name):
             return StepOutcome.failure("好友名称输入失败")
-        context.timing.wait(self.settings.page_wait_seconds)
+        self._wait_for_page(context)
         if not context.actions.tap_target(targets.friend_result(friend_name), timeout=2.0):
             return StepOutcome.failure("没有找到配置的指定好友")
-        context.timing.wait(self.settings.page_wait_seconds)
+        self._wait_for_page(context)
         if not context.actions.exists(targets.conversation_title(friend_name), timeout=1.5):
             return StepOutcome.failure("聊天页标题与指定好友不一致，已停止发送")
 

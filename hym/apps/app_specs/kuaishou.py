@@ -32,7 +32,8 @@
 
 页面与状态标记：
 - 首页：同时命中 bottom_bar_container 和“首页”；任务入口：“去赚钱”，树为空时用底部 OCR 兜底；任务页：“任务中心”。
-- 启动关闭：close_btn；邀请弹窗：“邀请2个新用户必得”；返回拦截：“离开”。
+- 启动关闭：close_btn；定位服务弹窗：“开启定位服务”后选“以后再说”；邀请弹窗：“邀请2个新用户必得”；
+  返回拦截：“离开”。
 - 视频流：follow_avatar_view，兼容直播预览 layout_root_hot_live_play。
 - 广告视频：ad_download_progress / slide_play_right_link_icon / ad_card_container_root /
   slide_play_ad_info_layout / 直播卖货文案 / 推广关键词。
@@ -64,6 +65,7 @@ from hym.apps.specs import (
 )
 from hym.apps.targets import (
     activity_locator,
+    coordinate_locator,
     desc_locator,
     id_locator,
     image_locator,
@@ -74,8 +76,10 @@ from hym.apps.targets import (
     target,
     text_locator,
 )
-from hym.core.models import AppIdentity, Rect, UiTreeSource
+from hym.core.models import AppIdentity, Point, Rect, UiTreeSource
 from hym.core.pages import ObservationProfile, PageSpec
+from hym.runtime.context import AppContext
+from hym.runtime.navigation import NavigationController
 
 
 def kuaishou_spec() -> AppSpec:
@@ -90,6 +94,12 @@ def kuaishou_spec() -> AppSpec:
     home_marker = target(
         "快手首页标记",
         id_locator("首页底栏", prefix + "bottom_bar_container"),
+        activity_locator(
+            "首页Activity",
+            r"HomeActivity$",
+            package_name=package_name,
+            priority=40,
+        ),
         required=True,
         metadata={"ui_tree_source": tree_source},
     )
@@ -97,14 +107,30 @@ def kuaishou_spec() -> AppSpec:
         "快手首页标签",
         text_locator("首页底部文本", "首页", region=Rect(0.0, 0.90, 0.25, 1.0)),
         desc_locator("首页底部描述", "首页"),
+        ocr_locator(
+            "首页底部OCR",
+            "首页",
+            mode="exact",
+            region=Rect(0.0, 0.88, 0.25, 1.0),
+            confidence=0.45,
+            priority=30,
+        ),
+        coordinate_locator("首页底部坐标", Point(0.12, 0.96), priority=90),
         required=True,
         metadata={"ui_tree_source": tree_source},
     )
-    task_marker = text_target(
+    task_marker = target(
         "快手任务页标记",
-        "任务中心",
+        text_locator("任务中心标题", "任务中心", contains=True),
+        ocr_locator(
+            "任务中心标题OCR",
+            "任务中心",
+            mode="contains",
+            confidence=0.25,
+            priority=20,
+        ),
         required=True,
-        ui_tree_source=tree_source,
+        metadata={"ui_tree_source": tree_source},
     )
     task_close = target(
         "快手任务弹窗关闭",
@@ -180,6 +206,68 @@ def kuaishou_spec() -> AppSpec:
         extra_rounds_max=2,
     )
 
+    invite_popup = PopupDismissSpec(
+        marker=text_target(
+            "快手邀请活动弹窗",
+            "邀请2个新用户必得",
+            ui_tree_source=tree_source,
+        ),
+        close_target=target(
+            "快手邀请活动关闭",
+            layout_locator(
+                "邀请活动右上角关闭结构",
+                IMAGE,
+                position=(0.902, 0.214),
+                size=(0.075, 0.034),
+            ),
+            layout_locator(
+                "旧版邀请活动底部关闭结构",
+                IMAGE,
+                position=(0.5, 0.7003),
+                size=(0.0758, 0.0340),
+                priority=61,
+            ),
+            coordinate_locator(
+                "邀请活动右上角关闭坐标",
+                Point(0.902, 0.214),
+                priority=90,
+            ),
+            metadata={"ui_tree_source": tree_source},
+        ),
+    )
+
+    location_service_popup = PopupDismissSpec(
+        marker=target(
+            "快手定位服务弹窗",
+            text_locator("定位服务标题文本", "开启定位服务"),
+            ocr_locator(
+                "定位服务标题OCR",
+                "开启定位服务",
+                mode="exact",
+                region=Rect(0.15, 0.25, 0.85, 0.55),
+                confidence=0.4,
+            ),
+            metadata={"ui_tree_source": tree_source},
+        ),
+        close_target=target(
+            "快手暂不开启定位服务",
+            text_locator("以后再说文本", "以后再说"),
+            ocr_locator(
+                "以后再说OCR",
+                "以后再说",
+                mode="exact",
+                region=Rect(0.0, 0.55, 0.5, 0.8),
+                confidence=0.4,
+            ),
+            coordinate_locator(
+                "以后再说坐标",
+                Point(0.28, 0.665),
+                priority=90,
+            ),
+            metadata={"ui_tree_source": tree_source},
+        ),
+    )
+
     return AppSpec(
         identity=AppIdentity("kuaishou", package_name, "快手极速版", "1.0.0"),
         display_name="快手极速版",
@@ -198,6 +286,7 @@ def kuaishou_spec() -> AppSpec:
                     confidence=0.45,
                     priority=20,
                 ),
+                coordinate_locator("任务底部坐标", Point(0.67, 0.96), priority=90),
                 required=True,
                 metadata={"ui_tree_source": tree_source},
             ),
@@ -209,25 +298,7 @@ def kuaishou_spec() -> AppSpec:
                     metadata={"ui_tree_source": tree_source},
                 ),
             ),
-            launch_intercepts=(
-                PopupDismissSpec(
-                    marker=text_target(
-                        "快手邀请活动弹窗",
-                        "邀请2个新用户必得",
-                        ui_tree_source=tree_source,
-                    ),
-                    close_target=target(
-                        "快手邀请活动关闭",
-                        layout_locator(
-                            "邀请活动关闭结构",
-                            IMAGE,
-                            position=(0.5, 0.7003),
-                            size=(0.0758, 0.0340),
-                        ),
-                        metadata={"ui_tree_source": tree_source},
-                    ),
-                ),
-            ),
+            launch_intercepts=(location_service_popup, invite_popup),
             home_intercepts=(
                 PopupDismissSpec(
                     close_target=text_target(
@@ -236,8 +307,9 @@ def kuaishou_spec() -> AppSpec:
                         ui_tree_source=tree_source,
                     )
                 ),
+                location_service_popup,
+                invite_popup,
             ),
-            task_dismiss=(task_close,),
             home_page=PageSpec(
                 "kuaishou.home",
                 package_name,
@@ -252,7 +324,7 @@ def kuaishou_spec() -> AppSpec:
                 "kuaishou.task",
                 package_name,
                 (task_marker,),
-                activity_patterns=(r"HomeActivity$",),
+                activity_patterns=(r"HomeActivity$", r"KwaiRnActivity$"),
                 observation_profile=observation_profile,
             ),
         ),
@@ -274,6 +346,14 @@ def kuaishou_spec() -> AppSpec:
                                 region=Rect(0.5, 0.10, 1.0, 0.75),
                                 confidence=0.65,
                             ),
+                            ocr_locator(
+                                "签到弹窗按钮OCR",
+                                "立即签到",
+                                mode="exact",
+                                region=Rect(0.0, 0.55, 0.50, 0.85),
+                                confidence=0.65,
+                                priority=81,
+                            ),
                             image_locator("旧版签到图片", "kuaishou/check_in_icon.png", priority=90),
                             metadata={"ui_tree_source": tree_source},
                         ),
@@ -294,6 +374,24 @@ def kuaishou_spec() -> AppSpec:
                     ),
                     text_locator("旧版签到状态", "明日签到可领", priority=23),
                     required=True,
+                    metadata={"ui_tree_source": tree_source},
+                ),
+                target(
+                    "快手签到后返回视频页",
+                    activity_locator(
+                        "签到后首页Activity",
+                        r"HomeActivity$",
+                        package_name=package_name,
+                    ),
+                    metadata={"requires_committed": True},
+                ),
+            ),
+            passive_success_targets=(
+                target(
+                    "快手签到后瓜分金币活动",
+                    text_locator("瓜分百亿金币文本", "瓜分百亿金币", contains=True),
+                    text_locator("瓜分活动立即参与文本", "立即参与", priority=21),
+                    ocr_locator("瓜分百亿金币OCR", "瓜分百亿金币", confidence=0.45),
                     metadata={"ui_tree_source": tree_source},
                 ),
             ),
@@ -372,6 +470,14 @@ def kuaishou_spec() -> AppSpec:
                     r"点可领\s*\d+金币",
                     region=Rect(0.70, 0.70, 1.0, 1.0),
                 ),
+                ocr_locator(
+                    "右下角宝箱可领取OCR",
+                    r"点可领\s*\d+金币",
+                    mode="regex",
+                    region=Rect(0.70, 0.70, 1.0, 1.0),
+                    confidence=0.45,
+                    priority=20,
+                ),
                 metadata={"ui_tree_source": tree_source},
             ),
             success_target=target(
@@ -401,6 +507,20 @@ def kuaishou_spec() -> AppSpec:
                 "快手内容标记",
                 id_locator("头像ID", prefix + "follow_avatar_view"),
                 id_locator("直播预览ID", prefix + "layout_root_hot_live_play", priority=11),
+                activity_locator(
+                    "视频流Activity",
+                    r"HomeActivity$",
+                    package_name=package_name,
+                    priority=20,
+                ),
+                ocr_locator(
+                    "视频侧栏OCR",
+                    r"关注|评论|分享",
+                    mode="regex",
+                    region=Rect(0.72, 0.10, 1.0, 0.92),
+                    confidence=0.45,
+                    priority=30,
+                ),
                 required=True,
             ),
             ad_markers=(
@@ -464,7 +584,6 @@ def kuaishou_spec() -> AppSpec:
             "快手广告任务入口",
             # “看广告得金币”是任务标题，真机上的可点击按钮是“领福利”。
             text_locator("广告福利按钮文本", "领福利", region=Rect(0.65, 0.20, 1.0, 0.95)),
-            text_locator("广告任务文本", "看广告得金币", priority=21),
             ocr_locator(
                 "广告福利按钮OCR",
                 "领福利",
@@ -479,6 +598,27 @@ def kuaishou_spec() -> AppSpec:
 
 
 def create_plugin() -> ComposedAppPlugin:
-    """快手插件入口；当前组合标准奖励任务和视频内容任务。"""
+    """快手插件入口；奖励任务失败时通过冷启动恢复任务页。"""
 
-    return create_daily_plugin(kuaishou_spec())
+    spec = kuaishou_spec()
+    navigation = NavigationController(spec)
+
+    def go_stable_task_page(context: AppContext) -> bool:
+        if navigation.go_task_page(context):
+            context.timing.wait(
+                max(0.0, float(context.option("task_content_wait_seconds", 0.0)))
+            )
+            return True
+        navigation.hard_restart_app(context)
+        reached = navigation.go_task_page(context)
+        if reached:
+            context.timing.wait(
+                max(0.0, float(context.option("task_content_wait_seconds", 0.0)))
+            )
+        return reached
+
+    return create_daily_plugin(
+        spec,
+        navigation=navigation,
+        task_page_navigator=go_stable_task_page,
+    )

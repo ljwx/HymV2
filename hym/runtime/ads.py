@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import timedelta
 
-from hym.apps.specs import AdSpec
+from hym.apps.specs import AdExitStrategy, AdSpec
 from hym.core.events import EventLevel
 from hym.core.models import SystemKey, WorkflowStatus
 from hym.runtime.context import AppContext
@@ -185,7 +185,7 @@ class AdStateMachine:
                         "completion_target_id": wait_result.target_id,
                     },
                 )
-                if spec.exit_after_wait_with_back:
+                if spec.effective_exit_strategy is AdExitStrategy.BACK_FIRST:
                     pressed = actions.press(SystemKey.BACK)
                     context.emit(
                         "ad.exit.requested",

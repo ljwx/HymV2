@@ -21,11 +21,13 @@ from hym.locators.hybrid import HybridLocator
 from hym.runtime.actions import ActionController
 from hym.runtime.behavior import BehaviorTiming
 from hym.runtime.context import AppContext
+from hym.runtime.session import DeviceConnectionLost
 from hym.testing import DeterministicRandom, FakeClock, InMemoryStateStore
 
 
 class StubSession:
     descriptor = DeviceDescriptor("device-1")
+    connection_exhausted = False
 
     def __init__(self):
         self.requests = []
@@ -53,6 +55,34 @@ class StubOcrEngine:
 
 
 class ActionControllerTest(unittest.TestCase):
+    def test_observation_aborts_after_device_reconnect_is_exhausted(self):
+        class DisconnectedSession(StubSession):
+            connection_exhausted = True
+
+            def observe(self, request):
+                return ObservationResult(
+                    ActionStatus.UNAVAILABLE,
+                    message="设备连接不可用",
+                    retryable=True,
+                )
+
+        clock = FakeClock()
+        random_source = DeterministicRandom()
+        context = AppContext(
+            app=AppIdentity("app", "com.example", "示例"),
+            settings=AppRunSettings("app"),
+            session=DisconnectedSession(),
+            timing=BehaviorTiming(BehaviorSettings(), clock, random_source),
+            random_source=random_source,
+            state=InMemoryStateStore(),
+            events=InMemoryEventSink(),
+            diagnostics=StubDiagnostics(),
+        )
+        actions = ActionController(context, HybridLocator(random_source))
+
+        with self.assertRaises(DeviceConnectionLost):
+            actions.observe(include_ui_tree=False, include_screenshot=False)
+
     def test_activity_only_target_does_not_request_ui_tree(self):
         clock = FakeClock()
         random_source = DeterministicRandom()

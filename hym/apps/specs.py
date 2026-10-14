@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field, fields, is_dataclass
+from enum import Enum
 from typing import Any, Mapping, TypeAlias
 
 from hym.core.models import AppIdentity, Rect
@@ -29,6 +30,8 @@ class NavigationSpec:
     task_dismiss: tuple[TargetSpec, ...] = ()
     page_wait_seconds: float = 4.0
     home_attempts: int = 5
+    task_entry_attempts: int = 3
+    task_recovery_back_attempts: int = 2
     reselect_home_tab: bool = True
     select_home_tab_before_task: bool = True
     transient_activity_patterns: tuple[str, ...] = ()
@@ -38,6 +41,10 @@ class NavigationSpec:
     def __post_init__(self) -> None:
         if (self.task_entry is None) != (self.task_marker is None):
             raise ValueError("任务入口和任务页标记必须同时配置")
+        if self.task_entry_attempts < 1:
+            raise ValueError("任务页入口尝试次数必须大于零")
+        if self.task_recovery_back_attempts < 0:
+            raise ValueError("任务页返回恢复次数不能小于零")
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +79,7 @@ class CheckInSpec:
     close_with_back: bool = False
     pre_ad_attempts: int = 0
     max_transitions: int = 4
+    passive_confirmation_observations: int = 2
 
     def __post_init__(self) -> None:
         if not self.stages:
@@ -80,6 +88,10 @@ class CheckInSpec:
             raise ValueError("签到流程至少需要一个成功信号")
         if self.max_transitions < 1:
             raise ValueError("签到最大状态转换次数必须大于零")
+        if self.passive_confirmation_observations < 2:
+            raise ValueError("被动签到证据至少需要连续观察两次")
+        if self.passive_confirmation_observations > self.max_transitions + 1:
+            raise ValueError("被动签到复核次数不能超过状态观察上限")
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,6 +175,11 @@ class WithdrawalSpec:
             re.compile(self.available_amount_pattern)
 
 
+class AdExitStrategy(str, Enum):
+    CLOSE_FIRST = "close_first"
+    BACK_FIRST = "back_first"
+
+
 @dataclass(frozen=True, slots=True)
 class AdSpec:
     start_markers: tuple[TargetSpec, ...]
@@ -174,6 +191,8 @@ class AdSpec:
     completion_markers: tuple[TargetSpec, ...] = ()
     # 某些 App 只有在广告播放完成后按返回键，才会显示退出确认弹窗。
     exit_after_wait_with_back: bool = False
+    # 新配置应使用显式策略；旧布尔字段保留用于兼容已有 App。
+    exit_strategy: AdExitStrategy | None = None
     exit_prompt_markers: tuple[TargetSpec, ...] = ()
     exit_prompt_continue_targets: tuple[TargetSpec, ...] = ()
     exit_prompt_close_targets: tuple[TargetSpec, ...] = ()
@@ -231,6 +250,14 @@ class AdSpec:
             raise ValueError("广告完成后停留中心值必须位于配置范围内")
         if self.completion_settle_seconds_stddev <= 0:
             raise ValueError("广告完成后停留标准差必须大于零")
+
+    @property
+    def effective_exit_strategy(self) -> AdExitStrategy:
+        if self.exit_strategy is not None:
+            return self.exit_strategy
+        if self.exit_after_wait_with_back:
+            return AdExitStrategy.BACK_FIRST
+        return AdExitStrategy.CLOSE_FIRST
 
 
 @dataclass(frozen=True, slots=True)

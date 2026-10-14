@@ -63,7 +63,7 @@
     "level": "info",
     "batch_size": 100,
     "timeout_seconds": 10.0,
-    "retry_interval_seconds": 30.0,
+    "retry_interval_seconds": 120.0,
     "upload_artifacts": true,
     "control_enabled": true,
     "control_timeout_seconds": 1.0,
@@ -107,6 +107,7 @@
           "app_id": "kuaishou",
           "enabled": true,
           "options": {
+            "allow_interruptions": false,
             "balance_observation_attempts_per_day": 2,
             "first_check_in_probability": 1.0,
             "execute_ad_probability": 0.8,
@@ -148,10 +149,10 @@
             "suspected_ad_duration_center": 2.0,
             "suspected_ad_duration_max": 4.0,
             "suspected_ad_duration_stddev": 0.7,
-            "content_classify_delay_min": 0.25,
-            "content_classify_delay_center": 0.425,
-            "content_classify_delay_max": 0.6,
-            "content_classify_delay_stddev": 0.058,
+            "content_classify_delay_min": 0.8,
+            "content_classify_delay_center": 1.2,
+            "content_classify_delay_max": 1.8,
+            "content_classify_delay_stddev": 0.2,
             "unclassified_duration_min": 6.0,
             "unclassified_duration_center": 9.0,
             "unclassified_duration_max": 14.0,
@@ -190,6 +191,7 @@
           "app_id": "douyin",
           "enabled": true,
           "options": {
+            "allow_interruptions": false,
             "balance_observation_attempts_per_day": 2,
             "first_check_in_probability": 1.0,
             "execute_ad_probability": 0.8,
@@ -326,6 +328,7 @@
           "app_id": "fanqie_novel",
           "enabled": true,
           "options": {
+            "allow_interruptions": false,
             "balance_observation_attempts_per_day": 2,
             "first_check_in_probability": 1.0,
             "execute_ad_probability": 0.35,
@@ -413,6 +416,7 @@
           "app_id": "baidu_lite",
           "enabled": true,
           "options": {
+            "allow_interruptions": false,
             "balance_observation_attempts_per_day": 2,
             "first_check_in_probability": 1.0,
             "execute_ad_probability": 0.5,
@@ -432,9 +436,10 @@
             "full_watch_fallback_duration_min": 20.0,
             "full_watch_fallback_duration_center": 30.0,
             "full_watch_fallback_duration_max": 45.0,
-            "content_classify_delay_min": 0.25,
-            "content_classify_delay_center": 0.4,
-            "content_classify_delay_max": 0.6,
+            "content_classify_delay_min": 0.8,
+            "content_classify_delay_center": 1.2,
+            "content_classify_delay_max": 1.8,
+            "content_classify_delay_stddev": 0.2,
             "inline_ad_duration_min": 1.0,
             "inline_ad_duration_center": 2.0,
             "inline_ad_duration_max": 4.0,
@@ -580,8 +585,11 @@
         },
         {
           "app_id": "hongguo_short_drama",
-          "enabled": true,
+          "enabled": false,
           "options": {
+            "exclusion_category": "low_efficiency",
+            "exclusion_reason": "完整浏览约11分钟后余额仅0.03元，且签到和可领取任务均无确认",
+            "excluded_on": "2026-09-30",
             "allow_interruptions": false,
             "first_check_in_probability": 1.0,
             "content_count_min": 8,
@@ -613,8 +621,11 @@
         },
         {
           "app_id": "huolong_comic",
-          "enabled": true,
+          "enabled": false,
           "options": {
+            "exclusion_category": "unverified_reward",
+            "exclusion_reason": "完整浏览9段后签到、火龙币余额和提现入口均无法确认",
+            "excluded_on": "2026-09-30",
             "allow_interruptions": false,
             "first_check_in_probability": 1.0,
             "content_count_min": 6,
@@ -648,10 +659,11 @@
           "app_id": "baidu_audio",
           "enabled": true,
           "options": {
-            "balance_observation_attempts_per_day": 2,
-            "allow_interruptions": false,
-            "first_check_in_probability": 1.0,
-            "content_count_min": 8,
+      "balance_observation_attempts_per_day": 2,
+      "allow_interruptions": false,
+      "first_check_in_probability": 1.0,
+      "execute_ad_probability": 0.8,
+      "content_count_min": 8,
             "content_count_center": 10.0,
             "content_count_max": 12,
             "content_count_stddev": 1.0,
@@ -663,7 +675,7 @@
             "long_duration_center": 65.0,
             "long_duration_max": 95.0,
             "long_duration_stddev": 10.0,
-            "auto_advance_probability": 0.65,
+            "auto_advance_probability": 0.55,
             "uninterested_video_probability": 0.08,
             "uninterested_duration_min": 3.0,
             "uninterested_duration_center": 4.0,
@@ -680,8 +692,11 @@
         },
         {
           "app_id": "hongguo_comic",
-          "enabled": true,
+          "enabled": false,
           "options": {
+            "exclusion_category": "unverified_reward",
+            "exclusion_reason": "签到点击后无到账确认，且内容为长视频，继续浏览缺少明确收益证据",
+            "excluded_on": "2026-09-30",
             "allow_interruptions": false,
             "first_check_in_probability": 1.0,
             "content_count_min": 8,
@@ -722,6 +737,100 @@
             "daily_window_stddev_hours": 2.2,
             "allow_interruptions": false,
             "stop_app_probability": 0.0
+          }
+        }
+      ]
+    },
+    {
+      "device_id": "P7C0218124002089",
+      "connection": "P7C0218124002089",
+      "model": "BKL-AL20",
+      "metadata": {
+        "system_ui_tree_fallback_on_poco_failure": true,
+        "poco_restart_settle_seconds": 2.0,
+        "allow_partial_observation_on_ui_tree_failure": true,
+        "skip_system_ui_tree_after_poco_failure": true,
+        "screenshot_via_adb_subprocess": true,
+        "screenshot_timeout_seconds": 10.0
+      },
+      "options": {
+        "page_wait_seconds": 5.0,
+        "launch_wait_seconds": 8.0
+      },
+      "apps": [
+        {
+          "app_id": "kuaishou",
+          "enabled": true,
+          "options": {
+            "balance_observation_attempts_per_day": 2,
+            "first_check_in_probability": 1.0,
+            "execute_ad_probability": 0.8,
+            "ad_task_count_min": 1,
+            "ad_task_count_center": 1.0,
+            "ad_task_count_max": 1,
+            "task_content_wait_seconds": 10.0,
+            "allow_interruptions": false,
+            "treat_unclassified_as_suspected_ad": false,
+            "follow_probability": 0.002,
+            "content_count_min": 8,
+            "content_count_center": 10.0,
+            "content_count_max": 12,
+            "content_count_stddev": 0.67,
+            "stop_app_probability": 1.0,
+            "skip_content": false
+          }
+        },
+        {
+          "app_id": "douyin",
+          "enabled": true,
+          "options": {
+            "balance_observation_attempts_per_day": 2,
+            "first_check_in_probability": 1.0,
+            "execute_ad_probability": 0.8,
+            "ad_task_count_min": 1,
+            "ad_task_count_center": 1.0,
+            "ad_task_count_max": 1,
+            "allow_interruptions": false,
+            "treat_unclassified_as_suspected_ad": false,
+            "follow_probability": 0.002,
+            "content_count_min": 8,
+            "content_count_center": 10.0,
+            "content_count_max": 12,
+            "content_count_stddev": 0.67,
+            "stop_app_probability": 1.0,
+            "skip_content": false
+          }
+        },
+        {
+          "app_id": "hema_theater",
+          "enabled": true,
+          "options": {
+            "allow_interruptions": false,
+            "first_check_in_probability": 1.0,
+            "content_count_min": 5,
+            "content_count_center": 6.0,
+            "content_count_max": 7,
+            "content_count_stddev": 0.7,
+            "auto_advance_probability": 0.65,
+            "stop_app_probability": 1.0,
+            "skip_content": false
+          }
+        },
+        {
+          "app_id": "baidu_audio",
+          "enabled": true,
+          "options": {
+            "balance_observation_attempts_per_day": 2,
+            "allow_interruptions": false,
+            "first_check_in_probability": 1.0,
+            "execute_ad_probability": 0.8,
+            "content_count_min": 8,
+            "content_count_center": 10.0,
+            "content_count_max": 12,
+            "content_count_stddev": 1.0,
+            "auto_advance_probability": 0.55,
+            "stop_app_probability": 1.0,
+            "skip_content": false
           }
         }
       ]

@@ -12,6 +12,7 @@ from hym.core.pages import PageMatchResult, PageMatchStatus, PageSpec
 from hym.core.targets import LocatorKind, ResolveResult, ResolveStatus, ResolvedTarget, TargetSpec
 from hym.runtime.context import AppContext
 from hym.runtime.safety import detect_app_risk
+from hym.runtime.session import DeviceConnectionLost
 
 _VISION_KINDS = {LocatorKind.OCR_TEXT, LocatorKind.IMAGE}
 _UI_KINDS = {
@@ -322,6 +323,8 @@ class ActionController:
             level=EventLevel.WARNING,
             status=result.status.value,
         )
+        if getattr(self.context.session, "connection_exhausted", False):
+            raise DeviceConnectionLost(result.message or "设备连接不可用")
         return None
 
     def press(self, key: SystemKey) -> bool:

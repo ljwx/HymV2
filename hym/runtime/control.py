@@ -35,9 +35,12 @@ class RemoteControlCoordinator:
             state = self.port.control(self.device_id)
         except Exception as error:
             self._remember_error(error)
-            self._next_pause_poll_at = now + self.retry_interval_seconds
+            # Start backoff after the request finishes.  A network timeout can
+            # otherwise consume the whole retry interval and trigger another
+            # request on the very next rest tick.
+            self._next_pause_poll_at = self._now_seconds() + self.retry_interval_seconds
             return None
-        self._next_pause_poll_at = now + self.poll_interval_seconds
+        self._next_pause_poll_at = self._now_seconds() + self.poll_interval_seconds
         self._last_control_state = state
         return state
 
@@ -92,9 +95,9 @@ class RemoteControlCoordinator:
             command = self.port.claim_command(self.device_id)
         except Exception as error:
             self._remember_error(error)
-            self._next_command_poll_at = now + self.retry_interval_seconds
+            self._next_command_poll_at = self._now_seconds() + self.retry_interval_seconds
             return None
-        self._next_command_poll_at = now + self.poll_interval_seconds
+        self._next_command_poll_at = self._now_seconds() + self.poll_interval_seconds
         return command
 
     def complete_command(self, command: RemoteCommand, *, succeeded: bool, message: str) -> bool:

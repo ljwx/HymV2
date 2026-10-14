@@ -43,7 +43,7 @@ class NewsContentTask:
                 context.actions.swipe_up()
                 context.timing.operation_delay()
                 continue
-            context.timing.wait(float(context.option("detail_wait_seconds", 3.0)))
+            context.wait_for_page(float(context.option("detail_wait_seconds", 3.0)))
             detail_result = context.actions.match_page(detail_page)
             if not detail_result.matched:
                 activity = detail_result.observation.activity if detail_result.observation else None

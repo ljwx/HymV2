@@ -68,6 +68,7 @@ class NewsContentTaskTest(unittest.TestCase):
                 (event_type, event_name, message, kwargs)
             ),
         )
+        context.wait_for_page = lambda default_seconds=None: context.timing.wait(default_seconds)
         spec = NewsContentSpec(
             feed_item=target("随机文章", text_locator("标题", "文章")),
             detail_marker=target("文章详情", text_locator("评论", "我来说两句")),

@@ -22,9 +22,18 @@ from hym.apps.app_specs import (
     xifan_theater_spec,
     ximalaya_spec,
 )
-from hym.apps.app_specs.baidu_audio import create_plugin as create_baidu_audio_plugin
-from hym.apps.app_specs.baidu_lite import create_plugin as create_baidu_lite_plugin
+from hym.apps.app_specs.baidu_audio import (
+    BaiduAudioCheckInTask,
+    BaiduAudioTaskPageNavigator,
+    BaiduAudioWorkflowBuilder,
+    create_plugin as create_baidu_audio_plugin,
+)
+from hym.apps.app_specs.baidu_lite import (
+    BaiduChestRewardTask,
+    create_plugin as create_baidu_lite_plugin,
+)
 from hym.apps.app_specs.douyin import (
+    DouyinCheckInTask,
     DouyinPendingWatchRewardTask,
     create_plugin as create_douyin_plugin,
 )
@@ -33,12 +42,17 @@ from hym.apps.app_specs.fanqie_audio import (
     create_plugin as create_fanqie_audio_plugin,
 )
 from hym.apps.app_specs.fanqie_novel import (
+    FanqieNovelContentTask,
     FanqieNovelChestRewardTask,
     FanqieNovelMealSubsidyTask,
     FanqieNovelTaskPageNavigator,
     create_plugin as create_fanqie_novel_plugin,
 )
-from hym.apps.app_specs.hema_theater import create_plugin as create_hema_theater_plugin
+from hym.apps.specs import AdExitStrategy
+from hym.apps.app_specs.hema_theater import (
+    HemaTheaterContentNavigation,
+    create_plugin as create_hema_theater_plugin,
+)
 from hym.apps.app_specs.hongguo_comic import create_plugin as create_hongguo_comic_plugin
 from hym.apps.app_specs.hongguo_short_drama import (
     create_plugin as create_hongguo_short_drama_plugin,
@@ -71,10 +85,405 @@ from hym.core.models import ActionResult, AppIdentity, Rect, WorkflowStatus
 from hym.core.targets import LocatorKind
 from hym.runtime.navigation import NavigationController
 from hym.runtime.context import DailyActionStatus
+from hym.runtime.rewards import CheckInTask
 from hym.runtime.workflow import StepDefinition, StepOutcome, WorkflowDefinition
 
 
 class AppSpecLayoutTest(unittest.TestCase):
+    def test_baidu_audio_stops_before_business_tasks_when_account_is_logged_out(self):
+        builder = create_baidu_audio_plugin().workflow
+        context = SimpleNamespace(
+            actions=SimpleNamespace(exists=MagicMock(return_value=True)),
+            emit=MagicMock(),
+        )
+
+        outcome = BaiduAudioWorkflowBuilder._check_login(context)
+
+        self.assertIsInstance(builder, BaiduAudioWorkflowBuilder)
+        self.assertEqual(WorkflowStatus.FATAL, outcome.status)
+        self.assertIn("账号未登录", outcome.message)
+        context.emit.assert_called_once()
+
+    def test_hema_home_tab_does_not_use_the_id_shared_by_every_bottom_tab(self):
+        strategies = {
+            locator.strategy_id
+            for locator in hema_theater_spec().navigation.home_tab.locators
+        }
+
+        self.assertNotIn("首页底栏文字ID", strategies)
+        self.assertIn("首页底栏文本", strategies)
+        self.assertIn("首页底栏坐标", strategies)
+
+    def test_hema_distinguishes_theater_home_from_the_immersive_player(self):
+        spec = hema_theater_spec()
+
+        self.assertEqual("河马剧场首页标记", spec.navigation.home_marker.target_id)
+        self.assertEqual(
+            ("河马剧场首页标记", "河马剧场首页标签"),
+            tuple(marker.target_id for marker in spec.navigation.home_page.markers),
+        )
+        self.assertNotEqual(
+            spec.navigation.home_marker.target_id,
+            spec.video.feed_marker.target_id,
+        )
+        self.assertIn(
+            "新版短剧播放Activity",
+            {locator.strategy_id for locator in spec.video.feed_marker.locators},
+        )
+
+    def test_hema_content_navigation_enters_player_from_theater_home(self):
+        spec = hema_theater_spec()
+        base = MagicMock()
+        base.spec = spec
+        base.go_home.return_value = True
+        actions = SimpleNamespace(
+            exists=MagicMock(side_effect=(False, True)),
+            tap_target=MagicMock(return_value=True),
+        )
+        context = SimpleNamespace(
+            actions=actions,
+            wait_for_page=MagicMock(),
+            timing=SimpleNamespace(wait=MagicMock()),
+            option=lambda _key, default: default,
+        )
+        content_task = (
+            create_hema_theater_plugin()
+            .workflow.tasks.content.__self__.handler.__self__
+        )
+        player_entry = content_task.navigation.player_entry
+        navigation = HemaTheaterContentNavigation(
+            base,
+            player_entry,
+            spec.video.feed_marker,
+        )
+
+        self.assertTrue(navigation.go_home(context, select_tab=True))
+        base.go_home.assert_called_once_with(context, select_tab=True)
+        actions.tap_target.assert_called_once_with(player_entry, timeout=2.0)
+        context.wait_for_page.assert_called_once_with()
+
+    def test_hema_content_navigation_delegates_player_popup_handling(self):
+        spec = hema_theater_spec()
+        base = MagicMock()
+        base.spec = spec
+        navigation = HemaTheaterContentNavigation(
+            base,
+            MagicMock(),
+            spec.video.feed_marker,
+        )
+        context = MagicMock()
+        popups = (MagicMock(),)
+        observation = MagicMock()
+        base.dismiss_popup_in.return_value = "河马播放器浮层"
+
+        self.assertEqual(
+            "河马播放器浮层",
+            navigation.dismiss_popup_in(context, popups, observation),
+        )
+        navigation.emit_popup_dismissed(context, "河马播放器浮层")
+
+        base.dismiss_popup_in.assert_called_once_with(context, popups, observation)
+        base.emit_popup_dismissed.assert_called_once_with(context, "河马播放器浮层")
+
+    def test_hema_content_navigation_rechecks_slow_theater_home(self):
+        spec = hema_theater_spec()
+        base = MagicMock()
+        base.spec = spec
+        base.go_home.side_effect = (False, True)
+        actions = SimpleNamespace(
+            exists=MagicMock(side_effect=(False, True)),
+            tap_target=MagicMock(return_value=True),
+        )
+        context = SimpleNamespace(
+            actions=actions,
+            wait_for_page=MagicMock(),
+            timing=SimpleNamespace(wait=MagicMock()),
+            option=lambda key, default: 7.0 if key == "theater_home_settle_seconds" else default,
+        )
+        player_entry = (
+            create_hema_theater_plugin()
+            .workflow.tasks.content.__self__.handler.__self__.navigation.player_entry
+        )
+        navigation = HemaTheaterContentNavigation(base, player_entry, spec.video.feed_marker)
+
+        self.assertTrue(navigation.go_home(context, select_tab=True))
+        self.assertEqual(2, base.go_home.call_count)
+        context.timing.wait.assert_called_once_with(7.0)
+        self.assertIn(
+            "首个短剧卡片坐标",
+            {locator.strategy_id for locator in player_entry.locators},
+        )
+
+    def test_douyin_home_accepts_the_stable_video_container_without_bottom_text_ocr(self):
+        strategies = {
+            locator.strategy_id for locator in douyin_spec().navigation.home_marker.locators
+        }
+
+        self.assertIn("首页视频容器ID", strategies)
+        self.assertIn("首页底部OCR", strategies)
+
+    def test_baidu_audio_accepts_only_its_marker_gated_first_launch_privacy_prompt(self):
+        spec = baidu_audio_spec()
+        privacy = spec.navigation.launch_intercepts[0]
+
+        self.assertEqual("百度畅听版首次隐私协议", privacy.marker.target_id)
+        self.assertEqual("百度畅听版同意隐私协议", privacy.close_target.target_id)
+        self.assertIn(r"CollectionFlowActivity$", spec.navigation.home_page.activity_patterns)
+        self.assertIn(
+            "畅听主页面Activity",
+            {locator.strategy_id for locator in spec.navigation.home_marker.locators},
+        )
+        activity = next(
+            locator
+            for locator in spec.navigation.home_marker.locators
+            if locator.strategy_id == "畅听主页面Activity"
+        )
+        self.assertEqual(r"MainActivity$", activity.query)
+
+    def test_baidu_audio_supports_new_drama_coin_task_entry(self):
+        spec = baidu_audio_spec()
+
+        locator = next(
+            item
+            for item in spec.navigation.task_entry.locators
+            if item.strategy_id == "畅听短剧金币挂件坐标"
+        )
+        self.assertEqual((0.105, 0.185), locator.options["point"])
+        self.assertLess(locator.priority, 200)
+
+    def test_baidu_audio_rechecks_check_in_after_cascading_reward_popup(self):
+        task_page = MagicMock(return_value=True)
+        task = BaiduAudioCheckInTask(baidu_audio_spec(), task_page)
+        context = SimpleNamespace(
+            timing=SimpleNamespace(wait=MagicMock()),
+            daily_action_status=MagicMock(return_value=DailyActionStatus.NOT_STARTED),
+        )
+
+        with (
+            patch.object(
+                CheckInTask,
+                "run",
+                return_value=StepOutcome.skipped("首次被奖励弹窗遮挡"),
+            ),
+            patch.object(
+                BaiduAudioCheckInTask,
+                "_run_states",
+                return_value=StepOutcome(
+                    WorkflowStatus.ALREADY_DONE,
+                    "页面显示今天已经签到",
+                ),
+            ) as run_states,
+        ):
+            outcome = task.run(context)
+
+        self.assertEqual(WorkflowStatus.ALREADY_DONE, outcome.status)
+        task_page.assert_called_once_with(context)
+        self.assertEqual([3.0, 2.0], [call.args[0] for call in context.timing.wait.call_args_list])
+        run_states.assert_called_once()
+
+    def test_baidu_audio_claims_coin_popup_video_reward_before_dismissing(self):
+        plugin = create_baidu_audio_plugin()
+        task = plugin.workflow.tasks.check_in.__self__
+        navigator = task.go_task_page
+        resolved = object()
+        observation = object()
+        actions = SimpleNamespace(
+            resolve_in=MagicMock(
+                return_value=SimpleNamespace(found=True, target=resolved),
+            ),
+            tap_resolved=MagicMock(return_value=True),
+        )
+        context = SimpleNamespace(
+            actions=actions,
+            daily_value=MagicMock(return_value=None),
+            mark_daily=MagicMock(),
+            timing=SimpleNamespace(operation_delay=MagicMock()),
+            record_reward=MagicMock(),
+        )
+
+        with patch(
+            "hym.apps.app_specs.baidu_audio.AdStateMachine.run",
+            return_value=StepOutcome.success("广告完成"),
+        ) as run_ad:
+            claimed = navigator._claim_coin_reward_ad(context, observation)
+
+        self.assertTrue(claimed)
+        actions.tap_resolved.assert_called_once_with(resolved)
+        context.mark_daily.assert_called_once_with("coin_reward_ad_attempted", True)
+        run_ad.assert_called_once_with(context, plugin.spec.ad)
+        context.record_reward.assert_called_once_with(
+            "baidu_audio_coin_reward_ad",
+            "百度畅听金币弹窗附加广告奖励已确认",
+            workflow_id="daily",
+            step_id="领取弹窗附加广告",
+        )
+
+    def test_baidu_audio_declares_one_per_round_ad_reward_entry(self):
+        plugin = create_baidu_audio_plugin()
+
+        self.assertIsNotNone(plugin.spec.ad)
+        self.assertIsNotNone(plugin.spec.ad_entry)
+        self.assertIsNotNone(plugin.workflow.tasks.ad_reward)
+        self.assertIn(
+            "畅听看广告赚钱文本",
+            {locator.strategy_id for locator in plugin.spec.ad_entry.locators},
+        )
+
+    def test_baidu_audio_recognizes_left_check_in_state_and_pending_reward(self):
+        spec = baidu_audio_spec()
+        completed = spec.check_in.success_targets[-1]
+
+        self.assertIn(
+            "畅听明日签到任务标题OCR",
+            {locator.strategy_id for locator in completed.locators},
+        )
+        self.assertIsNotNone(spec.duration_reward)
+        self.assertEqual(
+            "百度畅听版已成熟内容红包",
+            spec.duration_reward.reward_target.target_id,
+        )
+        self.assertIsNotNone(spec.duration_reward.ad_target)
+
+    def test_baidu_audio_recognizes_observed_ad_reward_and_exit_prompt(self):
+        spec = baidu_audio_spec()
+
+        self.assertIn(
+            "畅听广告已领取金币OCR",
+            {
+                locator.strategy_id
+                for marker in spec.ad.completion_markers
+                for locator in marker.locators
+            },
+        )
+        self.assertIn(
+            "畅听再看一个广告OCR",
+            {
+                locator.strategy_id
+                for marker in spec.ad.exit_prompt_markers
+                for locator in marker.locators
+            },
+        )
+        self.assertIn(
+            "畅听残忍离开OCR",
+            {
+                locator.strategy_id
+                for marker in spec.ad.exit_prompt_close_targets
+                for locator in marker.locators
+            },
+        )
+
+    def test_baidu_chest_claims_visible_boost_reward_after_first_ad(self):
+        actions = SimpleNamespace(tap_target=MagicMock(return_value=True))
+        context = SimpleNamespace(
+            actions=actions,
+            timing=SimpleNamespace(operation_delay=MagicMock()),
+            record_reward=MagicMock(),
+        )
+        task = BaiduChestRewardTask(baidu_lite_spec(), MagicMock(return_value=True))
+
+        with patch(
+            "hym.apps.app_specs.baidu_lite.AdStateMachine.run",
+            side_effect=(
+                StepOutcome(WorkflowStatus.PARTIAL, "首段广告到账未确认"),
+                StepOutcome.success("翻倍广告完成"),
+            ),
+        ) as run_ad:
+            outcome = task.run(context)
+
+        self.assertEqual(WorkflowStatus.SUCCESS, outcome.status)
+        self.assertEqual("百度任务页宝箱及翻倍特权领取完成", outcome.message)
+        self.assertEqual(2, run_ad.call_count)
+        self.assertEqual(
+            "百度极速版翻倍特权广告",
+            actions.tap_target.call_args_list[-1].args[0].target_id,
+        )
+        context.record_reward.assert_called_once_with(
+            "baidu_chest_boost",
+            "百度任务页宝箱翻倍特权已确认",
+            workflow_id="daily",
+            step_id="领取任务页宝箱",
+        )
+
+    def test_baidu_chest_reports_partial_when_ad_exit_fails(self):
+        actions = SimpleNamespace(tap_target=MagicMock(side_effect=(True, True, False)))
+        context = SimpleNamespace(
+            actions=actions,
+            timing=SimpleNamespace(operation_delay=MagicMock()),
+            record_reward=MagicMock(),
+        )
+        task = BaiduChestRewardTask(baidu_lite_spec(), MagicMock(return_value=True))
+
+        with patch(
+            "hym.apps.app_specs.baidu_lite.AdStateMachine.run",
+            return_value=StepOutcome.failure("广告退出失败"),
+        ):
+            outcome = task.run(context)
+
+        self.assertEqual(WorkflowStatus.PARTIAL, outcome.status)
+        self.assertIn("退出或到账状态未完全确认", outcome.message)
+        self.assertEqual("广告退出失败", outcome.outputs["ad_message"])
+
+    def test_baidu_lite_closes_observed_post_ad_reward_popup(self):
+        spec = baidu_lite_spec()
+
+        self.assertIn(
+            "百度广告看视频再得OCR",
+            {
+                locator.strategy_id
+                for marker in spec.ad.exit_prompt_markers
+                for locator in marker.locators
+            },
+        )
+        self.assertEqual(
+            "百度极速版广告残忍离开",
+            spec.ad.exit_prompt_close_targets[0].target_id,
+        )
+        self.assertEqual(
+            "百度极速版广告关闭坐标兜底",
+            spec.ad.final_close_targets[-1].target_id,
+        )
+        self.assertEqual(60.0, spec.ad.completion_wait_seconds)
+        self.assertIs(AdExitStrategy.CLOSE_FIRST, spec.ad.exit_strategy)
+
+    def test_hema_duration_reward_declares_optional_video_reward(self):
+        spec = hema_theater_spec()
+
+        self.assertIsNotNone(spec.ad)
+        self.assertIsNotNone(spec.duration_reward)
+        self.assertIsNotNone(spec.duration_reward.ad_target)
+        self.assertEqual(
+            "河马剧场宝箱附加广告奖励",
+            spec.duration_reward.ad_target.target_id,
+        )
+        self.assertNotIn(
+            LocatorKind.UI_ID,
+            {locator.kind for locator in spec.duration_reward.reward_target.locators},
+        )
+        self.assertIn(
+            "宝箱领取OCR",
+            {locator.strategy_id for locator in spec.duration_reward.reward_target.locators},
+        )
+        self.assertEqual(60.0, spec.ad.completion_wait_seconds)
+        self.assertIs(AdExitStrategy.CLOSE_FIRST, spec.ad.exit_strategy)
+
+    def test_hema_check_in_does_not_treat_generic_completed_copy_as_success(self):
+        spec = hema_theater_spec()
+        action_locators = {
+            locator.strategy_id
+            for stage in spec.check_in.stages
+            for action in stage.action_targets
+            for locator in action.locators
+        }
+        passive_locators = {
+            locator.strategy_id
+            for marker in spec.check_in.passive_success_targets
+            for locator in marker.locators
+        }
+
+        self.assertIn("河马去签到OCR", action_locators)
+        self.assertIn("河马签到完成状态OCR", passive_locators)
+        self.assertNotIn("签到已完成OCR", passive_locators)
+
     def test_hongguo_check_in_uses_batched_visual_resolution(self):
         resolved = SimpleNamespace(
             found=True,
@@ -364,7 +773,9 @@ class AppSpecLayoutTest(unittest.TestCase):
 
     def test_douyin_daily_coin_entry_and_header_balances_match_current_layout(self):
         spec = douyin_spec()
-        first_stage = spec.check_in.stages[0]
+        first_stage = next(
+            stage for stage in spec.check_in.stages if stage.stage_id == "打开钱包签到页"
+        )
         state_queries = {
             locator.query
             for marker in first_stage.state_markers
@@ -418,6 +829,25 @@ class AppSpecLayoutTest(unittest.TestCase):
         self.assertIn(
             "百度极速版主页面底栏",
             {target.target_id for target in spec.ad.exit_targets},
+        )
+
+    def test_baidu_audio_clears_campaigns_before_accepting_task_page(self):
+        plugin = create_baidu_audio_plugin()
+        task_page = plugin.workflow.tasks.check_in.__self__.go_task_page
+
+        self.assertIsInstance(task_page, BaiduAudioTaskPageNavigator)
+        self.assertTrue(task_page.base.check_after_entry)
+        self.assertIn(
+            "百度畅听版瓜分金币弹窗",
+            {popup.marker.target_id for popup in task_page.base.popups},
+        )
+        self.assertIn(
+            "百度畅听版金币到账弹窗",
+            {popup.marker.target_id for popup in task_page.base.popups},
+        )
+        self.assertIn(
+            "百度畅听版开宝箱奖励选择弹窗",
+            {popup.marker.target_id for popup in task_page.base.popups},
         )
 
     def test_fanqie_audio_uses_limited_bonus_task_page_navigator(self):
@@ -609,6 +1039,7 @@ class AppSpecLayoutTest(unittest.TestCase):
         navigation = spec.navigation
 
         self.assertFalse(navigation.select_home_tab_before_task)
+        self.assertEqual(4, navigation.task_recovery_back_attempts)
         self.assertEqual("baidu_lite.main", navigation.home_page.page_id)
         self.assertEqual(
             ("打开签到面板", "领取今日奖励", "直接领取签到奖励"),
@@ -662,7 +1093,7 @@ class AppSpecLayoutTest(unittest.TestCase):
         self.assertFalse(xifan.select_home_tab_before_task)
         self.assertEqual(2, hema.home_page.minimum_markers)
         self.assertEqual(
-            ("河马剧场短剧流标记", "河马剧场首页标签"),
+            ("河马剧场首页标记", "河马剧场首页标签"),
             tuple(marker.target_id for marker in hema.home_page.markers),
         )
         self.assertEqual(
@@ -718,6 +1149,10 @@ class AppSpecLayoutTest(unittest.TestCase):
 
         self.assertEqual("广告福利按钮文本", spec.ad_entry.locators[0].strategy_id)
         self.assertEqual("领福利", spec.ad_entry.locators[0].query)
+        self.assertEqual(
+            {"领福利"},
+            {locator.query for locator in spec.ad_entry.locators},
+        )
 
     def test_fanqie_novel_does_not_treat_generic_claim_as_ad_entry(self):
         spec = fanqie_novel_spec()
@@ -726,6 +1161,53 @@ class AppSpecLayoutTest(unittest.TestCase):
         self.assertEqual(
             "看视频赚金币",
             spec.ad_entry.locators[0].options["contains_text"],
+        )
+
+    def test_reward_ad_coordinate_fallbacks_are_not_used_in_main_loop(self):
+        specs = (
+            baidu_lite_spec(),
+            baidu_audio_spec(),
+            fanqie_novel_spec(),
+            hema_theater_spec(),
+        )
+
+        for spec in specs:
+            with self.subTest(app_id=spec.identity.app_id):
+                self.assertFalse(
+                    any(
+                        locator.kind is LocatorKind.COORDINATE
+                        for close_target in spec.ad.close_targets
+                        for locator in close_target.locators
+                    )
+                )
+                self.assertTrue(
+                    any(
+                        locator.kind is LocatorKind.COORDINATE
+                        for close_target in spec.ad.final_close_targets
+                        for locator in close_target.locators
+                    )
+                )
+
+    def test_fanqie_balance_requires_real_balance_page_and_uses_value_regions(self):
+        spec = fanqie_novel_spec()
+
+        self.assertEqual("番茄小说余额页标记", spec.balance.page_marker.target_id)
+        self.assertEqual(
+            Rect(0.06, 0.15, 0.27, 0.21),
+            spec.balance.assets[0].target.locators[0].region,
+        )
+        self.assertEqual(
+            Rect(0.35, 0.15, 0.61, 0.21),
+            spec.balance.assets[1].target.locators[0].region,
+        )
+
+    def test_fanqie_novel_withdrawal_requires_yuan_amount(self):
+        spec = fanqie_novel_spec()
+
+        self.assertIsNotNone(spec.withdrawal)
+        self.assertEqual(
+            r"(?:可提现|现金|余额)?\s*[¥￥]?\s*(\d[\d,]*(?:\.\d+)?)\s*元",
+            spec.withdrawal.available_amount_pattern,
         )
 
     def test_fanqie_novel_recognizes_canvas_check_in_and_claims_video_bonus(self):
@@ -753,6 +1235,46 @@ class AppSpecLayoutTest(unittest.TestCase):
         self.assertEqual(50.0, spec.ad.completion_wait_seconds)
         self.assertEqual("番茄小说激励广告Activity", spec.ad.start_markers[0].target_id)
         self.assertEqual("番茄小说继续领取广告奖励", spec.ad.exit_prompt_continue_targets[0].target_id)
+
+    def test_fanqie_novel_treats_audio_player_as_reading_without_page_swipes(self):
+        spec = fanqie_novel_spec()
+        activity_patterns = {
+            locator.query
+            for locator in spec.news.detail_marker.locators
+            if locator.kind is LocatorKind.ACTIVITY
+        }
+        self.assertIn(
+            r"component\.audio\.impl\.ui\.page\.AudioPlayActivity$",
+            activity_patterns,
+        )
+
+        progress = {}
+        actions = SimpleNamespace(
+            tap_target=MagicMock(return_value=True),
+            exists=MagicMock(side_effect=(False, True, True)),
+            press=MagicMock(return_value=True),
+        )
+        context = SimpleNamespace(
+            actions=actions,
+            timing=SimpleNamespace(
+                operation_delay=MagicMock(),
+                clock=SimpleNamespace(sleep=MagicMock()),
+                swipe_duration=MagicMock(return_value=0.3),
+            ),
+            session=SimpleNamespace(swipe=MagicMock()),
+            step_progress=MagicMock(return_value=progress),
+            sample_count=MagicMock(return_value=2),
+            sample_seconds=MagicMock(return_value=1.0),
+            reach_safe_point=MagicMock(),
+            clear_step_progress=MagicMock(),
+        )
+        navigation = SimpleNamespace(go_home=MagicMock(return_value=True))
+
+        outcome = FanqieNovelContentTask(spec, navigation).run(context)
+
+        self.assertEqual(WorkflowStatus.SUCCESS, outcome.status)
+        self.assertEqual("真人讲书收听完成", outcome.message)
+        context.session.swipe.assert_not_called()
 
     def test_fanqie_novel_task_page_accepts_blocking_video_bonus(self):
         spec = fanqie_novel_spec()
@@ -869,6 +1391,72 @@ class AppSpecLayoutTest(unittest.TestCase):
             "任务底部OCR",
             {locator.strategy_id for locator in spec.navigation.task_entry.locators},
         )
+        self.assertIn(
+            "任务底部坐标",
+            {locator.strategy_id for locator in spec.navigation.task_entry.locators},
+        )
+
+    def test_kuaishou_keeps_task_page_open_during_navigation(self):
+        spec = kuaishou_spec()
+
+        self.assertEqual((), spec.navigation.task_dismiss)
+        self.assertEqual("快手任务弹窗关闭", spec.check_in.close_target.target_id)
+
+    def test_kuaishou_reward_navigation_restarts_after_task_page_failure(self):
+        with (
+            patch.object(
+                NavigationController,
+                "go_task_page",
+                side_effect=(False, True),
+            ) as go_task_page,
+            patch.object(NavigationController, "hard_restart_app") as restart,
+        ):
+            plugin = create_kuaishou_plugin()
+            task = plugin.workflow.tasks.check_in.__self__
+            timing = MagicMock()
+            context = SimpleNamespace(
+                timing=timing,
+                option=lambda key, default: 10.0 if key == "task_content_wait_seconds" else default,
+            )
+
+            self.assertTrue(task.go_task_page(context))
+
+        self.assertEqual(2, go_task_page.call_count)
+        restart.assert_called_once()
+        timing.wait.assert_called_once_with(10.0)
+
+    def test_kuaishou_dismisses_invite_popup_during_launch_and_home_recovery(self):
+        spec = kuaishou_spec()
+        invite_popup = next(
+            popup
+            for popup in spec.navigation.launch_intercepts
+            if popup.marker.target_id == "快手邀请活动弹窗"
+        )
+
+        self.assertIn(invite_popup, spec.navigation.home_intercepts)
+        self.assertIn(
+            "邀请活动右上角关闭坐标",
+            {locator.strategy_id for locator in invite_popup.close_target.locators},
+        )
+
+    def test_kuaishou_defers_location_service_prompt_during_launch_and_recovery(self):
+        spec = kuaishou_spec()
+        location_popup = next(
+            popup
+            for popup in spec.navigation.launch_intercepts
+            if popup.marker.target_id == "快手定位服务弹窗"
+        )
+
+        self.assertIn(location_popup, spec.navigation.home_intercepts)
+        self.assertEqual("快手暂不开启定位服务", location_popup.close_target.target_id)
+        self.assertIn(
+            "以后再说文本",
+            {locator.strategy_id for locator in location_popup.close_target.locators},
+        )
+        self.assertIn(
+            "以后再说坐标",
+            {locator.strategy_id for locator in location_popup.close_target.locators},
+        )
 
     def test_qutoutiao_claims_only_the_ready_home_reward(self):
         spec = qutoutiao_spec()
@@ -917,8 +1505,20 @@ class AppSpecLayoutTest(unittest.TestCase):
             },
         )
 
+    def test_kuaishou_accepts_post_check_in_coin_campaign_as_passive_success(self):
+        check_in = kuaishou_spec().check_in
+
+        self.assertIsNotNone(check_in)
+        self.assertIn(
+            "快手签到后瓜分金币活动",
+            {target.target_id for target in check_in.passive_success_targets},
+        )
+
     def test_douyin_supports_the_newcomer_task_page(self):
         spec = douyin_spec()
+        direct_check_in = next(
+            stage for stage in spec.check_in.stages if stage.stage_id == "领取新人签到金币"
+        )
         task_entry_strategies = {
             locator.strategy_id for locator in spec.navigation.task_entry.locators
         }
@@ -933,6 +1533,9 @@ class AppSpecLayoutTest(unittest.TestCase):
         }
         ad_entry_strategies = {
             locator.strategy_id for locator in spec.ad_entry.locators
+        }
+        feed_strategies = {
+            locator.strategy_id for locator in spec.video.feed_marker.locators
         }
         completion_targets = {
             target.target_id for target in spec.ad.completion_markers
@@ -952,8 +1555,10 @@ class AppSpecLayoutTest(unittest.TestCase):
         self.assertIn("新版任务内容描述", task_marker_strategies)
         self.assertIn("钱包明日再领OCR", sign_in_strategies)
         self.assertIn("新人签到明天领OCR", sign_in_strategies)
+        self.assertEqual(2.0, direct_check_in.wait_seconds)
         self.assertIn("当前宝箱领取描述", reward_strategies)
         self.assertIn("广告去观看OCR", ad_entry_strategies)
+        self.assertIn("视频流Activity", feed_strategies)
         self.assertIn("抖音广告落地页", completion_targets)
         self.assertIn("抖音广告应用详情页", completion_targets)
         self.assertIn("抖音广告退出弹窗关闭", exit_prompt_targets)
@@ -988,6 +1593,39 @@ class AppSpecLayoutTest(unittest.TestCase):
         self.assertEqual(WorkflowStatus.SUCCESS, outcome.status)
         actions.resolve_many.assert_called_once()
         self.assertTrue(actions.resolve_many.call_args.kwargs["include_screenshot"])
+
+    def test_douyin_rechecks_skipped_check_in_after_task_page_stabilizes(self):
+        task_page = MagicMock(return_value=True)
+        task = DouyinCheckInTask(douyin_spec(), task_page)
+        context = SimpleNamespace(
+            timing=SimpleNamespace(wait=MagicMock()),
+            daily_action_status=MagicMock(return_value=DailyActionStatus.NOT_STARTED),
+        )
+
+        with patch.object(CheckInTask, "run", return_value=StepOutcome.skipped("未识别")), patch.object(
+            DouyinCheckInTask,
+            "_run_states",
+            return_value=StepOutcome.success("二次识别成功"),
+        ) as run_states:
+            outcome = task.run(context)
+
+        self.assertEqual(WorkflowStatus.SUCCESS, outcome.status)
+        self.assertEqual([3.0, 2.0], [call.args[0] for call in context.timing.wait.call_args_list])
+        self.assertEqual(1, task_page.call_count)
+        run_states.assert_called_once()
+
+    def test_fanqie_novel_check_in_accepts_watch_video_claim_copy(self):
+        spec = fanqie_novel_spec()
+        watch_stage = spec.check_in.stages[1]
+
+        self.assertIn(
+            "看视频领签到奖励OCR",
+            {
+                locator.strategy_id
+                for action in watch_stage.action_targets
+                for locator in action.locators
+            },
+        )
 
     def test_fanqie_novel_chest_closes_jump_game_promotion(self):
         actions = SimpleNamespace(
@@ -1048,6 +1686,56 @@ class AppSpecLayoutTest(unittest.TestCase):
             reward_popup_confirmed=True,
             cooldown_confirmed=True,
         )
+
+    def test_fanqie_novel_chest_accepts_direct_watch_video_copy(self):
+        actions = SimpleNamespace(
+            tap_target=MagicMock(side_effect=(True, True, True)),
+            resolve_many=MagicMock(side_effect=((object(), object()), (object(), object()))),
+        )
+        context = SimpleNamespace(
+            actions=actions,
+            timing=SimpleNamespace(operation_delay=lambda: None),
+            record_reward=MagicMock(),
+        )
+
+        with patch(
+            "hym.apps.app_specs.fanqie_novel.AdStateMachine.run",
+            return_value=StepOutcome.success("广告完成"),
+        ):
+            FanqieNovelChestRewardTask(
+                fanqie_novel_spec(),
+                lambda _: True,
+            ).run(context)
+
+        high_reward = actions.tap_target.call_args_list[1].args[0]
+        self.assertIn(
+            "直接看视频领金币OCR",
+            {locator.strategy_id for locator in high_reward.locators},
+        )
+
+    def test_fanqie_novel_chest_does_not_report_reward_without_confirmation(self):
+        actions = SimpleNamespace(
+            tap_target=MagicMock(side_effect=(True, True)),
+            resolve_many=MagicMock(side_effect=(None, None)),
+        )
+        context = SimpleNamespace(
+            actions=actions,
+            timing=SimpleNamespace(operation_delay=lambda: None),
+            record_reward=MagicMock(),
+        )
+
+        with patch(
+            "hym.apps.app_specs.fanqie_novel.AdStateMachine.run",
+            return_value=StepOutcome.success("广告完成"),
+        ):
+            outcome = FanqieNovelChestRewardTask(
+                fanqie_novel_spec(),
+                lambda _: True,
+            ).run(context)
+
+        self.assertEqual(WorkflowStatus.PARTIAL, outcome.status)
+        self.assertIn("没有识别到到账弹窗或冷却状态", outcome.message)
+        context.record_reward.assert_not_called()
 
     def test_registry_rejects_cross_app_target_id_collision(self):
         first_spec = kuaishou_spec()

@@ -20,6 +20,10 @@ from hym.core.models import (
 from hym.core.ports import ClockPort, DeviceFactoryPort, DevicePort, EventSinkPort
 
 
+class DeviceConnectionLost(RuntimeError):
+    """Raised after bounded device reconnection attempts are exhausted."""
+
+
 class DeviceSession:
     """维持长连接，仅在健康检查或动作失败后重连。"""
 
@@ -39,6 +43,13 @@ class DeviceSession:
         self._device: DevicePort | None = None
         self._trace_id = uuid4().hex
         self._last_health_check = None
+        self._connection_exhausted = False
+
+    @property
+    def connection_exhausted(self) -> bool:
+        """当前进程的连接重试已耗尽，应由运行器结束本轮。"""
+
+        return self._connection_exhausted
 
     @property
     def device(self) -> DevicePort:
@@ -47,6 +58,7 @@ class DeviceSession:
         return self._device
 
     def connect(self) -> bool:
+        self._connection_exhausted = False
         for attempt in range(1, self._retry.connect_attempts + 1):
             self._emit(
                 "device.connect.started",
@@ -77,9 +89,12 @@ class DeviceSession:
             if attempt < self._retry.connect_attempts:
                 self._clock.sleep(self._retry.connect_backoff_seconds * attempt)
                 self._replace_device()
+        self._connection_exhausted = True
         return False
 
     def ensure_healthy(self) -> bool:
+        if self._connection_exhausted:
+            return False
         if self._device is None:
             return self.connect()
         now = self._clock.now()
@@ -102,6 +117,7 @@ class DeviceSession:
         return self.reconnect()
 
     def reconnect(self) -> bool:
+        self._connection_exhausted = False
         for attempt in range(1, self._retry.reconnect_attempts + 1):
             self._emit(
                 "device.reconnect.started",
@@ -132,6 +148,7 @@ class DeviceSession:
             level=EventLevel.ERROR,
             status="failed",
         )
+        self._connection_exhausted = True
         return False
 
     def close(self) -> None:

@@ -44,10 +44,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from hym.apps.app_specs.common import FRAME, GROUP, IMAGE, RECYCLER, text_target
-from hym.apps.plugin import ComposedAppPlugin, create_daily_plugin
+from hym.apps.plugin import ComposedAppPlugin, create_daily_plugin, create_daily_task_set
 from hym.apps.specs import (
     AdSpec,
     AppSpec,
@@ -75,10 +75,11 @@ from hym.apps.targets import (
     text_locator,
 )
 from hym.core.control import TaskScope
-from hym.core.models import AppIdentity, Point, Rect, UiTreeSource
+from hym.core.models import AppIdentity, Point, Rect, UiTreeSource, WorkflowStatus
 from hym.core.pages import ObservationProfile, PageSpec
 from hym.runtime.context import AppContext
 from hym.runtime.navigation import NavigationController
+from hym.runtime.rewards import CheckInTask
 from hym.runtime.workflow import StepDefinition, StepOutcome
 
 
@@ -88,10 +89,20 @@ def douyin_spec() -> AppSpec:
     observation_profile = ObservationProfile(UiTreeSource.APPLICATION)
 
     # 首页、任务页和视频流标记；同一 target 内可继续追加新版 ID 或文案作为备选
-    home_marker = target("抖音首页标记", id_locator("首页根节点", prefix + "root_view"), required=True)
+    home_marker = target(
+        "抖音首页标记",
+        id_locator("首页视频容器ID", prefix + "viewpager", priority=11),
+        ocr_locator(
+            "首页底部OCR",
+            "首页",
+            mode="exact",
+            region=Rect(0.0, 0.90, 0.25, 1.0),
+            confidence=0.45,
+        ),
+        required=True,
+    )
     home_tab = target(
         "抖音首页标签",
-        text_locator("首页底部文本", "首页", region=Rect(0.0, 0.90, 0.25, 1.0)),
         ocr_locator(
             "首页底部OCR",
             "首页",
@@ -103,9 +114,6 @@ def douyin_spec() -> AppSpec:
     )
     task_entry = target(
         "抖音任务入口",
-        desc_locator("福袋描述", "福袋"),
-        image_locator("任务标签图片", "douyin/main_task_tab.png"),
-        layout_locator("福袋结构", FRAME, position=(0.5, 0.9438), size=(0.2033, 0.0730)),
         coordinate_locator("赚钱底栏坐标", Point(0.50, 0.94), priority=19),
         ocr_locator(
             "赚钱入口OCR",
@@ -115,30 +123,48 @@ def douyin_spec() -> AppSpec:
             confidence=0.45,
             priority=20,
         ),
+        image_locator("任务标签图片", "douyin/main_task_tab.png"),
         required=True,
     )
     task_marker = target(
         "抖音任务页标记",
-        desc_locator("每日金币描述", "每天都能领金币"),
-        regex_locator(
-            "新版任务内容描述",
-            r".*(?:签到|看视频).*(?:金币|赚钱).*",
-            priority=20,
-            region=Rect(0.05, 0.15, 0.95, 0.75),
-        ),
-        regex_locator("已签到描述", r"已签到[1-9]\d*天", priority=21),
-        regex_locator("新版已签描述", r"已签[1-9]\d*天", priority=22),
         ocr_locator(
             "赚钱任务标题OCR",
             "赚钱任务",
+            mode="contains",
+            region=Rect(0.0, 0.03, 0.55, 0.14),
+            confidence=0.25,
+        ),
+        ocr_locator(
+            "限时任务OCR",
+            "限时任务",
             mode="exact",
-            region=Rect(0.25, 0.04, 0.75, 0.13),
-            confidence=0.7,
+            region=Rect(0.0, 0.35, 0.55, 0.60),
+            confidence=0.35,
+        ),
+        ocr_locator(
+            "新版已签描述",
+            r"已签[1-9]\d*天",
+            mode="regex",
+            region=Rect(0.0, 0.10, 1.0, 0.70),
+            confidence=0.35,
+        ),
+        ocr_locator(
+            "新版任务内容描述",
+            r"(?:签到|看视频).*(?:金币|赚钱)",
+            mode="regex",
+            region=Rect(0.0, 0.10, 1.0, 0.85),
+            confidence=0.30,
         ),
         required=True,
     )
     feed_marker = target(
         "抖音内容标记",
+        activity_locator(
+            "视频流Activity",
+            r"SplashActivity$",
+            package_name=package_name,
+        ),
         id_locator("用户头像ID", prefix + "user_avatar"),
         id_locator("视频容器ID", prefix + "viewpager", priority=11),
         text_locator(
@@ -249,7 +275,7 @@ def douyin_spec() -> AppSpec:
             home_page=PageSpec(
                 "douyin.home",
                 package_name,
-                (home_tab, feed_marker),
+                (home_marker,),
                 forbidden_markers=(task_marker,),
                 activity_patterns=(r"SplashActivity$",),
                 # 视频流节点在播放时会频繁重建，底栏选中态才是稳定的首页信号。
@@ -270,18 +296,69 @@ def douyin_spec() -> AppSpec:
         check_in=CheckInSpec(
             stages=(
                 CheckInStageSpec(
-                    "打开钱包签到页",
+                    "领取预约礼包",
                     (
                         target(
-                            "抖音去签到",
-                            text_locator("去签到文本", "去签到"),
+                            "抖音立即预约领金币",
                             ocr_locator(
-                                "去签到OCR",
+                                "立即预约领金币OCR",
+                                "立即预约领金币",
+                                mode="exact",
+                                region=Rect(0.10, 0.65, 0.90, 0.82),
+                                confidence=0.40,
+                            ),
+                        ),
+                    ),
+                    state_markers=(
+                        target(
+                            "抖音预约礼包弹窗",
+                            ocr_locator(
+                                "预约礼包标题OCR",
+                                "今日预约 明日领奖",
+                                mode="contains",
+                                region=Rect(0.05, 0.20, 0.95, 0.45),
+                                confidence=0.25,
+                            ),
+                        ),
+                    ),
+                    commit_action=False,
+                    wait_seconds=3.0,
+                ),
+                CheckInStageSpec(
+                    "领取新人签到金币",
+                    (
+                        target(
+                            "抖音新人签到直接领取",
+                            text_locator("新人签到去签到文本", "去签到"),
+                            ocr_locator(
+                                "新人签到去签到OCR",
                                 "去签到",
                                 mode="exact",
                                 region=Rect(0.70, 0.50, 0.98, 0.75),
                                 confidence=0.25,
                             ),
+                        ),
+                    ),
+                    state_markers=(
+                        target(
+                            "抖音新人签到直接领取任务",
+                            ocr_locator(
+                                "新人签到直接领取任务OCR",
+                                r"新人签到领",
+                                mode="regex",
+                                region=Rect(0.05, 0.48, 0.65, 0.72),
+                                confidence=0.25,
+                            ),
+                        ),
+                    ),
+                    # 到账提示停留很短，先在 2 秒时观察；页面导航仍使用设备级等待。
+                    wait_seconds=2.0,
+                ),
+                CheckInStageSpec(
+                    "打开钱包签到页",
+                    (
+                        target(
+                            "抖音去签到",
                             text_locator("新人签到去查看文本", "去查看", priority=22),
                             ocr_locator(
                                 "新人签到去查看OCR",
@@ -315,6 +392,14 @@ def douyin_spec() -> AppSpec:
                                 mode="exact",
                                 region=Rect(0.05, 0.48, 0.65, 0.68),
                                 confidence=0.45,
+                            ),
+                            ocr_locator(
+                                "新人签到领金币模糊OCR",
+                                r"新人签到领",
+                                mode="regex",
+                                region=Rect(0.05, 0.48, 0.65, 0.72),
+                                confidence=0.25,
+                                priority=22,
                             ),
                             text_locator(
                                 "天天领金币文本",
@@ -403,6 +488,13 @@ def douyin_spec() -> AppSpec:
                         mode="exact",
                         region=Rect(0.30, 0.58, 0.62, 0.78),
                         confidence=0.35,
+                    ),
+                    ocr_locator(
+                        "新人签到明日金币OCR",
+                        r"明日签到\s*\+?\s*\d+金币",
+                        mode="regex",
+                        region=Rect(0.15, 0.20, 0.85, 0.40),
+                        confidence=0.40,
                     ),
                     required=True,
                 ),
@@ -600,8 +692,31 @@ class DouyinTaskPageNavigator:
         entry = self.spec.navigation.task_entry
         if entry is None or not context.actions.tap_target(entry, timeout=2.0):
             return False
-        context.timing.wait(self.spec.navigation.page_wait_seconds)
+        context.wait_for_page(self.spec.navigation.page_wait_seconds)
         return bool(task_page is not None and context.actions.match_page(task_page).matched)
+
+
+@dataclass(frozen=True, slots=True)
+class DouyinCheckInTask(CheckInTask):
+    """任务页首屏延迟或活动弹层遮挡时，稳定后重新核对签到。"""
+
+    def run(self, context: AppContext) -> StepOutcome:
+        outcome = CheckInTask.run(self, context)
+        if outcome.status is not WorkflowStatus.SKIPPED:
+            return outcome
+        spec = self.app_spec.check_in
+        if spec is None:
+            return outcome
+
+        context.timing.wait(3.0)
+        if not self.go_task_page(context):
+            return outcome
+        context.timing.wait(2.0)
+        return self._run_states(
+            context,
+            spec,
+            context.daily_action_status("check_in"),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -666,10 +781,16 @@ def create_plugin() -> ComposedAppPlugin:
     navigation = NavigationController(spec)
     task_page = DouyinTaskPageNavigator(spec, navigation)
     pending_watch_reward = DouyinPendingWatchRewardTask(task_page)
-    return create_daily_plugin(
+    tasks = create_daily_task_set(
         spec,
         navigation=navigation,
         task_page_navigator=task_page,
+    )
+    tasks = replace(tasks, check_in=DouyinCheckInTask(spec, task_page).run)
+    return create_daily_plugin(
+        spec,
+        navigation=navigation,
+        tasks=tasks,
         extra_steps=lambda _: (
             StepDefinition(
                 "领取看视频奖励",

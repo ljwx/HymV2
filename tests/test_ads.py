@@ -1,7 +1,7 @@
 import unittest
 from types import SimpleNamespace
 
-from hym.apps.specs import AdSpec
+from hym.apps.specs import AdExitStrategy, AdSpec
 from hym.apps.targets import coordinate_locator, target
 from hym.core.models import ActivityInfo, Observation, Point, SystemKey, WorkflowStatus
 from hym.core.targets import ResolveResult, ResolveStatus, ResolvedTarget
@@ -222,6 +222,20 @@ class AdStateMachineTest(unittest.TestCase):
         self.assertEqual([35], context.timing.clock.sleeps)
         self.assertEqual(1, len(actions.pressed))
         self.assertTrue(all(request is False for request in actions.screenshot_requests))
+
+    def test_explicit_exit_strategy_overrides_legacy_boolean(self):
+        spec = AdSpec(
+            start_markers=(self.start_target,),
+            continue_targets=(),
+            next_sequences=(),
+            close_targets=(),
+            final_close_targets=(),
+            exit_targets=(self.exit_target,),
+            exit_after_wait_with_back=True,
+            exit_strategy=AdExitStrategy.CLOSE_FIRST,
+        )
+
+        self.assertIs(AdExitStrategy.CLOSE_FIRST, spec.effective_exit_strategy)
 
     def test_unchanged_ad_page_stops_at_configured_limits(self):
         actions = StubActions(self.start_target, self.exit_target, always_on_ad=True)

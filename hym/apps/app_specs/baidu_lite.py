@@ -25,6 +25,7 @@ from hym.apps.plugin import (
     create_daily_task_set,
 )
 from hym.apps.specs import (
+    AdExitStrategy,
     AdSpec,
     AppSpec,
     BalanceAssetSpec,
@@ -130,6 +131,9 @@ def baidu_lite_spec() -> AppSpec:
         "百度极速版广告关闭",
         desc_locator("广告关闭描述", "关闭"),
         text_locator("广告关闭文本", "关闭", priority=21),
+    )
+    ad_close_fallback = target(
+        "百度极速版广告关闭坐标兜底",
         coordinate_locator("广告右上角关闭坐标", Point(0.93, 0.085)),
     )
     ad = AdSpec(
@@ -164,17 +168,34 @@ def baidu_lite_spec() -> AppSpec:
         continue_targets=(),
         next_sequences=(),
         close_targets=(ad_close,),
-        final_close_targets=(ad_close,),
+        final_close_targets=(ad_close, ad_close_fallback),
         exit_targets=(
             task_marker,
             video_page,
             bottom_bar,
             text_target("百度极速版广告奖励阶段结束", "已领取", contains=True),
         ),
-        exit_after_wait_with_back=True,
-        exit_prompt_markers=(text_target("百度极速版广告退出提示", "继续完成任务"),),
-        exit_prompt_close_targets=(text_target("百度极速版广告残忍离开", "残忍离开"),),
-        completion_wait_seconds=35.0,
+        exit_strategy=AdExitStrategy.CLOSE_FIRST,
+        exit_prompt_markers=(
+            text_target("百度极速版广告退出提示", "继续完成任务"),
+            target(
+                "百度极速版广告到账追加奖励弹窗",
+                text_locator("百度广告恭喜获得文本", "恭喜获得", contains=True),
+                text_locator("百度广告看视频再得文本", "看视频再得", contains=True, priority=21),
+                ocr_locator(
+                    "百度广告看视频再得OCR",
+                    r"看视频再得\d+",
+                    mode="regex",
+                    region=Rect(0.12, 0.40, 0.88, 0.72),
+                    confidence=0.4,
+                    priority=81,
+                ),
+            ),
+        ),
+        exit_prompt_close_targets=(
+            text_target("百度极速版广告残忍离开", "残忍离开"),
+        ),
+        completion_wait_seconds=60.0,
     )
 
     tutorial = PopupDismissSpec(
@@ -200,6 +221,7 @@ def baidu_lite_spec() -> AppSpec:
             home_intercepts=(tutorial,),
             reselect_home_tab=True,
             select_home_tab_before_task=False,
+            task_recovery_back_attempts=4,
             home_page=PageSpec(
                 "baidu_lite.main",
                 package_name,
@@ -453,6 +475,18 @@ class BaiduChestRewardTask:
     spec: AppSpec
     task_page: TaskPagePopupNavigator
 
+    @staticmethod
+    def _boost_reward_target():
+        return target(
+            "百度极速版翻倍特权广告",
+            text_locator("翻倍特权广告文本", "看广告立即领特权"),
+            ocr_locator(
+                "翻倍特权广告OCR",
+                "看广告立即领特权",
+                confidence=0.45,
+            ),
+        )
+
     def run(self, context: AppContext) -> StepOutcome:
         if not self.task_page(context):
             return StepOutcome.failure("领取百度宝箱时无法进入任务页")
@@ -483,6 +517,30 @@ class BaiduChestRewardTask:
         if self.spec.ad is None:
             return StepOutcome.failure("百度宝箱缺少广告处理规格")
         outcome = AdStateMachine().run(context, self.spec.ad)
+
+        # 当前版本会在首段广告退出后提供一次明确的翻倍特权广告。
+        # 只有识别到按钮才继续，避免用坐标误触任务页上的其他奖励。
+        boost_target = self._boost_reward_target()
+        if context.actions.tap_target(boost_target, timeout=1.5):
+            context.timing.operation_delay()
+            boost_outcome = AdStateMachine().run(context, self.spec.ad)
+            if boost_outcome.status is WorkflowStatus.SUCCESS:
+                context.record_reward(
+                    "baidu_chest_boost",
+                    "百度任务页宝箱翻倍特权已确认",
+                    workflow_id="daily",
+                    step_id="领取任务页宝箱",
+                )
+                return StepOutcome.success("百度任务页宝箱及翻倍特权领取完成")
+            return StepOutcome(
+                WorkflowStatus.PARTIAL,
+                "百度宝箱已观看，翻倍特权广告到账状态未完全确认",
+                {
+                    "ad_message": outcome.message,
+                    "boost_ad_message": boost_outcome.message,
+                },
+            )
+
         if outcome.status is WorkflowStatus.SUCCESS:
             context.record_reward(
                 "baidu_chest",
@@ -497,7 +555,11 @@ class BaiduChestRewardTask:
                 "百度宝箱广告已观看，但到账状态未完全确认",
                 {"ad_message": outcome.message},
             )
-        return StepOutcome.failure("百度宝箱广告没有完成")
+        return StepOutcome(
+            WorkflowStatus.PARTIAL,
+            "百度宝箱广告已进入播放，但退出或到账状态未完全确认",
+            {"ad_message": outcome.message},
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -544,9 +606,73 @@ class BaiduPendingRewardTask:
         return StepOutcome.success("已达标内容红包领取完成", claimed_count=claimed)
 
 
+@dataclass(frozen=True, slots=True)
+class BaiduLiteNavigationController(NavigationController):
+    """进入视频流后关闭只提示次日奖励的遮挡层。"""
+
+    video_popups: tuple[PopupDismissSpec, ...] = ()
+
+    def go_home(self, context: AppContext, *, select_tab: bool = False) -> bool:
+        reached = NavigationController.go_home(self, context, select_tab=select_tab)
+        if not reached or not select_tab:
+            return reached
+
+        self._dismiss_video_popup(context)
+        video = self.spec.video
+        if video is None:
+            return True
+        video_page = PageSpec(
+            "baidu_lite.video",
+            self.spec.identity.package_name,
+            (video.feed_marker,),
+        )
+        if context.actions.match_page(video_page, visual_fallback=False).matched:
+            return True
+
+        # 百度偶尔吞掉首次底栏点击并停在“发现”瀑布流；再点一次并验证，
+        # 避免内容任务把整轮瀑布流卡片都当成无效视频。
+        if not context.actions.tap_target(self.spec.navigation.home_tab, timeout=2.0):
+            return False
+        context.wait_for_page()
+        self._dismiss_video_popup(context)
+        return context.actions.match_page(video_page, visual_fallback=False).matched
+
+    def _dismiss_video_popup(self, context: AppContext) -> None:
+        if not self.video_popups:
+            return
+
+        targets = tuple(
+            target
+            for popup in self.video_popups
+            for target in (popup.marker, popup.close_target)
+            if target is not None
+        )
+        observation = context.actions.observe_for(
+            targets,
+            include_screenshot=context.actions.needs_screenshot(targets),
+        )
+        if observation is None:
+            return
+        target_id = self.dismiss_popup_in(context, self.video_popups, observation)
+        if target_id is not None:
+            self.emit_popup_dismissed(context, target_id)
+            context.timing.operation_delay()
+
+
 def create_plugin() -> ComposedAppPlugin:
     spec = baidu_lite_spec()
-    navigation = NavigationController(spec)
+    continuous_watch_popup = PopupDismissSpec(
+        marker=target(
+            "百度极速版连续看视频奖励弹窗",
+            text_locator("连续看视频奖励文本", "连续看视频奖励", contains=True),
+            ocr_locator("连续看视频奖励OCR", "连续看视频奖励", confidence=0.45),
+        ),
+        close_target=target(
+            "百度极速版连续看视频奖励弹窗关闭",
+            coordinate_locator("连续看视频奖励底部关闭坐标", Point(0.50, 0.71)),
+        ),
+    )
+    navigation = BaiduLiteNavigationController(spec, (continuous_watch_popup,))
     automatic_reward = PopupDismissSpec(
         marker=text_target("百度极速版自动奖励弹窗", "恭喜获得", contains=True),
         close_target=target(

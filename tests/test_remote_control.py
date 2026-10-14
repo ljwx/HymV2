@@ -91,6 +91,31 @@ class RemoteControlTest(unittest.TestCase):
         self.assertIs(first, cached)
         self.assertEqual("stopped", cached.desired_state)
 
+    def test_failed_control_poll_starts_backoff_after_request_finishes(self):
+        clock = FakeClock()
+
+        class SlowFailingPort(FakeControlPort):
+            def __init__(self):
+                super().__init__([DeviceControlState("device-1", False)])
+                self.calls = 0
+
+            def control(self, device_id):
+                self.calls += 1
+                clock.sleep(5)
+                raise RuntimeError("offline")
+
+        port = SlowFailingPort()
+        control = RemoteControlCoordinator(port, "device-1", clock, 10, 30)
+
+        self.assertIsNone(control.poll_control(force=True))
+        clock.sleep(26)
+        self.assertIsNone(control.poll_control())
+        self.assertEqual(1, port.calls)
+
+        clock.sleep(4)
+        self.assertIsNone(control.poll_control())
+        self.assertEqual(2, port.calls)
+
     def test_client_maps_device_setting_value(self):
         def send(method, url, headers, body, timeout):
             return 200, json.dumps(

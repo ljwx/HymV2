@@ -64,6 +64,17 @@ class BehaviorTimingTest(unittest.TestCase):
 
         self.assertEqual(38.5, timing.baseline_seconds(35.0, reward_wait=True))
 
+    def test_page_wait_never_shortens_configured_minimum(self):
+        clock = FakeClock()
+        timing = BehaviorTiming(
+            BehaviorSettings(jitter_ratio=0.12),
+            clock,
+            DeterministicRandom(),
+        )
+
+        self.assertGreaterEqual(timing.wait_at_least(5.0), 5.0)
+        self.assertGreaterEqual(clock.sleeps[-1], 5.0)
+
     def test_device_and_app_behavior_overrides_are_layered(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "automation.json"
@@ -89,6 +100,55 @@ class BehaviorTimingTest(unittest.TestCase):
             behavior = settings.behavior_for(settings.devices[0], settings.devices[0].apps[0])
 
             self.assertEqual(0.6, behavior.timing_scale)
+
+    def test_device_options_are_inherited_and_app_options_override(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "automation.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "devices": [
+                            {
+                                "device_id": "d1",
+                                "options": {"page_wait_seconds": 5.0},
+                                "apps": [
+                                    {"app_id": "a1"},
+                                    {"app_id": "a2", "options": {"page_wait_seconds": 3.0}},
+                                ],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            settings = load_runtime_settings(path)
+
+        device = settings.devices[0]
+        self.assertEqual(5.0, device.options["page_wait_seconds"])
+        self.assertEqual(5.0, device.apps[0].options["page_wait_seconds"])
+        self.assertEqual(3.0, device.apps[1].options["page_wait_seconds"])
+
+    def test_negative_device_page_wait_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "automation.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "devices": [
+                            {
+                                "device_id": "d1",
+                                "options": {"page_wait_seconds": -1},
+                                "apps": [],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with self.assertRaisesRegex(ValueError, "页面等待时间"):
+                load_runtime_settings(path)
 
     def test_range_uses_configured_normal_center_without_crossing_bounds(self):
         timing = BehaviorTiming(
@@ -226,17 +286,25 @@ class BehaviorTimingTest(unittest.TestCase):
     def test_project_video_classification_policy_matches_device_observations(self):
         config_path = Path(__file__).resolve().parents[1] / "config" / "automation.json"
         settings = load_runtime_settings(config_path)
-        apps = {
+        primary_apps = {
             app.app_id: app
             for device in settings.devices
+            if device.descriptor.device_id == "NAB0220416035468"
+            for app in device.apps
+        }
+        slow_device_apps = {
+            app.app_id: app
+            for device in settings.devices
+            if device.descriptor.device_id == "P7C0218124002089"
             for app in device.apps
         }
 
-        self.assertTrue(apps["kuaishou"].options["treat_unclassified_as_suspected_ad"])
-        self.assertFalse(apps["douyin"].options["treat_unclassified_as_suspected_ad"])
-        self.assertEqual(0.002, apps["kuaishou"].options["follow_probability"])
-        self.assertEqual(0.002, apps["douyin"].options["follow_probability"])
-        self.assertFalse(apps["ximalaya"].options["allow_interruptions"])
+        self.assertTrue(primary_apps["kuaishou"].options["treat_unclassified_as_suspected_ad"])
+        self.assertFalse(primary_apps["douyin"].options["treat_unclassified_as_suspected_ad"])
+        self.assertFalse(slow_device_apps["kuaishou"].options["treat_unclassified_as_suspected_ad"])
+        self.assertEqual(0.002, primary_apps["kuaishou"].options["follow_probability"])
+        self.assertEqual(0.002, primary_apps["douyin"].options["follow_probability"])
+        self.assertFalse(primary_apps["ximalaya"].options["allow_interruptions"])
 
     def test_old_top_level_ranges_infer_normal_parameters(self):
         with tempfile.TemporaryDirectory() as directory:

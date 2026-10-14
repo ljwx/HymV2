@@ -58,6 +58,16 @@ def _read_media_volume(device: Any) -> tuple[int, int, int]:
     return int(level_match.group(1)), minimum, maximum
 
 
+def _decode_png_frame(raw: bytes) -> ImageFrame:
+    import cv2
+    import numpy as np
+
+    image = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if image is None:
+        raise RuntimeError("ADB 截图解码失败")
+    return _to_image_frame(image)
+
+
 def create_legacy_device_manager(descriptor: DeviceDescriptor):
     """按需加载旧设备实现，导入模块时不会连接手机。"""
 
@@ -95,6 +105,7 @@ class AirtestPocoDeviceAdapter:
         self._last_activity = ActivityInfo()
         self._screen_off_timeout: str | None = None
         self._poco_tree_unavailable_until = 0.0
+        self._poco_disabled = False
 
     @property
     def descriptor(self) -> DeviceDescriptor:
@@ -104,6 +115,7 @@ class AirtestPocoDeviceAdapter:
         started = utc_now()
         try:
             if self._manager is None:
+                self._prepare_poco_restart()
                 self._manager = self._manager_factory(self.descriptor)
             if not getattr(self._manager, "device_ready", False):
                 return ActionResult.failure(
@@ -119,22 +131,104 @@ class AirtestPocoDeviceAdapter:
             self._manager = None
             return ActionResult.failure("connect", str(error), started_at=started, retryable=True)
 
+    def _prepare_poco_restart(self) -> None:
+        settle_seconds = max(
+            0.0,
+            float(self.descriptor.metadata.get("poco_restart_settle_seconds", 0.0)),
+        )
+        serial = self.descriptor.connection or self.descriptor.device_id
+        subprocess.run(
+            [
+                "adb",
+                "-s",
+                serial,
+                "shell",
+                "am",
+                "force-stop",
+                _POCO_SERVICE_PACKAGE,
+            ],
+            check=False,
+            capture_output=True,
+            timeout=10,
+        )
+        # 部分旧系统在进程结束后仍会短暂保留 UiAutomation 注册。
+        sleep(settle_seconds)
+
     def disconnect(self) -> ActionResult:
         started = utc_now()
+        manager = self._manager
+        errors: list[str] = []
+        if manager is not None:
+            operations = (
+                ("恢复息屏设置", lambda: self._restore_screen_timeout(manager)),
+                ("停止 Poco", self._stop_poco),
+                ("释放 Airtest 通道", lambda: self._disconnect_airtest(manager)),
+                ("清理设备辅助进程", lambda: self._cleanup_airtest_helpers(manager)),
+            )
+            for label, operation in operations:
+                try:
+                    operation()
+                except Exception as error:
+                    errors.append(f"{label}: {error or type(error).__name__}")
+        self._manager = None
+        if errors:
+            return ActionResult.failure(
+                "disconnect",
+                "; ".join(errors),
+                started_at=started,
+                retryable=False,
+            )
+        return ActionResult.success("disconnect", started_at=started)
+
+    @staticmethod
+    def _disconnect_airtest(manager: Any) -> None:
+        disconnect = getattr(getattr(manager, "dev", None), "disconnect", None)
+        if callable(disconnect):
+            # Airtest 这里只回收截图、触摸和方向监听辅助进程，不会断开 ADB transport。
+            disconnect()
+
+    def _stop_poco(self) -> None:
+        poco = getattr(self._manager, "poco", None)
+        stop_running = getattr(poco, "stop_running", None)
+        if not callable(stop_running):
+            stop_running = getattr(getattr(poco, "agent", None), "stop_running", None)
+        if callable(stop_running):
+            stop_running()
+
+    @staticmethod
+    def _cleanup_airtest_helpers(manager: Any) -> None:
+        shell = getattr(getattr(manager, "dev", None), "shell", None)
+        if not callable(shell):
+            return
+        errors: list[str] = []
+        for command in (
+            "pkill -f '[r]otationwatcher.jar' || true",
+            "pkill -f '[m]axpresent.jar' || true",
+            f"am force-stop {_POCO_SERVICE_PACKAGE}",
+        ):
+            try:
+                shell(command)
+            except Exception as error:
+                errors.append(str(error) or type(error).__name__)
+        if errors:
+            raise RuntimeError("; ".join(errors))
+
+    def _disable_poco_for_system_fallback(self) -> None:
+        if self._poco_disabled:
+            return
         try:
-            if self._manager is not None:
-                self._restore_screen_timeout(self._manager)
-                agent = getattr(getattr(self._manager, "poco", None), "agent", None)
-                stop_running = getattr(agent, "stop_running", None)
-                if callable(stop_running):
-                    stop_running()
-            # Airtest 的 Android.disconnect 会执行 ADB transport 断开，USB 设备也会从
-            # adb devices 消失。这里只停止 Poco 服务并释放本地引用，不断开 ADB transport。
-            self._manager = None
-            return ActionResult.success("disconnect", started_at=started)
-        except Exception as error:
-            self._manager = None
-            return ActionResult.failure("disconnect", str(error), started_at=started, retryable=True)
+            self._stop_poco()
+        finally:
+            shell = getattr(self._manager.dev, "shell", None)
+            if callable(shell):
+                shell(f"am force-stop {_POCO_SERVICE_PACKAGE}")
+            self._poco_disabled = True
+            settle_seconds = max(
+                0.0,
+                float(self.descriptor.metadata.get("poco_restart_settle_seconds", 0.0)),
+            )
+            if settle_seconds > 0:
+                sleep(settle_seconds)
 
     def _enable_keep_awake(self, manager: Any) -> None:
         shell = getattr(manager.dev, "shell", None)
@@ -146,7 +240,7 @@ class AirtestPocoDeviceAdapter:
         shell("settings put system screen_off_timeout 2147483647")
 
     def _restore_screen_timeout(self, manager: Any) -> None:
-        shell = getattr(manager.dev, "shell", None)
+        shell = getattr(getattr(manager, "dev", None), "shell", None)
         if not callable(shell):
             return
         if self._screen_off_timeout is None:
@@ -263,11 +357,29 @@ class AirtestPocoDeviceAdapter:
     def unlock(self) -> ActionResult:
         def execute(manager) -> None:
             manager.dev.wake()
+            self._dismiss_emui_proximity_overlay(manager)
             if manager.dev.is_locked():
                 manager.dev.unlock()
                 manager.swipe_up_unlock()
 
         return self._run_action("unlock", execute)
+
+    @staticmethod
+    def _dismiss_emui_proximity_overlay(manager: Any) -> None:
+        shell = getattr(manager.dev, "shell", None)
+        if not callable(shell):
+            return
+        width, height = manager.get_screen_size()
+        for _ in range(2):
+            window_state = str(shell("dumpsys window windows"))
+            if "Emui:ProximityWnd" not in window_state:
+                return
+            shell(
+                "input swipe "
+                f"{round(width * 0.50)} {round(height * 0.88)} "
+                f"{round(width * 0.83)} {round(height * 0.88)} 450"
+            )
+            sleep(0.5)
 
     def observe(self, request: ObservationRequest) -> ObservationResult:
         if self._manager is None:
@@ -278,56 +390,116 @@ class AirtestPocoDeviceAdapter:
             ui_nodes: tuple[UiNode, ...] = ()
             screenshot: ImageFrame | None = None
             warnings: list[str] = []
+            ui_tree_available = True
 
             # 一轮观察只采集一次 UI 树和截图，后续定位器共享结果。
             if request.include_ui_tree:
                 actual_tree_source = request.ui_tree_source
+                application_fallback_enabled = bool(
+                    self.descriptor.metadata.get(
+                        "system_ui_tree_fallback_on_poco_failure",
+                        False,
+                    )
+                )
+                can_fallback_to_system = (
+                    request.ui_tree_source is UiTreeSource.AUTO
+                    or (
+                        request.ui_tree_source is UiTreeSource.APPLICATION
+                        and application_fallback_enabled
+                    )
+                )
+                allow_partial_tree = bool(
+                    self.descriptor.metadata.get(
+                        "allow_partial_observation_on_ui_tree_failure",
+                        False,
+                    )
+                )
+                skip_system_after_poco_failure = bool(
+                    self.descriptor.metadata.get(
+                        "skip_system_ui_tree_after_poco_failure",
+                        False,
+                    )
+                )
                 try:
                     if request.ui_tree_source is UiTreeSource.SYSTEM:
                         ui_nodes = tuple(self._dump_accessibility_tree())
                     elif (
-                        request.ui_tree_source is UiTreeSource.AUTO
-                        and monotonic() < self._poco_tree_unavailable_until
+                        can_fallback_to_system
+                        and (
+                            self._poco_disabled
+                            or monotonic() < self._poco_tree_unavailable_until
+                        )
                     ):
-                        ui_nodes = tuple(self._dump_accessibility_tree())
-                        actual_tree_source = UiTreeSource.SYSTEM
-                        warnings.append("应用 UI 树暂不可用，使用系统 UI 树")
+                        if skip_system_after_poco_failure:
+                            ui_tree_available = False
+                            warnings.append("应用 UI 树暂不可用，使用截图降级观察")
+                        else:
+                            ui_nodes = tuple(self._dump_accessibility_tree())
+                            actual_tree_source = UiTreeSource.SYSTEM
+                            warnings.append("应用 UI 树暂不可用，使用系统 UI 树")
                     else:
                         ui_nodes = tuple(self._dump_application_tree())
                 except Exception as error:
-                    if request.ui_tree_source in {
-                        UiTreeSource.APPLICATION,
-                        UiTreeSource.SYSTEM,
-                    }:
-                        return ObservationResult(
-                            ActionStatus.FAILED,
-                            message=f"UI 树获取失败: {error}",
-                            retryable=True,
+                    if not can_fallback_to_system:
+                        if not allow_partial_tree:
+                            return ObservationResult(
+                                ActionStatus.FAILED,
+                                message=f"UI 树获取失败: {error}",
+                                retryable=True,
+                            )
+                        ui_tree_available = False
+                        warnings.append(f"UI 树不可用，使用截图降级观察: {error}")
+                    else:
+                        self._poco_tree_unavailable_until = (
+                            monotonic() + _POCO_TREE_RETRY_COOLDOWN_SECONDS
                         )
-                    self._poco_tree_unavailable_until = (
-                        monotonic() + _POCO_TREE_RETRY_COOLDOWN_SECONDS
-                    )
-                    try:
-                        ui_nodes = tuple(self._dump_accessibility_tree())
-                        actual_tree_source = UiTreeSource.SYSTEM
-                        warnings.append(f"应用 UI 树不可用，已回退系统树: {error}")
-                    except Exception as fallback_error:
-                        return ObservationResult(
-                            ActionStatus.FAILED,
-                            message=f"UI 树获取失败: {error}; 系统树回退失败: {fallback_error}",
-                            retryable=True,
-                        )
+                        try:
+                            if request.ui_tree_source is UiTreeSource.APPLICATION:
+                                self._disable_poco_for_system_fallback()
+                            if skip_system_after_poco_failure:
+                                ui_tree_available = False
+                                warnings.append(
+                                    f"应用 UI 树不可用，使用截图降级观察: {error}"
+                                )
+                            else:
+                                ui_nodes = tuple(self._dump_accessibility_tree())
+                                actual_tree_source = UiTreeSource.SYSTEM
+                                warnings.append(f"应用 UI 树不可用，已回退系统树: {error}")
+                        except Exception as fallback_error:
+                            if not allow_partial_tree:
+                                return ObservationResult(
+                                    ActionStatus.FAILED,
+                                    message=f"UI 树获取失败: {error}; 系统树回退失败: {fallback_error}",
+                                    retryable=True,
+                                )
+                            ui_tree_available = False
+                            warnings.append(
+                                "UI 树及系统树不可用，使用截图降级观察: "
+                                f"{error}; {fallback_error}"
+                            )
                 if not ui_nodes:
-                    return ObservationResult(
-                        ActionStatus.FAILED,
-                        message="UI 树为空",
-                        retryable=True,
-                    )
+                    if not allow_partial_tree:
+                        return ObservationResult(
+                            ActionStatus.FAILED,
+                            message="UI 树为空",
+                            retryable=True,
+                        )
+                    ui_tree_available = False
+                    if not warnings:
+                        warnings.append("UI 树为空，使用截图降级观察")
 
-            if request.include_screenshot:
+            if request.include_screenshot or (
+                request.include_ui_tree
+                and not ui_tree_available
+                and bool(
+                    self.descriptor.metadata.get(
+                        "allow_partial_observation_on_ui_tree_failure",
+                        False,
+                    )
+                )
+            ):
                 try:
-                    raw = self._manager.dev.snapshot(max_size=request.screenshot_max_size)
-                    screenshot = _to_image_frame(raw)
+                    screenshot = self._capture_screenshot(request.screenshot_max_size)
                 except Exception as error:
                     warnings.append(f"截图失败: {error}")
 
@@ -339,11 +511,28 @@ class AirtestPocoDeviceAdapter:
                 metadata={
                     "warnings": warnings,
                     "ui_tree_source": actual_tree_source.value if request.include_ui_tree else request.ui_tree_source.value,
+                    "ui_tree_available": ui_tree_available,
                 },
             )
             return ObservationResult(ActionStatus.SUCCESS, observation=observation)
         except Exception as error:
             return ObservationResult(ActionStatus.FAILED, message=str(error), retryable=True)
+
+    def _capture_screenshot(self, max_size: int | None) -> ImageFrame:
+        if not bool(self.descriptor.metadata.get("screenshot_via_adb_subprocess", False)):
+            return _to_image_frame(self._manager.dev.snapshot(max_size=max_size))
+        serial = self.descriptor.connection or self.descriptor.device_id
+        timeout = max(
+            1.0,
+            float(self.descriptor.metadata.get("screenshot_timeout_seconds", 10.0)),
+        )
+        completed = subprocess.run(
+            ["adb", "-s", serial, "exec-out", "screencap", "-p"],
+            check=True,
+            capture_output=True,
+            timeout=timeout,
+        )
+        return _decode_png_frame(completed.stdout)
 
     def _run_action(self, operation: str, callback: Callable[[Any], None]) -> ActionResult:
         started = utc_now()

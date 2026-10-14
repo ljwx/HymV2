@@ -86,6 +86,7 @@ class CheckInTask:
         """按当前页面动态选择阶段，结构失败后才补视觉观察。"""
 
         executed: set[str] = set()
+        passive_observations: dict[str, int] = {}
         committed = checkpoint in {
             DailyActionStatus.PENDING_CONFIRMATION,
             DailyActionStatus.UNCERTAIN,
@@ -101,16 +102,60 @@ class CheckInTask:
                 for target in (*stage.state_markers, *stage.action_targets)
             )
             observation = context.actions.observe_for(targets, include_screenshot=False)
-            state = self._match_state(context, spec, pending_stages, observation)
+            state = self._match_state(
+                context,
+                spec,
+                pending_stages,
+                observation,
+                committed=committed,
+            )
             if state is None and context.actions.needs_screenshot(targets):
                 observation = context.actions.observe_for(targets, include_screenshot=True)
-                state = self._match_state(context, spec, pending_stages, observation)
+                state = self._match_state(
+                    context,
+                    spec,
+                    pending_stages,
+                    observation,
+                    committed=committed,
+                )
             if state is None:
                 break
 
             kind, stage, target, resolved = state
             if kind == "success":
-                return self._finish(context, spec, committed, target.target_id)
+                return self._finish(
+                    context,
+                    spec,
+                    committed,
+                    target.target_id,
+                    evidence_kind="explicit_success",
+                )
+            if kind == "passive_success":
+                count = passive_observations.get(target.target_id, 0) + 1
+                passive_observations[target.target_id] = count
+                if count < spec.passive_confirmation_observations:
+                    context.emit(
+                        "reward.check_in.passive_verifying",
+                        "签到状态复核",
+                        "发现被动签到状态，等待再次观察确认",
+                        workflow_id="daily",
+                        step_id="每日签到",
+                        status="pending_confirmation",
+                        data={
+                            "evidence_target_id": target.target_id,
+                            "observation_count": count,
+                            "required_observations": spec.passive_confirmation_observations,
+                        },
+                    )
+                    context.timing.operation_delay()
+                    continue
+                return self._finish(
+                    context,
+                    spec,
+                    committed,
+                    target.target_id,
+                    evidence_kind="stable_passive_state",
+                )
             if stage is None or resolved.target is None:
                 break
             context.emit(
@@ -175,10 +220,17 @@ class CheckInTask:
         spec: CheckInSpec,
         stages: Sequence[CheckInStageSpec],
         observation: Observation | None,
+        *,
+        committed: bool,
     ) -> tuple[str, CheckInStageSpec | None, TargetSpec, ResolveResult] | None:
         if observation is None:
             return None
-        success = _resolve_first_in(context, spec.success_targets, observation)
+        success_targets = tuple(
+            target
+            for target in spec.success_targets
+            if committed or not bool(target.metadata.get("requires_committed", False))
+        )
+        success = _resolve_first_in(context, success_targets, observation)
         if success is not None:
             return "success", None, success[0], success[1]
         for stage in stages:
@@ -193,7 +245,7 @@ class CheckInTask:
                 return "action", stage, action[0], action[1]
         passive = _resolve_first_in(context, spec.passive_success_targets, observation)
         if passive is not None:
-            return "success", None, passive[0], passive[1]
+            return "passive_success", None, passive[0], passive[1]
         return None
 
     def _finish(
@@ -202,6 +254,8 @@ class CheckInTask:
         spec: CheckInSpec,
         committed: bool,
         evidence_target_id: str,
+        *,
+        evidence_kind: str,
     ) -> StepOutcome:
         context.mark_daily_action(
             "check_in",
@@ -209,6 +263,7 @@ class CheckInTask:
             workflow_id="daily",
             step_id="每日签到",
             evidence_target_id=evidence_target_id,
+            evidence_kind=evidence_kind,
         )
         context.mark_daily("check_in", True)
         context.emit(
@@ -218,7 +273,10 @@ class CheckInTask:
             workflow_id="daily",
             step_id="每日签到",
             status="success",
-            data={"evidence_target_id": evidence_target_id},
+            data={
+                "evidence_target_id": evidence_target_id,
+                "evidence_kind": evidence_kind,
+            },
         )
         if spec.post_ad_target is not None and self.app_spec.ad is not None:
             if context.actions.tap_target(spec.post_ad_target, timeout=1.0):
@@ -228,8 +286,12 @@ class CheckInTask:
         elif spec.close_target is not None:
             context.actions.tap_target(spec.close_target, timeout=1.0)
         if committed:
-            return StepOutcome.success("签到完成")
-        return StepOutcome(WorkflowStatus.ALREADY_DONE, "页面显示今天已经签到")
+            return StepOutcome.success("签到完成", evidence_kind=evidence_kind)
+        return StepOutcome(
+            WorkflowStatus.ALREADY_DONE,
+            "页面显示今天已经签到",
+            {"evidence_kind": evidence_kind},
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -261,9 +323,9 @@ class BalanceTask:
             if not context.actions.tap_target(spec.enter_target, timeout=2.0):
                 return _optional_reward_unavailable(context, "记录余额", "没有找到余额页面入口")
             if spec.enter_wait_seconds is None:
-                context.timing.operation_delay()
+                context.wait_for_page()
             else:
-                context.timing.wait(spec.enter_wait_seconds)
+                context.wait_for_page(spec.enter_wait_seconds)
         if spec.page_marker is not None and not context.actions.exists(
             spec.page_marker,
             timeout=3.0,
@@ -467,7 +529,7 @@ class WithdrawalTask:
                 self._close(context, opened)
                 return self._unavailable(context, f"没有找到提现页面入口: {entry.target_id}")
             opened += 1
-            context.timing.wait(
+            context.wait_for_page(
                 context.sample_seconds(
                     "withdrawal_page_wait_seconds",
                     max(1.0, spec.page_wait_seconds * 0.6),
@@ -491,11 +553,14 @@ class WithdrawalTask:
             self._close(context, spec.close_back_count)
             return self._unavailable(context, f"提现页面 OCR 失败: {error}")
 
+        amount_pattern = spec.available_amount_pattern or _default_available_amount_pattern(
+            spec.unit
+        )
         available = _first_amount_in_region(
             texts,
             spec.available_region,
             spec.scale,
-            pattern=spec.available_amount_pattern,
+            pattern=amount_pattern,
         )
         tiers, notes = _withdrawal_details(
             texts,
@@ -592,22 +657,28 @@ def _first_amount_in_region(
         (item for item in texts if _point_in_region(item.bounds.center, region)),
         key=lambda item: (item.bounds.top, item.bounds.left),
     )
-    if pattern is not None:
-        matcher = re.compile(pattern)
-        for item in items:
-            match = matcher.search(_clean_ocr_text(item.text))
-            if match is None:
-                continue
-            value = match.group(1) if match.lastindex else match.group(0)
-            amount = _amount_minor(value, scale)
-            if amount is not None:
-                return amount
+    if pattern is None:
         return None
-    for item in items:
-        amount = _amount_minor(item.text, scale)
+    matcher = re.compile(pattern)
+    candidates = [_clean_ocr_text(item.text) for item in items]
+    if len(candidates) > 1:
+        candidates.append(" ".join(candidates))
+    for candidate in candidates:
+        match = matcher.search(candidate)
+        if match is None:
+            continue
+        value = match.group(1) if match.lastindex else match.group(0)
+        amount = _amount_minor(value, scale)
         if amount is not None:
             return amount
-    return _amount_minor(" ".join(item.text for item in items), scale)
+    return None
+
+
+def _default_available_amount_pattern(unit: str) -> str:
+    amount = r"(\d[\d,]*(?:\.\d+)?)"
+    if unit:
+        return rf"(?:可提现|现金余额|现金|余额)?\s*[¥￥]?\s*{amount}\s*{re.escape(unit)}"
+    return rf"(?:可提现|现金余额|现金|余额)\s*[¥￥]?\s*{amount}"
 
 
 def _minimum_amount_in_region(texts, region, scale: int) -> int | None:

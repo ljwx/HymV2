@@ -283,6 +283,7 @@ class DeviceRunSettings:
     descriptor: DeviceDescriptor
     apps: tuple[AppRunSettings, ...]
     behavior: Mapping[str, Any] = field(default_factory=dict)
+    options: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -376,6 +377,7 @@ def load_runtime_settings(path: str | Path) -> RuntimeSettings:
 
 def _parse_device(raw: Mapping[str, Any]) -> DeviceRunSettings:
     device_id = str(raw["device_id"])
+    device_options = dict(raw.get("options", {}))
     descriptor = DeviceDescriptor(
         device_id=device_id,
         platform=str(raw.get("platform", "android")),
@@ -388,11 +390,16 @@ def _parse_device(raw: Mapping[str, Any]) -> DeviceRunSettings:
             app_id=str(item["app_id"]),
             enabled=bool(item.get("enabled", True)),
             behavior=item.get("behavior", {}),
-            options=item.get("options", {}),
+            options={**device_options, **item.get("options", {})},
         )
         for item in raw.get("apps", ())
     )
-    return DeviceRunSettings(descriptor=descriptor, apps=apps, behavior=raw.get("behavior", {}))
+    return DeviceRunSettings(
+        descriptor=descriptor,
+        apps=apps,
+        behavior=raw.get("behavior", {}),
+        options=device_options,
+    )
 
 
 def _resolve_path(base_dir: Path, value: str) -> Path:
@@ -408,12 +415,21 @@ def _validate_devices(devices: tuple[DeviceRunSettings, ...]) -> None:
         app_ids = [app.app_id for app in device.apps]
         if len(app_ids) != len(set(app_ids)):
             raise ValueError(f"设备 {device.descriptor.device_id} 的应用 ID 不能重复")
+        if (
+            "page_wait_seconds" in device.options
+            and float(device.options["page_wait_seconds"]) < 0
+        ):
+            raise ValueError(
+                f"设备 {device.descriptor.device_id} 的页面等待时间不能小于零"
+            )
         for app in device.apps:
             _validate_app_options(app)
 
 
 def _validate_app_options(app: AppRunSettings) -> None:
     for key, value in app.options.items():
+        if key == "page_wait_seconds" and float(value) < 0:
+            raise ValueError(f"应用 {app.app_id} 的页面等待时间不能小于零")
         if key.endswith("_probability"):
             probability = float(value)
             if not 0 <= probability <= 1:
