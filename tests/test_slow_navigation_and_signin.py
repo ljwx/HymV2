@@ -927,6 +927,21 @@ def test_douyin_dimmed_feed_label_is_recognized_only_in_header():
     assert not context.actions.resolve_in(spec.video.feed_marker, replace(current, ocr_texts=(body,))).found
 
 
+def test_douyin_merged_header_ocr_uses_a_precise_crop_without_another_device_read():
+    context, session, spec = setup(lambda _: (), spec_factory=douyin_spec)
+    frame = ImageFrame(1, 1, b'\0\0\0', 'BGR')
+    broad = OcrText('城 推荐', Rect(.55, .077, .72, .101), .3, 'macos_vision')
+    selected = OcrText('推荐', Rect(.618, .078, .719, .101), 1.0, 'macos_vision')
+    def recognize(image, region):
+        return (selected,) if region is not None and region.right - region.left < .2 else (broad,)
+    locator = HybridLocator(context.random, ocr_engine=SimpleNamespace(recognize=recognize))
+    observation = Observation(session.descriptor.device_id, session.activity, screenshot=frame)
+    result = locator.resolve(spec.video.feed_marker, observation)
+    assert result.found
+    assert result.target.evidence == '推荐'
+    assert session.observations == 0
+
+
 @pytest.mark.parametrize('diagnostic_failure', [False, True])
 def test_video_keeps_one_pre_recovery_frame_without_extra_reads(diagnostic_failure):
     context, session, spec = setup(lambda _: (), spec_factory=douyin_spec,

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from hym.runtime.navigation_budget import navigation_operation
+from hym.runtime.navigation_budget import capture_navigation_failure, navigation_operation
 
 import re
 from collections.abc import Sequence
@@ -358,6 +358,13 @@ class NavigationController:
             # 一个步骤已耗尽恢复链，紧接着的余额、广告等步骤不重复消耗相同预算。
             cooldown = max(0.0, float(context.option("task_navigation_retry_cooldown_seconds", 45.0)))
             progress["retry_after"] = context.timing.clock.now().timestamp() + cooldown
+        if not result.reached and result.status not in {NavigationStatus.COOLDOWN, NavigationStatus.UNSUPPORTED}:
+            artifacts, evidence = capture_navigation_failure(context, operation="task_page")
+            context.emit(
+                "navigation.task.failed", "任务页导航失败", result.message,
+                level=EventLevel.WARNING, workflow_id="daily", status="failed",
+                data={"navigation_status": result.status.value, **evidence}, artifacts=artifacts,
+            )
         return record_navigation(context, result)
 
     def _go_task_page(self, context: AppContext, *, retry_after: float) -> NavigationResult:

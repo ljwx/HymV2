@@ -18,6 +18,7 @@ from hym.apps.targets import coordinate_locator, ocr_locator, target, text_locat
 from hym.core.config import AppRunSettings, BehaviorSettings, InterruptionSettings, SafetySettings
 from hym.core.events import InMemoryEventSink
 from hym.core.models import ActionResult, ActionStatus, ActivityInfo, AppIdentity, DeviceDescriptor, ImageFrame, Observation, ObservationResult, OcrText, Point, Rect, SwipeGesture, UiNode, WorkflowStatus
+from hym.core.navigation import NavigationResult, NavigationStatus
 from hym.core.targets import ResolveStatus
 from hym.locators.hybrid import HybridLocator
 from hym.runtime.behavior import BehaviorTiming
@@ -118,6 +119,27 @@ def test_navigation_timeout_saves_the_last_observation_without_another_device_re
     assert event.data.get('diagnostic_error') == ('证据写入失败' if diagnostic_failure else None)
     with context.navigation_budget.scope('下一次导航', 2):
         assert context.navigation_budget.last_observation is None
+
+
+def test_exhausted_navigation_also_retains_its_original_frame_and_reuses_evidence():
+    from hym.runtime.navigation_budget import capture_navigation_failure
+    context = make_context()
+    observation = Observation('device', ActivityInfo('com.test'))
+    context.session = Mock(descriptor=DeviceDescriptor('device'), connection_exhausted=False)
+    context.session.observe.return_value = ObservationResult(ActionStatus.SUCCESS, observation)
+    context.actions = ActionController(context, HybridLocator(context.random))
+    def exhausted(self, current, **kwargs):
+        current.actions.observe(include_ui_tree=True, include_screenshot=False)
+        return NavigationResult(NavigationStatus.EXHAUSTED, '无法恢复来源页')
+    with patch.object(NavigationController, '_go_task_page', exhausted):
+        assert not NavigationController(douyin_spec()).go_task_page(context)
+    capture_navigation_failure(context, operation='外层相同恢复链')
+    assert context.session.observe.call_count == 1
+    context.diagnostics.capture.assert_called_once()
+    assert context.diagnostics.capture.call_args.kwargs['observation'] is observation
+    event = next(e for e in context.events.events if e.event_type == 'navigation.task.failed')
+    assert event.data['navigation_status'] == 'exhausted'
+    assert event.data['observation_id'] == observation.observation_id
 
 
 def test_late_observation_cannot_cause_input_after_navigation_expiry():

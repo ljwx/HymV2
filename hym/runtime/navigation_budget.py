@@ -20,6 +20,7 @@ class NavigationBudget:
         self.deadline = None
         self.operation = None
         self.last_observation = None
+        self.failure_evidence = None
 
     @contextmanager
     def scope(self, operation: str, timeout: float):
@@ -28,6 +29,7 @@ class NavigationBudget:
             self.operation = operation
             self.deadline = self.clock.now() + timedelta(seconds=max(0.0, timeout))
             self.last_observation = None
+            self.failure_evidence = None
         try:
             self.check()
             yield
@@ -61,6 +63,28 @@ class NavigationBudget:
         self.check()
 
 
+def capture_navigation_failure(context, *, operation: str):
+    budget = getattr(context, "navigation_budget", None)
+    if budget is None:
+        return (), {}
+    if budget.failure_evidence is not None:
+        return budget.failure_evidence
+    observation = budget.last_observation
+    artifacts, data = (), {}
+    diagnostics = getattr(context, "diagnostics", None)
+    if observation is not None and diagnostics is not None:
+        data["observation_id"] = observation.observation_id
+        try:
+            artifacts = diagnostics.capture(
+                f"{context.app.app_id}-导航失败", observation=observation,
+                metadata={"operation": operation, "observation_id": observation.observation_id},
+            )
+        except Exception as error:
+            data["diagnostic_error"] = str(error)
+    budget.failure_evidence = (artifacts, data)
+    return artifacts, data
+
+
 def navigation_operation(handler):
     """只有最外层把超时转为失败；内部必须立即退出，不能继续恢复。"""
     @wraps(handler)
@@ -83,25 +107,12 @@ def navigation_operation(handler):
             context.step_progress("navigation.task")["retry_after"] = (
                 context.timing.clock.now().timestamp() + cooldown
             )
-            artifacts = ()
-            diagnostic_error = None
-            diagnostics = getattr(context, "diagnostics", None)
-            if budget.last_observation is not None and diagnostics is not None:
-                try:
-                    artifacts = diagnostics.capture(
-                        f"{context.app.app_id}-导航超时", observation=budget.last_observation,
-                        metadata={"operation": handler.__qualname__, "timeout_seconds": timeout,
-                                  "observation_id": budget.last_observation.observation_id},
-                    )
-                except Exception as error:
-                    # 诊断故障不能覆盖原导航结果，也不能触发新的设备观察。
-                    artifacts = ()
-                    diagnostic_error = str(error)
+            artifacts, evidence = capture_navigation_failure(context, operation=handler.__qualname__)
             context.emit(
                 "navigation.budget.exhausted", "导航时间止损", "导航总预算用完，停止本次页面恢复",
                 level=EventLevel.WARNING, workflow_id="daily", status="failed",
                 data={"operation": handler.__qualname__, "timeout_seconds": timeout,
-                      **({"diagnostic_error": diagnostic_error} if diagnostic_error is not None else {})},
+                      **evidence},
                 artifacts=artifacts,
             )
             return False

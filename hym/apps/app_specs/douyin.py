@@ -190,6 +190,11 @@ def douyin_spec() -> AppSpec:
             # 慢设备截图中灰色选中标签的 Vision 置信度实测为 0.3。
             region=Rect(0.55, 0.04, 0.85, 0.16), confidence=0.30,
         ),
+        ocr_locator(
+            "推荐选中标签局部OCR", "推荐", mode="exact",
+            # 宽区域在新版顶部会将相邻“商城”合并为“城 推荐”；局部裁剪保留精确匹配。
+            region=Rect(0.60, 0.065, 0.75, 0.115), confidence=0.45,
+        ),
         required=True,
     )
 

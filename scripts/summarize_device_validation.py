@@ -32,6 +32,7 @@ def summarize(root: Path):
             finished = [event for event in selected if event["event_type"] == "app.finished"]
             architecture_events = Counter(event["event_type"] for event in selected if event["event_type"] in {
                 "observation.failed", "observation.slow", "navigation.budget.exhausted",
+                "navigation.task.failed",
                 "navigation.popup.dismissed", "navigation.page.back_recovery",
                 "navigation.app.relaunching", "navigation.activity.stuck",
                 "content.swipe.failed", "content.swipe.unchanged", "content.swipe.no_progress",
