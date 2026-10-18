@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
+from datetime import timedelta
 from uuid import uuid4
 
 from hym.core.config import RetrySettings
@@ -167,12 +169,30 @@ class DeviceSession:
 
     def observe(self, request: ObservationRequest) -> ObservationResult:
         last_result = ObservationResult(ActionStatus.UNAVAILABLE, message="设备连接不可用", retryable=True)
+        timeout = request.timeout_seconds if request.timeout_seconds is not None else 12.0
+        deadline = self._clock.now() + timedelta(seconds=timeout)
+
+        def timed_out():
+            return ObservationResult(
+                ActionStatus.TIMEOUT, message="设备观察及重试共用读取预算已用完", retryable=False,
+                metadata={**last_result.metadata, "timeout_seconds": timeout},
+            )
+
         for attempt in range(self._retry.observation_attempts):
+            if self._clock.now() >= deadline:
+                return timed_out()
             if not self.ensure_healthy():
                 return last_result
-            last_result = self.device.observe(request)
+            remaining = (deadline - self._clock.now()).total_seconds()
+            if remaining <= 0:
+                return timed_out()
+            last_result = self.device.observe(replace(request, timeout_seconds=remaining))
+            if self._clock.now() >= deadline and last_result.succeeded:
+                return timed_out()
             if last_result.succeeded or not last_result.retryable:
                 return last_result
+            if self._clock.now() >= deadline:
+                return timed_out()
             self._last_health_check = None
             if attempt + 1 < self._retry.observation_attempts and not self.reconnect():
                 break
@@ -234,6 +254,13 @@ class DeviceSession:
                 status=ActionStatus.UNAVAILABLE,
             )
         result = action(self.device)
+        if not result.succeeded:
+            self._emit(
+                "device.action.failed", "设备动作失败",
+                f"{result.operation}执行失败: {result.message or result.status.value}",
+                level=EventLevel.WARNING, status=result.status.value,
+                data={"operation": result.operation, "retryable": result.retryable},
+            )
         if result.succeeded or not result.retryable:
             return result
 

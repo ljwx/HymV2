@@ -17,8 +17,9 @@
 余额在这些步骤中随机插入，首次没记录成功时会在收尾补一次；最后只读更新提现门槛。
 
 任务与限制：
-- 签到每天最多完成一次。当前可执行入口是“立即签到”，成功标记为“查看日历”/
-  “已签到N/N天”/“N金币待领取，继续看视频得金币”/旧版“明日签到可领”。提交后状态不明时当天不重复点击。
+- 签到区分可恢复的视频前置观看与“立即签到”的实际提交。视频观看按真实倒计时/浮标已完成推进。
+- 成功只认“今日已签到/签到成功/明日签到可领”等明确文案；未签到入口或零天反证优先，
+  日历、累计天数、其他看视频活动和返回首页均不构成签到成功。实际提交后状态不明不重复领取。
 - “连续打卡白拿手机/去领取”属于另一种 365 天活动，当前不能当成每日签到入口。
 - 签到完成后如果出现“去看视频”，可继续处理奖励广告，然后关闭任务弹窗。
 - 余额从任务页顶部识别金币和现金；两个字段都命中后每天记录一次，失败时不写完成状态。
@@ -33,7 +34,7 @@
 页面与状态标记：
 - 首页：同时命中 bottom_bar_container 和“首页”；任务入口：“去赚钱”，树为空时用底部 OCR 兜底；任务页：“任务中心”。
 - 启动关闭：close_btn；定位服务弹窗：“开启定位服务”后选“以后再说”；邀请弹窗：“邀请2个新用户必得”；
-  返回拦截：“离开”。
+  新版“限时邀1位好友立得现金”只关闭右上角叉号，不进入邀请；返回拦截：“离开”。
 - 视频流：follow_avatar_view，兼容直播预览 layout_root_hot_live_play。
 - 广告视频：ad_download_progress / slide_play_right_link_icon / ad_card_container_root /
   slide_play_ad_info_layout / 直播卖货文案 / 推广关键词。
@@ -47,8 +48,12 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, replace
+from datetime import timedelta
+import re
+
 from hym.apps.app_specs.common import IMAGE, text_target
-from hym.apps.plugin import ComposedAppPlugin, create_daily_plugin
+from hym.apps.plugin import ComposedAppPlugin, create_daily_plugin, create_daily_task_set
 from hym.apps.specs import (
     AdSpec,
     AppSpec,
@@ -76,10 +81,57 @@ from hym.apps.targets import (
     target,
     text_locator,
 )
-from hym.core.models import AppIdentity, Point, Rect, UiTreeSource
+from hym.core.models import AppIdentity, Point, Rect, UiTreeSource, WorkflowStatus
 from hym.core.pages import ObservationProfile, PageSpec
-from hym.runtime.context import AppContext
+from hym.runtime.ads import AdStateMachine
+from hym.runtime.context import AppContext, DailyActionStatus
 from hym.runtime.navigation import NavigationController
+from hym.runtime.rewards import CheckInTask
+from hym.runtime.workflow import StepOutcome
+
+
+def _video_signin_entry():
+    return target(
+        "快手看视频一分钟签到",
+        regex_locator("看视频签到文字描述", r"看视频\s*1\s*分钟签到"),
+        ocr_locator(
+            "看视频签到OCR", r"看视频\s*1\s*分钟签到", mode="regex",
+            region=Rect(0.12, 0.60, 0.88, 0.82), confidence=0.5,
+        ),
+        metadata={"ui_tree_source": UiTreeSource.APPLICATION},
+    )
+
+
+def _video_signin_countdown():
+    region = Rect(0.76, 0.35, 1.0, 0.70)
+    return target(
+        "快手签到观看倒计时",
+        regex_locator("签到观看倒计时文字", r"\b[0-2]?\d:[0-5]\d\b", region=region),
+        ocr_locator("签到观看倒计时OCR", r"\b[0-2]?\d[:：][0-5]\d\b", mode="regex",
+                    region=region, confidence=0.5),
+    )
+
+
+def _video_signin_finished():
+    region = Rect(0.76, 0.35, 1.0, 0.70)
+    return target(
+        "快手签到观看已完成",
+        text_locator("签到浮标已完成", "已完成", region=region),
+        ocr_locator("签到浮标已完成OCR", "已完成", mode="exact", region=region, confidence=0.5),
+    )
+
+
+def _signin_success():
+    return target(
+        "快手签到成功",
+        regex_locator("今日签到完成文本", r"^(?:今日已签到|今天已签到|签到成功|今日签到成功)(?:$|[，,！!])"),
+        text_locator("旧版签到状态", "明日签到可领", priority=23),
+        ocr_locator(
+            "今日签到完成OCR", r"^(?:今日已签到|今天已签到|签到成功|今日签到成功|明日签到可领)(?:$|[，,！!])",
+            mode="regex", region=Rect(0.0, 0.15, 1.0, 0.85), confidence=0.4,
+        ),
+        required=True, metadata={"ui_tree_source": UiTreeSource.APPLICATION},
+    )
 
 
 def kuaishou_spec() -> AppSpec:
@@ -236,6 +288,35 @@ def kuaishou_spec() -> AppSpec:
         ),
     )
 
+    cash_invite_marker = target(
+        "快手限时邀请现金弹窗",
+        regex_locator("限时邀请现金标题", r"限时邀\s*1\s*位好友立得现金"),
+        ocr_locator(
+            "限时邀请现金标题OCR",
+            r"限时邀\s*1\s*位好[友互]立得现金",
+            mode="regex",
+            region=Rect(0.12, 0.36, 0.90, 0.46),
+            confidence=0.4,
+        ),
+        metadata={"ui_tree_source": tree_source},
+    )
+    cash_invite_popup = PopupDismissSpec(
+        marker=cash_invite_marker,
+        close_target=target(
+            "快手限时邀请现金关闭",
+            layout_locator(
+                "限时邀请右上角关闭结构",
+                IMAGE,
+                position=(0.91, 0.268),
+                size=(0.07, 0.032),
+                position_tolerance=0.025,
+                size_tolerance=0.025,
+            ),
+            coordinate_locator("限时邀请右上角关闭坐标", Point(0.91, 0.268)),
+            metadata={"ui_tree_source": tree_source},
+        ),
+    )
+
     location_service_popup = PopupDismissSpec(
         marker=target(
             "快手定位服务弹窗",
@@ -291,6 +372,17 @@ def kuaishou_spec() -> AppSpec:
                 metadata={"ui_tree_source": tree_source},
             ),
             task_marker=task_marker,
+            task_preserve=(_video_signin_entry(), text_target("快手保留签到弹层", "立即签到"), _signin_success()),
+            task_ready=(target(
+                "快手任务内容已加载",
+                regex_locator("任务内容文字", r"日常任务|看广告得金币|刷广告视频赚金币|立即签到|看视频\s*1\s*分钟签到"),
+                ocr_locator(
+                    "任务内容OCR", r"日常任务|看广告得金币|刷广告视频赚金币|立即签到|看视频\s*1\s*分钟签到",
+                    mode="regex", region=Rect(0.0, 0.23, 1.0, 0.9), confidence=0.4,
+                ),
+                metadata={"ui_tree_source": tree_source},
+            ),),
+            task_intercepts=(location_service_popup, invite_popup, cash_invite_popup),
             launch_dismiss=(
                 target(
                     "快手启动关闭",
@@ -298,7 +390,7 @@ def kuaishou_spec() -> AppSpec:
                     metadata={"ui_tree_source": tree_source},
                 ),
             ),
-            launch_intercepts=(location_service_popup, invite_popup),
+            launch_intercepts=(location_service_popup, invite_popup, cash_invite_popup),
             home_intercepts=(
                 PopupDismissSpec(
                     close_target=text_target(
@@ -309,13 +401,14 @@ def kuaishou_spec() -> AppSpec:
                 ),
                 location_service_popup,
                 invite_popup,
+                cash_invite_popup,
             ),
             home_page=PageSpec(
                 "kuaishou.home",
                 package_name,
                 # 作者主页也会保留底栏容器，必须同时看到“首页”标签才算首页。
                 (home_marker, home_tab),
-                forbidden_markers=(task_marker,),
+                forbidden_markers=(task_marker, invite_popup.marker, cash_invite_marker),
                 activity_patterns=(r"HomeActivity$",),
                 minimum_markers=2,
                 observation_profile=observation_profile,
@@ -361,40 +454,13 @@ def kuaishou_spec() -> AppSpec:
                     wait_seconds=5.0,
                 ),
             ),
-            success_targets=(
-                target(
-                    "快手签到成功",
-                    text_locator("签到日历按钮", "查看日历"),
-                    regex_locator("签到完成天数", r"已签到[1-9]\d*/\d+天", priority=21),
-                    regex_locator(
-                        "连续看视频签到完成",
-                        r"\d+金币待领取，继续看视频得金币",
-                        priority=22,
-                        region=Rect(0.05, 0.25, 0.95, 0.60),
-                    ),
-                    text_locator("旧版签到状态", "明日签到可领", priority=23),
-                    required=True,
-                    metadata={"ui_tree_source": tree_source},
-                ),
-                target(
-                    "快手签到后返回视频页",
-                    activity_locator(
-                        "签到后首页Activity",
-                        r"HomeActivity$",
-                        package_name=package_name,
-                    ),
-                    metadata={"requires_committed": True},
-                ),
+            success_targets=(_signin_success(),),
+            not_done_targets=(
+                _video_signin_entry(),
+                target("快手尚未签到", regex_locator("零天签到", r"已(?:连签|签到)0/\d+天")),
+                text_target("快手尚可立即签到", "立即签到", ui_tree_source=tree_source),
             ),
-            passive_success_targets=(
-                target(
-                    "快手签到后瓜分金币活动",
-                    text_locator("瓜分百亿金币文本", "瓜分百亿金币", contains=True),
-                    text_locator("瓜分活动立即参与文本", "立即参与", priority=21),
-                    ocr_locator("瓜分百亿金币OCR", "瓜分百亿金币", confidence=0.45),
-                    metadata={"ui_tree_source": tree_source},
-                ),
-            ),
+            revalidate_cached=True,
             post_ad_target=text_target(
                 "快手签到后广告",
                 "去看视频",
@@ -503,6 +569,7 @@ def kuaishou_spec() -> AppSpec:
         # 新广告特征追加到 ad_markers，不能混入 normal_markers
         # 广告标记优先于长视频和普通视频；只有非广告分类才允许概率互动
         content=VideoContentSpec(
+            item_identity_targets=(target("快手内容文案身份", id_locator("内容文案身份ID", prefix + "element_caption_label")),),
             feed_marker=target(
                 "快手内容标记",
                 id_locator("头像ID", prefix + "follow_avatar_view"),
@@ -597,28 +664,102 @@ def kuaishou_spec() -> AppSpec:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class KuaishouCheckInTask(CheckInTask):
+    """一分钟视频签到需要完成观看并回到任务页核对，进入视频页不算成功。"""
+
+    def _run_states(self, context, spec, checkpoint):
+        entry = context.actions.wait_for_any((_video_signin_entry(),), timeout=0)
+        if entry is not None and entry[1].target is not None:
+            # 这个入口只恢复观看；未签到反证存在时允许恢复，不重放金币领取。
+            context.mark_daily("check_in_video", {"status": "watching"})
+            if not context.actions.tap_resolved(entry[1].target):
+                return StepOutcome.failure("一分钟签到入口点击失败，保留待确认状态")
+            assert self.app_spec.ad is not None and self.app_spec.video is not None
+            markers = (*self.app_spec.ad.start_markers, self.app_spec.video.feed_marker)
+            playback = context.actions.wait_for_any(markers, timeout=30)
+            if playback is None:
+                return StepOutcome.failure("一分钟签到尚未进入可确认的视频播放页")
+            if playback[0].target_id != self.app_spec.video.feed_marker.target_id:
+                AdStateMachine().run(context, self.app_spec.ad)
+            else:
+                if not self._watch_signin_video(context, spec):
+                    return StepOutcome.failure("签到观看未确认完成，保留待确认状态")
+            if not self.go_task_page(context):
+                return StepOutcome.failure("签到视频结束后未恢复任务页，保留待确认状态")
+            # 视频是可恢复的前置导航，真正提交在随后出现的“立即签到”。
+            # 迁移旧版把观看入口误标为提交的状态，不将它带入最终领取阶段。
+            context.mark_daily("check_in_video", {"status": "watched"})
+            context.mark_daily_action(
+                "check_in", DailyActionStatus.NOT_STARTED,
+                workflow_id="daily", step_id="每日签到",
+                reason="前置观看完成，尚未提交签到领取",
+            )
+            checkpoint = DailyActionStatus.NOT_STARTED
+        return CheckInTask._run_states(self, context, spec, checkpoint)
+
+    def _watch_signin_video(self, context, spec):
+        """低频核对实际倒计时；正常翻页观看，不能把 sleep 时长当完成。"""
+        countdown = _video_signin_countdown()
+        finished = _video_signin_finished()
+        video = self.app_spec.video
+        deadline = context.timing.clock.now() + timedelta(
+            seconds=max(0.0, float(context.option("check_in_video_timeout_seconds", 180)))
+        )
+        targets = (*spec.not_done_targets, *spec.success_targets, countdown, finished, video.feed_marker,
+                   *self.app_spec.ad.start_markers)
+        while context.timing.clock.now() < deadline:
+            context.enforce_runtime_limit()
+            context.reach_safe_point("check_in_video")
+            observation = context.actions.observe_for(targets, include_screenshot=False)
+            if observation is None:
+                return False
+            state = self._match_state(context, spec, (), observation, committed=True)
+            if state is not None:
+                return True
+            if context.actions.resolve_in(finished, observation).found:
+                return True
+            if any(context.actions.resolve_in(t, observation).found for t in self.app_spec.ad.start_markers):
+                return AdStateMachine().run(context, self.app_spec.ad).status is WorkflowStatus.SUCCESS
+            timer = context.actions.resolve_in(countdown, observation)
+            if not timer.found:
+                observation = context.actions.with_screenshot(observation)
+                if observation is not None:
+                    timer = context.actions.resolve_in(countdown, observation)
+                    if self._match_state(context, spec, (), observation, committed=True) is not None:
+                        return True
+                    if context.actions.resolve_in(finished, observation).found:
+                        return True
+            if timer.found and timer.target is not None:
+                evidence = timer.target.evidence or ""
+                match = re.search(r"([0-2]?\d)[:：]([0-5]\d)", evidence)
+                if match:
+                    remaining = int(match[1]) * 60 + int(match[2])
+                    context.emit(
+                        "reward.check_in.video.progress", "签到观看进度", f"签到视频剩余 {remaining} 秒",
+                        workflow_id="daily", step_id="每日签到", status="pending_confirmation",
+                        data={"remaining_seconds": remaining, "evidence": evidence},
+                    )
+                    if remaining == 0:
+                        return True
+            if observation is None or not context.actions.resolve_in(video.feed_marker, observation).found:
+                return False
+            context.timing.clock.sleep(min(10.0, max(0.0, (deadline - context.timing.clock.now()).total_seconds())))
+            if not context.actions.swipe_up():
+                return False
+        return False
+
+
 def create_plugin() -> ComposedAppPlugin:
-    """快手插件入口；奖励任务失败时通过冷启动恢复任务页。"""
+    """快手插件入口；导航恢复与失败退避统一由公共控制器管理。"""
 
     spec = kuaishou_spec()
     navigation = NavigationController(spec)
 
-    def go_stable_task_page(context: AppContext) -> bool:
-        if navigation.go_task_page(context):
-            context.timing.wait(
-                max(0.0, float(context.option("task_content_wait_seconds", 0.0)))
-            )
-            return True
-        navigation.hard_restart_app(context)
-        reached = navigation.go_task_page(context)
-        if reached:
-            context.timing.wait(
-                max(0.0, float(context.option("task_content_wait_seconds", 0.0)))
-            )
-        return reached
-
+    tasks = create_daily_task_set(spec, navigation=navigation)
+    tasks = replace(tasks, check_in=KuaishouCheckInTask(spec, navigation.go_task_page).run)
     return create_daily_plugin(
         spec,
         navigation=navigation,
-        task_page_navigator=go_stable_task_page,
+        tasks=tasks,
     )

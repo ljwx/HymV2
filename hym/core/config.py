@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping
 
+from hym.core.app_flow import AppFlowCatalog, FlowStepSettings, load_app_flows
 from hym.core.models import DeviceDescriptor
 
 
@@ -255,6 +257,7 @@ class AppRunSettings:
     enabled: bool = True
     behavior: Mapping[str, Any] = field(default_factory=dict)
     options: Mapping[str, Any] = field(default_factory=dict)
+    flow_steps: tuple[FlowStepSettings, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -345,12 +348,22 @@ def load_runtime_settings(path: str | Path) -> RuntimeSettings:
         default_maximum=60.0,
     )
     interruptions = InterruptionSettings(**interruption_values)
-    devices = tuple(_parse_device(item) for item in raw.get("devices", ()))
+    paths = raw.get("paths", {})
+    flows = AppFlowCatalog()
+    if "app_flows" in paths:
+        flow_path = paths["app_flows"]
+        if not isinstance(flow_path, str) or not flow_path.strip():
+            raise ValueError("paths.app_flows 必须是非空文件路径")
+        flows = load_app_flows(
+            _resolve_path(base_dir, flow_path),
+            {str(device["device_id"]): {str(app["app_id"]) for app in device.get("apps", ())}
+             for device in raw.get("devices", ())},
+        )
+    devices = tuple(_parse_device(item, flows) for item in raw.get("devices", ()))
     if not devices:
         raise ValueError("至少需要配置一台设备")
     _validate_devices(devices)
 
-    paths = raw.get("paths", {})
     runtime = raw.get("runtime", {})
     loop_interval = float(runtime.get("loop_interval_seconds", 10.0))
     if loop_interval < 0:
@@ -375,7 +388,7 @@ def load_runtime_settings(path: str | Path) -> RuntimeSettings:
     )
 
 
-def _parse_device(raw: Mapping[str, Any]) -> DeviceRunSettings:
+def _parse_device(raw: Mapping[str, Any], flows: AppFlowCatalog | None = None) -> DeviceRunSettings:
     device_id = str(raw["device_id"])
     device_options = dict(raw.get("options", {}))
     descriptor = DeviceDescriptor(
@@ -385,18 +398,19 @@ def _parse_device(raw: Mapping[str, Any]) -> DeviceRunSettings:
         model=raw.get("model"),
         metadata=raw.get("metadata", {}),
     )
-    apps = tuple(
-        AppRunSettings(
+    apps = []
+    for item in raw.get("apps", ()):
+        flow = (flows or AppFlowCatalog()).for_app(device_id, str(item["app_id"]))
+        apps.append(AppRunSettings(
             app_id=str(item["app_id"]),
             enabled=bool(item.get("enabled", True)),
             behavior=item.get("behavior", {}),
-            options={**device_options, **item.get("options", {})},
-        )
-        for item in raw.get("apps", ())
-    )
+            options={**device_options, **item.get("options", {}), **flow.options},
+            flow_steps=flow.steps,
+        ))
     return DeviceRunSettings(
         descriptor=descriptor,
-        apps=apps,
+        apps=tuple(apps),
         behavior=raw.get("behavior", {}),
         options=device_options,
     )
@@ -428,6 +442,10 @@ def _validate_devices(devices: tuple[DeviceRunSettings, ...]) -> None:
 
 def _validate_app_options(app: AppRunSettings) -> None:
     for key, value in app.options.items():
+        if key in {"content_time_budget_seconds", "optional_ad_time_budget_seconds",
+                   "optional_ad_max_seconds", "minimum_optional_ad_coins_per_minute"}:
+            if not math.isfinite(float(value)) or float(value) < 0:
+                raise ValueError(f"应用 {app.app_id} 的奖励效率配置 {key} 必须是非负有限数")
         if key == "page_wait_seconds" and float(value) < 0:
             raise ValueError(f"应用 {app.app_id} 的页面等待时间不能小于零")
         if key.endswith("_probability"):

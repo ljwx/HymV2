@@ -19,6 +19,11 @@ from hym.runtime.rewards import (
 from hym.testing import DeterministicRandom
 
 
+class StubContext(SimpleNamespace):
+    def step_progress(self, key):
+        return self.__dict__.setdefault('_progress', {}).setdefault(key, {})
+
+
 class StubActions:
     def __init__(self, *, page_exists: bool = True, reward_exists: bool = True):
         self.page_exists = page_exists
@@ -65,7 +70,7 @@ class StubState:
 
 def context(actions):
     rewards = []
-    current = SimpleNamespace(
+    current = StubContext(
         actions=actions,
         timing=StubTiming(),
         daily_value=lambda key: None,
@@ -73,17 +78,18 @@ def context(actions):
         record_reward=lambda reward_type, message, **data: rewards.append(
             (reward_type, message, data)
         ),
+        emit=lambda *args, **kwargs: None,
     )
     current.wait_for_page = lambda default_seconds=None: current.timing.wait(default_seconds)
     return current
 
 
 class RewardTaskTest(unittest.TestCase):
-    def test_check_in_transition_evidence_requires_committed_action(self):
+    def test_returning_to_video_is_not_check_in_completion(self):
         spec = kuaishou_spec()
         locator = HybridLocator(DeterministicRandom())
         current = SimpleNamespace(
-            actions=SimpleNamespace(resolve_in=locator.resolve),
+            actions=SimpleNamespace(resolve_in=locator.resolve, needs_screenshot=lambda targets: False),
         )
         observation = Observation(
             "device-1",
@@ -110,8 +116,7 @@ class RewardTaskTest(unittest.TestCase):
         )
 
         self.assertIsNone(before)
-        self.assertEqual("success", after[0])
-        self.assertEqual("快手签到后返回视频页", after[2].target_id)
+        self.assertIsNone(after)
 
     def test_withdrawal_available_amount_can_require_currency_unit(self):
         texts = (
@@ -169,13 +174,15 @@ class RewardTaskTest(unittest.TestCase):
 
         self.assertEqual(320, amount)
 
-    def test_optional_reward_navigation_failures_are_skipped(self):
+    def test_reward_navigation_failures_are_reported_as_failures(self):
         events = []
         daily = {}
+        progress = {}
         current = SimpleNamespace(
             daily_value=lambda key: daily.get(key),
             mark_daily=lambda key, value: daily.__setitem__(key, {"value": value}),
             daily_action_status=lambda key: DailyActionStatus.NOT_STARTED,
+            step_progress=lambda key: progress.setdefault(key, {}),
             emit=lambda *args, **kwargs: events.append((args, kwargs)),
         )
 
@@ -185,9 +192,8 @@ class RewardTaskTest(unittest.TestCase):
             DurationRewardTask(kuaishou_spec(), lambda _: False).run(current),
         )
 
-        self.assertTrue(all(outcome.status is WorkflowStatus.SKIPPED for outcome in outcomes))
-        self.assertEqual(3, len(events))
-        self.assertTrue(all(event[0][0] == "reward.optional.unavailable" for event in events))
+        self.assertTrue(all(outcome.status is WorkflowStatus.RETRYABLE_FAILURE for outcome in outcomes))
+        self.assertTrue(all(args[0] == "navigation.task.result" for args, _ in events))
 
     def test_toutiao_novel_navigation_failure_is_an_optional_reward(self):
         events = []
@@ -204,16 +210,22 @@ class RewardTaskTest(unittest.TestCase):
         self.assertEqual("skipped", events[0][1]["status"])
 
     def test_ad_reward_success_is_not_downgraded_when_later_entry_is_unavailable(self):
-        outcome = AdRewardTask._summarize(completed=1, uncertain=0, failed=1, total=2)
+        outcome = AdRewardTask._summarize(completed=1, uncertain=0, failed=0, total=2, unavailable=1)
 
         self.assertEqual(WorkflowStatus.SUCCESS, outcome.status)
         self.assertEqual(1, outcome.outputs["completed"])
-        self.assertEqual(1, outcome.outputs["failed"])
+        self.assertEqual(1, outcome.outputs["unavailable"])
 
     def test_ad_reward_with_no_available_entry_is_skipped(self):
-        outcome = AdRewardTask._summarize(completed=0, uncertain=0, failed=2, total=2)
+        outcome = AdRewardTask._summarize(completed=0, uncertain=0, failed=0, total=2, unavailable=2)
 
         self.assertEqual(WorkflowStatus.SKIPPED, outcome.status)
+
+    def test_ad_failures_are_not_hidden_by_another_success(self):
+        self.assertEqual(WorkflowStatus.PARTIAL,
+                         AdRewardTask._summarize(1, 0, 1, 2).status)
+        self.assertEqual(WorkflowStatus.RETRYABLE_FAILURE,
+                         AdRewardTask._summarize(0, 0, 1, 1).status)
 
     def test_kuaishou_balance_reads_both_assets_from_task_page(self):
         spec = kuaishou_spec()
@@ -235,7 +247,7 @@ class RewardTaskTest(unittest.TestCase):
 
         self.assertEqual(WorkflowStatus.ALREADY_DONE, outcome.status)
 
-    def test_failed_balance_observation_is_not_retried_the_same_day(self):
+    def test_balance_navigation_failure_does_not_spend_capture_quota(self):
         daily = {}
         navigation_calls = []
         current = context(StubActions())
@@ -253,11 +265,13 @@ class RewardTaskTest(unittest.TestCase):
         first = task.run(current)
         second = task.run(current)
 
-        self.assertEqual(WorkflowStatus.SKIPPED, first.status)
-        self.assertEqual(WorkflowStatus.ALREADY_DONE, second.status)
-        self.assertEqual([True], navigation_calls)
+        self.assertEqual(WorkflowStatus.RETRYABLE_FAILURE, first.status)
+        self.assertEqual(WorkflowStatus.RETRYABLE_FAILURE, second.status)
+        self.assertNotIn("balance", daily)
+        self.assertNotIn("balance_observation_attempted", daily)
+        self.assertEqual([True, True], navigation_calls)
 
-    def test_failed_balance_observation_can_retry_once_when_configured(self):
+    def test_balance_navigation_retry_has_its_own_daily_limit(self):
         daily = {}
         navigation_calls = []
         current = context(StubActions())
@@ -267,7 +281,7 @@ class RewardTaskTest(unittest.TestCase):
             {"value": value},
         )
         current.option = lambda key, default: (
-            2 if key == "balance_observation_attempts_per_day" else default
+            2 if key == "balance_navigation_attempts_per_day" else default
         )
         current.emit = lambda *args, **kwargs: None
         task = BalanceTask(
@@ -279,9 +293,10 @@ class RewardTaskTest(unittest.TestCase):
         second = task.run(current)
         third = task.run(current)
 
-        self.assertEqual(WorkflowStatus.SKIPPED, first.status)
-        self.assertEqual(WorkflowStatus.SKIPPED, second.status)
-        self.assertEqual(WorkflowStatus.ALREADY_DONE, third.status)
+        self.assertEqual(WorkflowStatus.RETRYABLE_FAILURE, first.status)
+        self.assertEqual(WorkflowStatus.RETRYABLE_FAILURE, second.status)
+        self.assertEqual(WorkflowStatus.SKIPPED, third.status)
+        self.assertNotIn("balance", daily)
         self.assertEqual([True, True], navigation_calls)
 
     def test_duration_reward_reports_unconfirmed_without_follow_up_clicks(self):
@@ -320,7 +335,7 @@ class RewardTaskTest(unittest.TestCase):
         state = StubState()
         daily = {}
         events = []
-        current = SimpleNamespace(
+        current = StubContext(
             actions=actions,
             timing=SimpleNamespace(
                 wait=lambda seconds: None,
@@ -363,12 +378,12 @@ class RewardTaskTest(unittest.TestCase):
         self.assertEqual("仅限新用户", snapshot["tiers"][2]["requirement"])
         self.assertTrue(snapshot["tiers"][0]["balance_eligible"])
         self.assertFalse(snapshot["tiers"][1]["balance_eligible"])
-        self.assertEqual("reward.withdrawal.snapshot", events[0][0][0])
+        self.assertEqual(1, sum(args[0] == "reward.withdrawal.snapshot" for args, _ in events))
 
-    def test_withdrawal_navigation_failure_is_reported_but_does_not_fail_workflow(self):
+    def test_withdrawal_navigation_failure_retries_without_claiming_completion(self):
         events = []
         daily = {}
-        current = SimpleNamespace(
+        current = StubContext(
             state=StubState(),
             namespace="device-1:kuaishou",
             business_date=date(2026, 9, 19),
@@ -380,11 +395,14 @@ class RewardTaskTest(unittest.TestCase):
             emit=lambda *args, **kwargs: events.append((args, kwargs)),
         )
 
-        outcome = WithdrawalTask(kuaishou_spec(), lambda _: False).run(current)
+        task = WithdrawalTask(kuaishou_spec(), lambda _: False)
+        first = task.run(current)
+        second = task.run(current)
+        third = task.run(current)
 
-        self.assertEqual(WorkflowStatus.SKIPPED, outcome.status)
-        self.assertEqual("reward.withdrawal.unavailable", events[0][0][0])
-        self.assertEqual("skipped", events[0][1]["status"])
+        self.assertEqual(WorkflowStatus.RETRYABLE_FAILURE, first.status)
+        self.assertEqual(WorkflowStatus.RETRYABLE_FAILURE, second.status)
+        self.assertEqual(WorkflowStatus.SKIPPED, third.status)
 
     def test_withdrawal_refresh_is_sampled_only_once_per_day(self):
         daily = {}
@@ -412,7 +430,7 @@ class RewardTaskTest(unittest.TestCase):
         second = task.run(current)
 
         self.assertEqual(WorkflowStatus.SKIPPED, first.status)
-        self.assertEqual(WorkflowStatus.ALREADY_DONE, second.status)
+        self.assertEqual(WorkflowStatus.SKIPPED, second.status)
         self.assertEqual([True], random_calls)
         self.assertEqual([], navigation_calls)
 

@@ -6,6 +6,7 @@ from hym.apps.targets import text_locator, target
 from hym.core.models import ActivityInfo, AppIdentity, Observation, SystemKey, WorkflowStatus
 from hym.core.pages import ObservationProfile, PageMatchResult, PageMatchStatus
 from hym.runtime.news import NewsContentTask
+from hym.testing import FakeClock
 
 
 class _Actions:
@@ -59,7 +60,7 @@ class NewsContentTaskTest(unittest.TestCase):
             app=AppIdentity("qutoutiao", "com.jifen.qukan", "趣头条"),
             observation_profile=ObservationProfile(),
             actions=actions,
-            timing=SimpleNamespace(wait=lambda seconds: None, operation_delay=lambda *args: None),
+            timing=SimpleNamespace(clock=FakeClock(), wait=lambda seconds: None, operation_delay=lambda *args: None),
             sample_count=lambda *args: 1,
             option=lambda key, default: default,
             step_progress=lambda step_id: progress,

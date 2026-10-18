@@ -31,6 +31,7 @@ class DurableHttpEventSink:
         *,
         event_filter: EventFilter | None = None,
         sender: RequestSender | None = None,
+        background: bool = True,
     ) -> None:
         self.settings = settings
         self.queue_path = Path(queue_path)
@@ -39,6 +40,9 @@ class DurableHttpEventSink:
         self._filter = event_filter
         self._sender = sender or self._send_request
         self._lock = threading.Lock()
+        self._upload_lock = threading.Lock()
+        self._background = background
+        self._worker: threading.Thread | None = None
         self._last_error = ""
         self._next_retry_at = 0.0
 
@@ -55,28 +59,37 @@ class DurableHttpEventSink:
                 file.write(payload)
                 file.write("\n")
                 file.flush()
-            # 每个运行事件都尽快推送，KMP 可实时显示过程；失败时仍由本地队列兜底。
-            if time.monotonic() >= self._next_retry_at:
-                try:
-                    self._flush()
-                    self._last_error = ""
-                    self._next_retry_at = 0.0
-                except Exception as error:
-                    self._next_retry_at = time.monotonic() + self.settings.retry_interval_seconds
-                    message = str(error)
-                    if message != self._last_error:
-                        print(f"运行数据上报暂时失败，已保留本地队列: {message}", file=sys.stderr)
-                        self._last_error = message
+            if time.monotonic() < self._next_retry_at:
+                return
+            if self._background:
+                if self._worker is None or not self._worker.is_alive():
+                    self._worker = threading.Thread(target=self._try_flush, daemon=True)
+                    self._worker.start()
+                return
+        self._try_flush()
+
+    def _try_flush(self) -> None:
+        try:
+            self.flush()
+            self._last_error = ""
+            self._next_retry_at = 0.0
+        except Exception as error:
+            self._next_retry_at = time.monotonic() + self.settings.retry_interval_seconds
+            message = str(error)
+            if message != self._last_error:
+                print(f"运行数据上报暂时失败，已保留本地队列: {message}", file=sys.stderr)
+                self._last_error = message
 
     def flush(self) -> None:
         """供测试和退出钩子显式触发；失败时保留原队列。"""
 
-        with self._lock:
+        with self._upload_lock:
             self._flush()
 
     def _flush(self) -> None:
         while True:
-            lines = self._read_lines()
+            with self._lock:
+                lines = self._read_lines()
             if not lines:
                 return
             batch_lines = lines[: self.settings.batch_size]
@@ -85,7 +98,12 @@ class DurableHttpEventSink:
                 self._upload_events(events)
                 if self.settings.upload_artifacts:
                     self._upload_artifacts(events)
-            self._rewrite_lines(lines[len(batch_lines) :])
+            # 网络请求期间仍允许业务线程追加事件；只移除已确认的队列前缀。
+            with self._lock:
+                current = self._read_lines()
+                if current[:len(batch_lines)] != batch_lines:
+                    raise RuntimeError("上报队列已被其他进程修改，保留本地数据")
+                self._rewrite_lines(current[len(batch_lines):])
 
     def _upload_events(self, events: list[dict[str, Any]]) -> None:
         request = {

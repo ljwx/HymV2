@@ -1,10 +1,15 @@
 # HymV2
 
-面向 Android 内容应用的可扩展自动任务运行器。当前内置九个内容 App：快手极速版、抖音极速版、趣头条、喜马拉雅极速版、番茄免费小说、今日头条极速版、番茄畅听、百度极速版和悟空浏览器，覆盖短视频、新闻、小说和长时音频。
+面向 Android 内容应用的可扩展自动任务运行器。当前内置 15 个奖励 App，覆盖短视频、新闻、小说、短剧、漫剧和长时音频。
+
+调整运行顺序、停用低收益步骤和修改时间预算，直接编辑 [`config/app-flows.json`](config/app-flows.json)，操作示例见 [自己修改 App 运行流程](docs/edit-app-flows.md)。支持公共流程和单台设备覆盖。
 
 ```bash
 # 只校验配置，不连接设备
 .venv/bin/python -m hym --check-config
+
+# 离线预览实际执行顺序和预算；支持 --device、--app 筛选
+.venv/bin/python -m hym --show-flows --app kuaishou
 
 # 查看已注册插件
 .venv/bin/python -m hym --list-apps

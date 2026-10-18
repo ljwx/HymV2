@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable
 from datetime import date
-from enum import Enum
 from typing import TYPE_CHECKING, Any, Mapping
 from uuid import uuid4
 
@@ -15,19 +14,14 @@ from hym.core.ports import EventSinkPort, OcrEnginePort, RandomPort, StateStoreP
 from hym.core.randomness import bounded_normal_int
 from hym.core.targets import ResolveResult
 from hym.runtime.behavior import BehaviorTiming
+from hym.runtime.action_records import DailyActionRecords, DailyActionStatus
+from hym.runtime.navigation_budget import NavigationBudget
 from hym.runtime.diagnostics import DiagnosticsService
 from hym.runtime.session import DeviceSession
 from hym.runtime.safety import AppRiskDetected, AppRiskSignal, SafetyLimitExceeded
 
 if TYPE_CHECKING:
     from hym.runtime.actions import ActionController
-
-
-class DailyActionStatus(str, Enum):
-    NOT_STARTED = "not_started"
-    PENDING_CONFIRMATION = "pending_confirmation"
-    CONFIRMED = "confirmed"
-    UNCERTAIN = "uncertain"
 
 
 class AppContext:
@@ -56,8 +50,11 @@ class AppContext:
         self.settings = settings
         self.session = session
         self.timing = timing
+        self.navigation_budget = NavigationBudget(timing.clock)
+        self.timing.navigation_budget = self.navigation_budget
         self.random = random_source
         self.state = state
+        self.action_records = DailyActionRecords(self)
         self.events = events
         self.diagnostics = diagnostics
         self.diagnostic_failure_threshold = diagnostic_failure_threshold
@@ -164,6 +161,7 @@ class AppContext:
         return elapsed
 
     def enforce_action_limit(self, kind: str) -> None:
+        self.navigation_budget.check()
         if not self.safety.enabled:
             return
         self.enforce_runtime_limit()
@@ -312,9 +310,25 @@ class AppContext:
         return f"daily:{self.business_date.isoformat()}:{key}"
 
     def daily_value(self, key: str, default: Any = None) -> Any:
+        if key in {"check_in", "check_in_pending_retried"}:
+            record = self.action_records.read("check_in")
+            present = (record["status"] == DailyActionStatus.CONFIRMED.value if key == "check_in"
+                       else record["correction_attempts"] > 0)
+            recorded_at = record["completed_at"] if key == "check_in" else record["updated_at"]
+            return {"value": True, "recorded_at": recorded_at} if present else default
+        if key.startswith("action:"):
+            return self.action_records.read(key.removeprefix("action:"))
         return self.state.get(self.namespace, self.daily_key(key), default)
 
     def mark_daily(self, key: str, value: Any) -> None:
+        if key == "check_in":
+            if value and self.daily_action_status("check_in") is not DailyActionStatus.CONFIRMED:
+                self.mark_daily_action("check_in", DailyActionStatus.CONFIRMED)
+            return
+        if key == "check_in_pending_retried":
+            if value and self.action_records.read("check_in")["correction_attempts"] == 0:
+                self.action_records.correct("check_in", invalidate=False)
+            return
         self.state.set(
             self.namespace,
             self.daily_key(key),
@@ -325,13 +339,7 @@ class AppContext:
         )
 
     def daily_action_status(self, action_id: str) -> DailyActionStatus:
-        value = self.state.get(self.namespace, self.daily_key(f"action:{action_id}"), {})
-        if not isinstance(value, dict):
-            return DailyActionStatus.NOT_STARTED
-        try:
-            return DailyActionStatus(str(value.get("status", DailyActionStatus.NOT_STARTED.value)))
-        except ValueError:
-            return DailyActionStatus.NOT_STARTED
+        return DailyActionStatus(self.action_records.read(action_id)["status"])
 
     def mark_daily_action(
         self,
@@ -343,15 +351,8 @@ class AppContext:
     ) -> None:
         """在点击不可重复动作前落盘，进程中断后不会盲目补点。"""
 
-        self.state.set(
-            self.namespace,
-            self.daily_key(f"action:{action_id}"),
-            {
-                "status": status.value,
-                "updated_at": self.timing.clock.now().isoformat(),
-                "details": details,
-            },
-        )
+        record = self.action_records.update(action_id, status, **details)
+        details = record["details"]
         self.emit(
             "action.checkpoint.changed",
             "动作检查点更新",

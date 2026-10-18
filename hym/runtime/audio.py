@@ -8,6 +8,8 @@ from hym.core.events import EventLevel
 from hym.core.models import AppIdentity
 from hym.runtime.context import AppContext
 from hym.runtime.navigation import NavigationController
+from hym.runtime.reward_policy import content_budget
+from hym.core.models import WorkflowStatus
 from hym.runtime.workflow import StepOutcome
 
 
@@ -52,6 +54,7 @@ class AudioContentTask:
     playback: AudioPlayback
 
     def run(self, context: AppContext) -> StepOutcome:
+        budget = content_budget(context)
         if not self.navigation.go_home(context, select_tab=True):
             return StepOutcome.failure("音频播放前无法进入首页")
         if not self.playback.ensure_playing(context, self.spec):
@@ -91,18 +94,25 @@ class AudioContentTask:
         elapsed = float(progress.get("elapsed_seconds", 0.0))
         recoveries = int(progress.get("recovery_count", 0))
         while elapsed < duration:
+            if not budget.allows():
+                break
             wait_seconds = min(check_interval, duration - elapsed)
+            if bool(context.option("reward_efficiency_enabled", True)):
+                wait_seconds = min(wait_seconds, budget.remaining)
             context.timing.clock.sleep(wait_seconds)
-            elapsed += wait_seconds
             # 长时任务只检查前台包名，不在正常路径持续解析 UI。
             current = context.actions.observe(include_ui_tree=False, include_screenshot=False)
             playback_state = context.session.media_playback_state(self.app.package_name)
-            playback_active = playback_state is None or playback_state in {3, 4, 5, 6, 8}
+            playback_active = playback_state == 3
+            if playback_state is None:
+                # 后端不支持媒体状态时，仅在检查点读取一次播放标记。
+                playback_active = context.actions.exists(self.spec.playing_target, timeout=1.0)
             if (
                 current is not None
                 and current.activity.package_name == self.app.package_name
                 and playback_active
             ):
+                elapsed += wait_seconds
                 progress["elapsed_seconds"] = elapsed
                 context.reach_safe_point(
                     "content.audio.checkpoint",
@@ -111,6 +121,13 @@ class AudioContentTask:
                 )
                 continue
             recoveries += 1
+            if recoveries > int(context.option("audio_recovery_limit", 2)):
+                context.clear_step_progress("浏览内容")
+                return StepOutcome(
+                    WorkflowStatus.PARTIAL if elapsed > 0 else WorkflowStatus.NO_PROGRESS,
+                    "音频持续未播放，停止恢复并继续其他奖励",
+                    {"listened_seconds": round(elapsed, 2), "recovery_count": recoveries},
+                )
             context.emit(
                 "content.audio.session.recovering",
                 "音频会话恢复",
@@ -138,8 +155,9 @@ class AudioContentTask:
             )
 
         context.clear_step_progress("浏览内容")
-        return StepOutcome.success(
-            "音频浏览会话完成",
-            listened_seconds=round(duration, 2),
-            recovery_count=recoveries,
+        return StepOutcome(
+            WorkflowStatus.SUCCESS if elapsed >= duration else WorkflowStatus.PARTIAL,
+            "音频浏览会话完成" if elapsed >= duration else "音频浏览达到时间预算，转去领取奖励",
+            {"listened_seconds": round(elapsed, 2), "requested_seconds": round(duration, 2),
+             "recovery_count": recoveries},
         )

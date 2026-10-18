@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from hym.core.config import BehaviorSettings
 from hym.core.ports import ClockPort, RandomPort
 from hym.core.randomness import bounded_normal
+from hym.runtime.navigation_budget import NavigationBudget
 
 
 @dataclass(slots=True)
@@ -12,6 +13,13 @@ class BehaviorTiming:
     settings: BehaviorSettings
     clock: ClockPort
     random: RandomPort
+    navigation_budget: NavigationBudget | None = None
+
+    def sleep(self, seconds: float) -> None:
+        if self.navigation_budget is None:
+            self.clock.sleep(seconds)
+        else:
+            self.navigation_budget.sleep(seconds)
 
     def baseline_seconds(self, base_seconds: float, *, reward_wait: bool = False) -> float:
         """返回不带随机浮动的基准时间，适合超时兜底。"""
@@ -52,7 +60,7 @@ class BehaviorTiming:
 
     def operation_delay(self, times: int = 1) -> None:
         for _ in range(times):
-            self.clock.sleep(
+            self.sleep(
                 self.range_seconds(
                     self.settings.operation_delay_min,
                     self.settings.operation_delay_max,
@@ -63,7 +71,7 @@ class BehaviorTiming:
 
     def wait(self, base_seconds: float, *, reward_wait: bool = False) -> float:
         duration = self.scaled_seconds(base_seconds, reward_wait=reward_wait)
-        self.clock.sleep(duration)
+        self.sleep(duration)
         return duration
 
     def wait_at_least(self, base_seconds: float) -> float:
@@ -72,7 +80,7 @@ class BehaviorTiming:
         minimum = self.baseline_seconds(base_seconds)
         maximum = minimum * (1 + self.settings.jitter_ratio)
         duration = bounded_normal(self.random, minimum, maximum, center=minimum)
-        self.clock.sleep(duration)
+        self.sleep(duration)
         return duration
 
     def touch_duration(self) -> float:

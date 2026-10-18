@@ -1,0 +1,107 @@
+{
+  "apps": {
+    "kuaishou": {
+      "description": "快手极速版：移动步骤调整顺序；删除或 enabled=false 停用；options 调整预算。",
+      "steps": [
+        "每日签到",
+        "领取时段奖励",
+        "浏览内容",
+        "领取浏览后时段奖励",
+        {"step": "广告奖励", "enabled": true, "max_attempts": 1},
+        "记录余额",
+        "更新提现信息"
+      ],
+      "options": {"content_time_budget_seconds": 180, "optional_ad_time_budget_seconds": 90}
+    },
+    "douyin": {
+      "description": "抖音极速版",
+      "steps": [
+        "每日签到",
+        "领取时段奖励",
+        "领取已有看视频奖励",
+        "浏览内容",
+        "领取浏览后时段奖励",
+        "领取看视频奖励",
+        "广告奖励",
+        "记录余额",
+        "更新提现信息"
+      ],
+      "options": {"content_time_budget_seconds": 180, "optional_ad_time_budget_seconds": 90}
+    },
+    "qutoutiao": {
+      "description": "趣头条",
+      "steps": ["每日签到", "领取时段奖励", "浏览内容", "领取浏览后时段奖励", "记录余额"]
+    },
+    "ximalaya": {
+      "description": "喜马拉雅极速版",
+      "steps": ["浏览内容"]
+    },
+    "fanqie_novel": {
+      "description": "番茄免费小说",
+      "steps": [
+        "每日签到", "领取饭点补贴", "浏览内容", "领取任务页宝箱",
+        "任务页加倍视频奖励", "广告奖励", "记录余额", "更新提现信息"
+      ],
+      "options": {"content_time_budget_seconds": 180, "optional_ad_time_budget_seconds": 90}
+    },
+    "toutiao_lite": {
+      "description": "今日头条极速版",
+      "steps": [
+        "每日签到", "领取时段奖励", "浏览内容", "领取浏览后时段奖励",
+        "领取时长红包", "小说奖励", "广告奖励", "记录余额", "更新提现信息"
+      ]
+    },
+    "fanqie_audio": {
+      "description": "番茄畅听",
+      "steps": ["每日签到", "浏览内容", "领取听书奖励", "广告奖励", "记录余额", "更新提现信息"]
+    },
+    "baidu_lite": {
+      "description": "百度极速版",
+      "steps": [
+        "每日签到", "领取已有内容红包", "浏览内容", "领取内容红包",
+        "领取任务页宝箱", "广告奖励", "记录余额", "更新提现信息"
+      ],
+      "options": {"content_time_budget_seconds": 180, "optional_ad_time_budget_seconds": 90}
+    },
+    "wukong_browser": {
+      "description": "悟空浏览器",
+      "steps": [
+        "每日签到", "领取时段奖励", "浏览内容", "领取浏览后时段奖励",
+        "领取计时红包", "领取累计金币", "广告奖励", "记录余额"
+      ]
+    },
+    "hema_theater": {
+      "description": "河马剧场",
+      "steps": ["每日签到", "领取时段奖励", "浏览内容", "领取浏览后时段奖励", "记录余额", "更新提现信息"],
+      "options": {"content_time_budget_seconds": 180, "optional_ad_time_budget_seconds": 90}
+    },
+    "xifan_theater": {
+      "description": "稀饭短剧",
+      "steps": [
+        "每日签到", "领取时段奖励", "浏览内容", "领取浏览后时段奖励",
+        "领取直接奖励", "记录余额", "更新提现信息"
+      ]
+    },
+    "hongguo_short_drama": {
+      "description": "红果免费短剧",
+      "steps": ["每日签到", "浏览内容", "领取天天金币", "领取已达标奖励", "记录余额", "更新提现信息"]
+    },
+    "huolong_comic": {
+      "description": "火龙免费漫剧",
+      "steps": ["每日签到", "浏览内容", "记录余额", "更新提现信息"]
+    },
+    "baidu_audio": {
+      "description": "百度畅听版",
+      "steps": [
+        "每日签到", "领取时段奖励", "浏览内容", "领取浏览后时段奖励",
+        "领取弹窗附加广告", "广告奖励", "记录余额", "更新提现信息"
+      ],
+      "options": {"content_time_budget_seconds": 180, "optional_ad_time_budget_seconds": 90}
+    },
+    "hongguo_comic": {
+      "description": "红果免费漫剧",
+      "steps": ["每日签到", "浏览内容", "领取天天金币", "领取已达标奖励", "记录余额", "更新提现信息"]
+    }
+  },
+  "devices": {}
+}

@@ -36,6 +36,16 @@ class StepOutcome:
         status = WorkflowStatus.RETRYABLE_FAILURE if retryable else WorkflowStatus.FATAL
         return cls(status, message)
 
+    @classmethod
+    def unconfirmed(cls, message: str, *, artifacts=(), **outputs: Any) -> StepOutcome:
+        return cls(WorkflowStatus.NO_PROGRESS, message,
+                   {**outputs, "reward_state": "unconfirmed"}, artifacts)
+
+    @classmethod
+    def navigation_failed(cls, message: str, result, **outputs: Any) -> StepOutcome:
+        return cls(WorkflowStatus.RETRYABLE_FAILURE, f"{message}: {result.message}",
+                   {**outputs, "navigation_status": result.status.value})
+
 
 StepHandler = Callable[[AppContext], StepOutcome]
 RecoveryHandler = Callable[[AppContext], None]
@@ -196,6 +206,10 @@ class WorkflowExecutor:
             raise RuntimeError("工作流仍有未执行步骤")
         definition = execution.definition
         status = _workflow_status(execution.results, definition.steps)
+        reward_states = {
+            result.step_id: result.outputs["reward_state"]
+            for result in execution.results if "reward_state" in result.outputs
+        }
         finished = context.timing.clock.now()
         execution.finished = True
         context.emit(
@@ -207,6 +221,7 @@ class WorkflowExecutor:
             data={
                 "step_count": len(execution.results),
                 "duration_ms": max(0, int((finished - (execution.started_at or finished)).total_seconds() * 1000)),
+                "reward_states": reward_states,
             },
         )
         self._save_cursor(context, execution, "completed")
@@ -216,6 +231,7 @@ class WorkflowExecutor:
             execution.started_at or finished,
             finished,
             tuple(execution.results),
+            {"reward_states": reward_states},
         )
 
     def _ensure_started(self, context: AppContext, execution: WorkflowExecution) -> None:
@@ -327,7 +343,18 @@ class WorkflowExecutor:
                     data={"attempt": attempts},
                 )
                 if definition.recovery is not None:
-                    definition.recovery(context)
+                    try:
+                        definition.recovery(context)
+                    except (DeviceConnectionLost, AppRiskDetected, SafetyLimitExceeded):
+                        raise
+                    except Exception as error:
+                        context.emit(
+                            "step.recovery.failed", "步骤恢复失败", str(error),
+                            level=EventLevel.WARNING, workflow_id=workflow_id,
+                            step_id=definition.step_id, status="failed",
+                        )
+                        # 恢复本身失败，保留原业务结果并结束本步骤，后续任务按自身导航执行。
+                        break
 
         failed = outcome.status in {
             WorkflowStatus.RETRYABLE_FAILURE,
@@ -367,20 +394,6 @@ class WorkflowExecutor:
                 )
         else:
             context.clear_step_failure(workflow_id, definition.step_id)
-        if failed and definition.recovery is not None and not outcome.outputs.get("safety_stop"):
-            try:
-                definition.recovery(context)
-            except Exception as error:
-                context.emit(
-                    "step.recovery.failed",
-                    "步骤恢复失败",
-                    f"{definition.display_name}恢复失败: {error}",
-                    level=EventLevel.WARNING,
-                    workflow_id=workflow_id,
-                    step_id=definition.step_id,
-                    status="failed",
-                )
-
         finished = context.timing.clock.now()
         level = (
             EventLevel.INFO

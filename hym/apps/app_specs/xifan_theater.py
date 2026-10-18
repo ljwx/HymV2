@@ -55,7 +55,7 @@ from hym.core.models import (
 from hym.core.pages import ObservationProfile, PageSpec
 from hym.runtime.context import AppContext, DailyActionStatus
 from hym.runtime.navigation import NavigationController
-from hym.runtime.rewards import BalanceTask
+from hym.runtime.rewards import BalanceTask, CheckInTask
 from hym.runtime.workflow import StepDefinition, StepOutcome
 
 
@@ -155,23 +155,15 @@ def xifan_theater_spec() -> AppSpec:
             success_targets=(
                 target(
                     "喜番签到到账",
-                    regex_locator("已签到天数文本", r"已签[1-9]\d*/7天"),
                     text_locator("今日已签到文本", "今日已签到", contains=True, priority=21),
                     ocr_locator(
-                        "已签到天数OCR",
-                        r"已签[1-9]\d*/7天",
+                        "今日签到完成OCR",
+                        r"今日已签到|明日签到可领",
                         mode="regex",
                         region=Rect(0.10, 0.20, 0.90, 0.40),
                         confidence=0.4,
                     ),
                     required=True,
-                ),
-            ),
-            passive_success_targets=(
-                target(
-                    "喜番今日签到完成",
-                    text_locator("已领取文本", "已领取"),
-                    text_locator("今日已签到文本", "今日已签到", contains=True, priority=21),
                 ),
             ),
             # 已签到页面没有弹层，不能无条件点击屏幕下方的关闭坐标。
@@ -333,91 +325,13 @@ class XifanDirectRewardTask:
 
 @dataclass(frozen=True, slots=True)
 class XifanCheckInTask:
-    """兼容福利页签到和短剧首页延迟出现的七日签到弹窗。"""
+    """只提供 App 导航；提交检查点和完成证据由公共签到任务处理。"""
 
     spec: AppSpec
     navigation: NavigationController
 
     def run(self, context: AppContext) -> StepOutcome:
-        if context.daily_value("check_in") is not None:
-            return StepOutcome(WorkflowStatus.ALREADY_DONE, "今天已经完成签到")
-        checkpoint = context.daily_action_status("check_in")
-        if checkpoint is DailyActionStatus.CONFIRMED:
-            context.mark_daily("check_in", True)
-            return StepOutcome(WorkflowStatus.ALREADY_DONE, "签到检查点显示今天已经完成")
-
-        assert self.spec.check_in is not None
-        action_targets = self.spec.check_in.stages[0].action_targets
-        success = context.actions.resolve_many(
-            self.spec.check_in.success_targets,
-            include_screenshot=True,
-        )
-        if success is not None:
-            return self._confirm(context, "签到完成标记")
-
-        self.navigation.go_task_page(context)
-        action = context.actions.resolve_many(action_targets, include_screenshot=True)
-        if action is None:
-            self.navigation.recover_home(context)
-            for _ in range(4):
-                action = context.actions.resolve_many(action_targets, include_screenshot=True)
-                if action is not None:
-                    break
-                context.timing.clock.sleep(2.0)
-
-        if action is None or action[1].target is None:
-            if checkpoint in {
-                DailyActionStatus.PENDING_CONFIRMATION,
-                DailyActionStatus.UNCERTAIN,
-            } and context.actions.exists(self.spec.content.feed_marker, timeout=2.0):
-                return self._confirm(context, "签到按钮已消失并返回短剧流")
-            return StepOutcome.skipped("未发现福利页签到或首页延迟签到弹窗")
-
-        context.mark_daily_action(
-            "check_in",
-            DailyActionStatus.PENDING_CONFIRMATION,
-            workflow_id="daily",
-            step_id="每日签到",
-            stage_id=self.spec.check_in.stages[0].stage_id,
-        )
-        if not context.actions.tap_resolved(action[1].target):
-            context.mark_daily_action("check_in", DailyActionStatus.UNCERTAIN)
-            return StepOutcome.failure("喜番签到按钮点击失败")
-        context.timing.operation_delay()
-
-        action_remains = context.actions.resolve_many(action_targets, include_screenshot=True)
-        page_ready = context.actions.exists(self.spec.content.feed_marker, timeout=2.0)
-        if action_remains is None and page_ready:
-            return self._confirm(context, "签到按钮点击后消失并返回短剧流")
-        success = context.actions.resolve_many(
-            self.spec.check_in.success_targets,
-            include_screenshot=True,
-        )
-        if success is not None:
-            return self._confirm(context, "签到完成标记")
-        context.mark_daily_action("check_in", DailyActionStatus.UNCERTAIN)
-        return StepOutcome.failure("签到按钮已点击，但没有得到完成证据")
-
-    @staticmethod
-    def _confirm(context: AppContext, evidence: str) -> StepOutcome:
-        context.mark_daily_action(
-            "check_in",
-            DailyActionStatus.CONFIRMED,
-            workflow_id="daily",
-            step_id="每日签到",
-            evidence=evidence,
-        )
-        context.mark_daily("check_in", True)
-        context.emit(
-            "reward.check_in.recorded",
-            "签到结果记录",
-            "今日签到成功",
-            workflow_id="daily",
-            step_id="每日签到",
-            status="success",
-            data={"evidence": evidence},
-        )
-        return StepOutcome.success("签到完成")
+        return CheckInTask(self.spec, self.navigation.go_task_page).run(context)
 
 
 @dataclass(frozen=True, slots=True)
@@ -441,6 +355,10 @@ class XifanFreshBalanceTask:
 
 def create_plugin() -> ComposedAppPlugin:
     spec = xifan_theater_spec()
+    spec = replace(spec, navigation=replace(spec.navigation, task_preserve=(
+        *spec.check_in.success_targets,
+        *(goal for stage in spec.check_in.stages for goal in stage.action_targets),
+    )))
     navigation = NavigationController(spec)
     tasks = create_daily_task_set(spec, navigation=navigation)
     tasks = replace(

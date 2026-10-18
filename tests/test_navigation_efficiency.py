@@ -14,13 +14,15 @@ from hym.apps.app_specs.fanqie_audio import FanqieAudioPlayback, fanqie_audio_sp
 from hym.apps.app_specs.qutoutiao import QutoutiaoTaskPageNavigator
 from hym.apps.app_specs.ximalaya import XimalayaPlayback
 from hym.apps.catalog import douyin_spec, kuaishou_spec, qutoutiao_spec, ximalaya_spec
-from hym.core.models import ActivityInfo, Observation, Point, SystemKey, UiTreeSource, WorkflowStatus
+from hym.core.models import ActivityInfo, Observation, Point, Rect, SystemKey, UiNode, UiTreeSource, WorkflowStatus
 from hym.core.pages import PageMatchResult, PageMatchStatus
 from hym.core.targets import LocatorKind, ResolveResult, ResolveStatus, ResolvedTarget
 from hym.runtime.interruption import InterruptionKind, InterruptionRequest, WorkflowYield
 from hym.runtime.audio import DefaultAudioPlayback
 from hym.runtime.navigation import NavigationController
 from hym.runtime.video import VideoContentTask
+from hym.locators.hybrid import HybridLocator
+from hym.testing import DeterministicRandom
 
 
 def _found(target, observation):
@@ -63,6 +65,9 @@ class StubActions:
     def observe_for(self, targets, *, include_screenshot):
         return self.observe(include_ui_tree=True, include_screenshot=include_screenshot)
 
+    def wait_until(self, targets, predicate, *, timeout):
+        return predicate(self.observe_for(targets, include_screenshot=False))
+
     def match_page(self, page, *, observation=None, extra_targets=(), visual_fallback=True):
         observation = observation or self.observe(include_ui_tree=True, include_screenshot=False)
         forbidden = tuple(
@@ -94,6 +99,8 @@ class StubActions:
         )
 
     def resolve_in(self, target, observation):
+        if target.target_id == "快手任务内容已加载" and "快手任务页标记" in self.current:
+            return _found(target, observation)
         if target.target_id in self.current:
             return _found(target, observation)
         return ResolveResult(ResolveStatus.NOT_FOUND)
@@ -280,6 +287,51 @@ class NavigationEfficiencyTest(unittest.TestCase):
         self.assertEqual([], actions.tapped)
         self.assertEqual([], actions.pressed)
 
+    def test_douyin_task_page_is_not_treated_as_home_or_video(self):
+        spec = douyin_spec()
+        package = spec.identity.package_name
+        home = {
+            *(target.target_id for target in spec.navigation.home_page.markers),
+            spec.navigation.home_tab.target_id,
+        }
+        actions = StubActions(
+            [
+                {*home, spec.navigation.task_marker.target_id},
+                home,
+            ],
+            packages=[package, package],
+            activities=["SplashActivity", "SplashActivity"],
+        )
+
+        self.assertTrue(NavigationController(spec).go_home(_context(actions), select_tab=True))
+
+        self.assertEqual([spec.navigation.home_tab.target_id], actions.tapped)
+        self.assertEqual([], actions.pressed)
+
+        video = VideoContentTask(spec.identity, spec.video, NavigationController(spec))
+        actions = StubActions(
+            [
+                home,
+                {spec.video.feed_marker.target_id, spec.navigation.task_marker.target_id},
+                home,
+                {spec.video.feed_marker.target_id},
+            ],
+            packages=[package, package, package, package],
+            activities=["SplashActivity", "SplashActivity", "SplashActivity", "SplashActivity"],
+        )
+        context = _context(actions)
+        base_option = context.option
+        context.option = lambda key, default: (
+            2 if key in {"content_count_min", "content_count_max"} else base_option(key, default)
+        )
+
+        outcome = video.run(context)
+
+        self.assertEqual(WorkflowStatus.PARTIAL, outcome.status)
+        self.assertEqual(1, outcome.outputs["viewed"])
+        self.assertEqual(0, outcome.outputs["normal"])
+        self.assertEqual(2, actions.swipe_count)
+
     def test_douyin_accepts_selected_home_tab_when_dynamic_video_feed_is_missing(self):
         spec = douyin_spec()
         actions = StubActions(
@@ -299,6 +351,127 @@ class NavigationEfficiencyTest(unittest.TestCase):
         self.assertEqual(2, actions.observation_count)
         self.assertEqual([spec.navigation.home_tab.target_id], actions.tapped)
         self.assertEqual([], actions.pressed)
+
+    def test_douyin_update_overlay_blocks_home_until_dismissed(self):
+        spec = douyin_spec()
+        popup = spec.navigation.home_intercepts[0]
+        home = {item.target_id for item in spec.navigation.home_page.markers}
+        actions = StubActions(
+            [home | {popup.marker.target_id, popup.close_target.target_id}, home],
+            packages=[spec.identity.package_name] * 2,
+            activities=["SplashActivity"] * 2,
+        )
+
+        self.assertTrue(NavigationController(spec).go_home(_context(actions)))
+
+        self.assertEqual([popup.close_target.target_id], actions.tapped)
+        self.assertEqual(2, actions.observation_count)
+        self.assertEqual([], actions.pressed)
+
+    def test_douyin_detail_viewpager_without_bottom_bar_recovers_before_task_navigation(self):
+        spec = douyin_spec()
+        actions = StubActions(
+            [
+                {spec.navigation.home_marker.target_id},
+                {spec.navigation.home_marker.target_id, spec.navigation.home_tab.target_id},
+            ],
+            packages=[spec.identity.package_name] * 2,
+            activities=["SplashActivity"] * 2,
+        )
+
+        self.assertTrue(NavigationController(spec).go_home(_context(actions)))
+
+        self.assertEqual([SystemKey.BACK], actions.pressed)
+        self.assertEqual([], actions.tapped)
+
+    def test_douyin_task_page_matches_webview_descriptions_without_ocr(self):
+        spec = douyin_spec()
+        locator = HybridLocator(DeterministicRandom())
+        for description in (
+            "金币收益",
+            "现金收益",
+            "今日签到立即领10金币，做任务最高领35921金币",
+        ):
+            with self.subTest(description=description):
+                observation = Observation(
+                    "device-1",
+                    ActivityInfo(spec.identity.package_name, "SplashActivity"),
+                    ui_nodes=(UiNode(
+                        "task-label",
+                        None,
+                        description=description,
+                        bounds=Rect(0.1, 0.18, 0.7, 0.25),
+                    ),),
+                )
+
+                self.assertTrue(locator.resolve(spec.navigation.task_marker, observation).found)
+
+    def test_douyin_wallet_entry_recognizes_daily_signin_task_description(self):
+        spec = douyin_spec()
+        stage = next(item for item in spec.check_in.stages if item.stage_id == "打开钱包签到页")
+        observation = Observation(
+            "device-1",
+            ActivityInfo(spec.identity.package_name, "SplashActivity"),
+            ui_nodes=(UiNode(
+                "daily-signin-task", None,
+                description="今日签到立即领10金币，做任务最高领35921金币",
+                bounds=Rect(0.15, 0.68, 0.68, 0.73),
+            ),),
+        )
+
+        locator = HybridLocator(DeterministicRandom())
+        self.assertTrue(locator.resolve(stage.state_markers[0], observation).found)
+        self.assertFalse(stage.commit_action)
+
+    def test_kuaishou_cash_invite_overlay_is_dismissed_before_accepting_home(self):
+        spec = kuaishou_spec()
+        popup = next(
+            item for item in spec.navigation.home_intercepts
+            if item.marker is not None and item.marker.target_id == "快手限时邀请现金弹窗"
+        )
+        home = {item.target_id for item in spec.navigation.home_page.markers}
+        actions = StubActions([home | {popup.marker.target_id, popup.close_target.target_id}, home])
+
+        self.assertTrue(NavigationController(spec).go_home(_context(actions)))
+        self.assertEqual([popup.close_target.target_id], actions.tapped)
+
+        observation = Observation(
+            "device-1",
+            ActivityInfo(spec.identity.package_name, "HomeActivity"),
+            ui_nodes=(UiNode(
+                "invite-title", None, text="限时邀1位好友立得现金",
+                bounds=Rect(0.2, 0.39, 0.8, 0.43),
+            ),),
+        )
+        locator = HybridLocator(DeterministicRandom())
+        self.assertTrue(locator.resolve(popup.marker, observation).found)
+        close = locator.resolve(popup.close_target, observation)
+        self.assertEqual(Point(0.91, 0.268), close.target.point)
+
+    def test_video_dismisses_late_update_instead_of_counting_background_feed(self):
+        spec = douyin_spec()
+        popup = spec.navigation.home_intercepts[0]
+        home = {item.target_id for item in spec.navigation.home_page.markers}
+        actions = StubActions(
+            [
+                home,
+                {spec.video.feed_marker.target_id, popup.marker.target_id, popup.close_target.target_id},
+                {spec.video.feed_marker.target_id},
+            ],
+            packages=[spec.identity.package_name] * 3,
+            activities=["SplashActivity"] * 3,
+        )
+        context = _context(actions)
+        base_option = context.option
+        context.option = lambda key, default: (
+            2 if key in {"content_count_min", "content_count_max"} else base_option(key, default)
+        )
+
+        outcome = VideoContentTask(spec.identity, spec.video, NavigationController(spec)).run(context)
+
+        self.assertEqual(1, outcome.outputs["viewed"])
+        self.assertEqual([popup.close_target.target_id], actions.tapped)
+        self.assertEqual(3, actions.observation_count)
 
     def test_bottom_bar_without_home_tab_is_recovered_with_back(self):
         actions = StubActions(
@@ -369,6 +542,8 @@ class NavigationEfficiencyTest(unittest.TestCase):
             ),
             tap_target=Mock(return_value=True),
             tap_first=Mock(return_value=None),
+            resolve_in=Mock(return_value=ResolveResult(ResolveStatus.NOT_FOUND)),
+            needs_screenshot=lambda targets: False,
         )
         context = _context(actions)
         navigation = NavigationController(spec)
@@ -379,7 +554,7 @@ class NavigationEfficiencyTest(unittest.TestCase):
         go_home.assert_called_once_with(context, select_tab=False)
         actions.tap_target.assert_called_once_with(spec.navigation.task_entry, timeout=2.0)
 
-    def test_device_page_wait_overrides_app_navigation_default(self):
+    def test_ready_task_page_does_not_pay_fixed_device_page_wait(self):
         spec = baidu_lite_spec()
         observation = Observation(
             "device-1",
@@ -394,6 +569,8 @@ class NavigationEfficiencyTest(unittest.TestCase):
             ),
             tap_target=Mock(return_value=True),
             tap_first=Mock(return_value=None),
+            resolve_in=Mock(return_value=ResolveResult(ResolveStatus.NOT_FOUND)),
+            needs_screenshot=lambda targets: False,
         )
         context = _context(actions)
         context.option = lambda key, default: 5.0 if key == "page_wait_seconds" else default
@@ -401,7 +578,7 @@ class NavigationEfficiencyTest(unittest.TestCase):
         with patch.object(NavigationController, "go_home", return_value=True):
             self.assertTrue(NavigationController(spec).go_task_page(context))
 
-        self.assertEqual([5.0], context.timing.waits)
+        self.assertEqual([], context.timing.waits)
 
     def test_task_page_rechecks_immediately_after_unknown_overlay_back(self):
         spec = baidu_lite_spec()
@@ -417,6 +594,7 @@ class NavigationEfficiencyTest(unittest.TestCase):
             activities=["MainActivity"] * 4,
         )
         context = _context(actions)
+        context.option = lambda key, default: 0.0 if key == "page_ready_timeout_seconds" else default
 
         with patch.object(NavigationController, "go_home", return_value=True):
             self.assertTrue(NavigationController(spec).go_task_page(context))
@@ -443,6 +621,7 @@ class NavigationEfficiencyTest(unittest.TestCase):
             activities=["MainActivity"] * 5,
         )
         context = _context(actions)
+        context.option = lambda key, default: 0.0 if key == "page_ready_timeout_seconds" else default
 
         with patch.object(NavigationController, "go_home", return_value=True) as go_home:
             self.assertTrue(NavigationController(spec).go_task_page(context))
@@ -499,8 +678,10 @@ class NavigationEfficiencyTest(unittest.TestCase):
             activities=["MainActivity"] * observation_count,
         )
 
+        context = _context(actions)
+        context.option = lambda key, default: 0.0 if key == "page_ready_timeout_seconds" else default
         with patch.object(NavigationController, "go_home", return_value=True):
-            self.assertFalse(NavigationController(spec).go_task_page(_context(actions)))
+            self.assertFalse(NavigationController(spec).go_task_page(context))
 
         self.assertEqual(
             [SystemKey.BACK] * spec.navigation.task_recovery_back_attempts,
@@ -540,12 +721,7 @@ class NavigationEfficiencyTest(unittest.TestCase):
         actions = SimpleNamespace(
             observe_for=Mock(return_value=None),
             needs_screenshot=Mock(return_value=False),
-            match_page=Mock(
-                side_effect=(
-                    SimpleNamespace(matched=False),
-                    SimpleNamespace(matched=True),
-                )
-            ),
+            wait_until=Mock(side_effect=(None, object())),
             tap_target=Mock(return_value=True),
         )
         context = _context(actions)
@@ -553,10 +729,11 @@ class NavigationEfficiencyTest(unittest.TestCase):
         with patch.object(NavigationController, "go_home", return_value=True):
             self.assertTrue(navigation.go_home(context, select_tab=True))
 
-        actions.tap_target.assert_called_once_with(
-            plugin.spec.navigation.home_tab,
-            timeout=2.0,
-        )
+        actions.tap_target.assert_called_once()
+        visible_tab = actions.tap_target.call_args.args[0]
+        self.assertEqual(plugin.spec.navigation.home_tab.target_id, visible_tab.target_id)
+        self.assertTrue(all(locator.kind is not LocatorKind.COORDINATE for locator in visible_tab.locators))
+        self.assertEqual(2.0, actions.tap_target.call_args.kwargs['timeout'])
 
     def test_home_relaunches_once_when_foreground_left_app(self):
         actions = StubActions(

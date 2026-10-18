@@ -178,6 +178,13 @@ class ObservationRequest:
     include_screenshot: bool = False
     screenshot_max_size: int | None = None
     ui_tree_source: UiTreeSource = UiTreeSource.AUTO
+    timeout_seconds: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.timeout_seconds is not None and (
+            not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0
+        ):
+            raise ValueError("观察读取超时必须是正的有限秒数")
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,6 +209,7 @@ class ObservationResult:
     observation: Observation | None = None
     message: str = ""
     retryable: bool = False
+    metadata: Mapping[str, Any] = field(default_factory=dict)
 
     @property
     def succeeded(self) -> bool:

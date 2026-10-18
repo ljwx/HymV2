@@ -37,6 +37,9 @@ class NavigationSpec:
     transient_activity_patterns: tuple[str, ...] = ()
     home_page: PageSpec | None = None
     task_page: PageSpec | None = None
+    task_intercepts: tuple[PopupDismissSpec, ...] = ()
+    task_preserve: tuple[TargetSpec, ...] = ()
+    task_ready: tuple[TargetSpec, ...] = ()
 
     def __post_init__(self) -> None:
         if (self.task_entry is None) != (self.task_marker is None):
@@ -56,6 +59,8 @@ class CheckInStageSpec:
     state_markers: tuple[TargetSpec, ...] = ()
     commit_action: bool = True
     wait_seconds: float | None = None
+    reopen_for_confirmation: bool = False
+    ad_after_action: bool = False
 
     def __post_init__(self) -> None:
         if not self.stage_id:
@@ -64,6 +69,8 @@ class CheckInStageSpec:
             raise ValueError(f"签到阶段 {self.stage_id} 至少需要一个动作目标")
         if self.wait_seconds is not None and self.wait_seconds < 0:
             raise ValueError(f"签到阶段 {self.stage_id} 等待时间不能小于零")
+        if self.reopen_for_confirmation and self.commit_action:
+            raise ValueError("结果复核只能重新打开非提交阶段")
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +87,10 @@ class CheckInSpec:
     pre_ad_attempts: int = 0
     max_transitions: int = 4
     passive_confirmation_observations: int = 2
+    not_done_targets: tuple[TargetSpec, ...] = ()
+    revalidate_cached: bool = False
+    state_timeout_seconds: float = 12.0
+    retry_pending_once_if_not_done: bool = False
 
     def __post_init__(self) -> None:
         if not self.stages:
@@ -88,6 +99,10 @@ class CheckInSpec:
             raise ValueError("签到流程至少需要一个成功信号")
         if self.max_transitions < 1:
             raise ValueError("签到最大状态转换次数必须大于零")
+        if self.state_timeout_seconds < 0:
+            raise ValueError("签到状态等待时间不能小于零")
+        if self.retry_pending_once_if_not_done and not self.not_done_targets:
+            raise ValueError("待确认签到补交必须声明明确未签到证据")
         if self.passive_confirmation_observations < 2:
             raise ValueError("被动签到证据至少需要连续观察两次")
         if self.passive_confirmation_observations > self.max_transitions + 1:
@@ -291,6 +306,8 @@ class VideoContentSpec:
     normal_markers: tuple[TargetSpec, ...]
     long_markers: tuple[TargetSpec, ...]
     interaction: InteractionSpec
+    # 标题、文案等内容身份；只能声明稳定业务文本，不能用播放进度/点赞数。
+    item_identity_targets: tuple[TargetSpec, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

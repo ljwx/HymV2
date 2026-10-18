@@ -9,8 +9,10 @@ from hym.core.events import EventLevel
 from hym.core.models import AppIdentity, Observation, SystemKey, WorkflowStatus
 from hym.core.targets import ResolveResult, TargetSpec
 from hym.runtime.context import AppContext
+from hym.runtime.reward_policy import content_budget
 from hym.runtime.navigation import NavigationController
 from hym.runtime.workflow import StepOutcome
+from hym.runtime.video_progress import VideoAdvanceGuard
 
 
 class VideoContentKind(str, Enum):
@@ -75,12 +77,15 @@ class VideoContentClassifier:
                 if context.actions.needs_screenshot((target,))
             )
             if visual_ad_targets:
-                visual_ad = context.actions.resolve_many(
-                    visual_ad_targets,
-                    include_screenshot=True,
-                    # 结构定位已使用上一份观察完成，这里只补视觉证据。
-                    include_ui_tree=False,
-                    screenshot_max_size=int(context.option("video_ocr_max_size", 960)),
+                visual_ad = (
+                    self._resolve_first_in(context, visual_ad_targets, observation)
+                    if observation.screenshot is not None else context.actions.resolve_many(
+                        visual_ad_targets,
+                        include_screenshot=True,
+                        # 结构定位已使用上一份观察完成，这里只补视觉证据。
+                        include_ui_tree=False,
+                        screenshot_max_size=int(context.option("video_ocr_max_size", 960)),
+                    )
                 )
                 if visual_ad is not None:
                     classified = visual_ad
@@ -217,6 +222,7 @@ class VideoContentTask:
     watch_planner: VideoWatchPlanner = field(default_factory=VideoWatchPlanner)
 
     def run(self, context: AppContext) -> StepOutcome:
+        budget = content_budget(context)
         if not self.navigation.go_home(context, select_tab=True):
             return StepOutcome.failure("无法进入视频首页")
         progress = context.step_progress("浏览内容")
@@ -241,7 +247,10 @@ class VideoContentTask:
             0.0,
             min(1.0, float(context.option("auto_advance_probability", 0.0))),
         )
+        advance_guard = VideoAdvanceGuard(self.spec)
         for index in range(next_index, count + 1):
+            if not budget.allows():
+                break
             item_started = context.timing.clock.now()
             # 部分短剧会在当前剧集结束后自动续播。首段仍主动翻页，后续按应用配置
             # 留在播放器等待续播；若尚未播完，相当于延长当前剧集观看时间。
@@ -251,7 +260,12 @@ class VideoContentTask:
                 and context.random.random() < auto_advance_probability
             )
             if not wait_for_auto_advance:
-                context.actions.swipe_up()
+                if not context.actions.swipe_up():
+                    context.emit(
+                        "content.swipe.failed", "滑动指令失败", "滑动未执行成功，本次不计入浏览数量",
+                        level=EventLevel.WARNING, workflow_id="daily", step_id="浏览内容", status="failed",
+                    )
+                    continue
             context.timing.clock.sleep(
                 context.sample_seconds("content_classify_delay", 0.25, 0.6)
             )
@@ -284,14 +298,60 @@ class VideoContentTask:
                 )
                 self.navigation.recover_home(context)
                 continue
-            if observation is None or not context.actions.resolve_in(
+            feed_found = observation is not None and context.actions.resolve_in(
                 self.spec.feed_marker,
                 observation,
-            ).found:
-                if observation is not None:
+            ).found
+            if not feed_found and observation is not None and context.actions.needs_screenshot((self.spec.feed_marker,)):
+                # 慢设备的原生树可能降级为空；只在内容标记缺失时补截图，并复用这一份观察。
+                observation = context.actions.with_screenshot(observation)
+                feed_found = observation is not None and context.actions.resolve_in(
+                    self.spec.feed_marker, observation,
+                ).found
+            if observation is not None:
+                if (
+                    observation.screenshot is None
+                    and context.actions.needs_screenshot(self.spec.item_identity_targets)
+                    and advance_guard.identity(context, observation) is None
+                ):
+                    # 原生文本不可读时才补一次局部 OCR 所需截图，弹窗和分类继续复用。
+                    observation = context.actions.with_screenshot(observation)
+                    feed_found = observation is not None and context.actions.resolve_in(
+                        self.spec.feed_marker, observation,
+                    ).found
+            if observation is not None:
+                # 弹窗下可能仍有视频容器；先用同一次观察排除已知遮挡。
+                # 视频流正常时只处理有明确弹窗标记的分支。
+                target_id = self.navigation.dismiss_popup_in(
+                    context,
+                    tuple(
+                        popup
+                        for popup in self.navigation.spec.navigation.home_intercepts
+                        if popup.marker is not None or not feed_found
+                    ),
+                    observation,
+                )
+                if target_id is not None:
+                    self.navigation.emit_popup_dismissed(context, target_id)
+                    context.timing.operation_delay()
+                    unrecognized_streak = 0
+                    continue
+            if not feed_found and observation is not None:
+                # 换片后控件可能晚于画面出现；只在首次未命中时按状态等待。
+                fresh = context.actions.wait_until(
+                    (self.spec.feed_marker,),
+                    lambda current: current if (
+                        current.activity.package_name == self.app.package_name
+                        and context.actions.resolve_in(self.spec.feed_marker, current).found
+                    ) else None,
+                    timeout=max(0.0, float(context.option("video_content_ready_timeout_seconds", 3.0))),
+                )
+                if fresh is not None:
+                    observation = fresh
+                    feed_found = True
                     target_id = self.navigation.dismiss_popup_in(
                         context,
-                        self.navigation.spec.navigation.home_intercepts,
+                        tuple(p for p in self.navigation.spec.navigation.home_intercepts if p.marker is not None),
                         observation,
                     )
                     if target_id is not None:
@@ -299,6 +359,7 @@ class VideoContentTask:
                         context.timing.operation_delay()
                         unrecognized_streak = 0
                         continue
+            if not feed_found:
                 unrecognized_streak += 1
                 context.emit(
                     "content.item.skipped",
@@ -315,7 +376,25 @@ class VideoContentTask:
                     unrecognized_streak = 0
                 continue
 
+            task_marker = self.navigation.spec.navigation.task_marker
+            if task_marker is not None and context.actions.resolve_in(task_marker, observation).found:
+                context.emit(
+                    "content.page.task_overlay",
+                    "内容页仍在任务页",
+                    f"第 {index} 个内容仍停在任务页，先返回视频首页",
+                    level=EventLevel.WARNING,
+                    workflow_id="daily",
+                    step_id="浏览内容",
+                    status="recovering",
+                    data={"index": index},
+                )
+                self.navigation.go_home(context, select_tab=True)
+                continue
+
             unrecognized_streak = 0
+            observation = advance_guard.accept(context, observation, swiped=not wait_for_auto_advance)
+            if observation is None:
+                continue
             classification = self.classifier.classify(context, self.spec, observation)
             watch_plan = self.watch_planner.plan(context, classification=classification)
             target_duration = context.sample_seconds(
@@ -344,6 +423,8 @@ class VideoContentTask:
                 minimum_after_classification,
             )
             if remaining > 0:
+                if not budget.allows(remaining):
+                    break
                 context.timing.clock.sleep(remaining)
             duration = max(
                 0.0,
@@ -387,11 +468,10 @@ class VideoContentTask:
                 {"requested": count},
             )
         context.clear_step_progress("浏览内容")
-        return StepOutcome.success(
-            "视频浏览完成",
-            requested=count,
-            viewed=viewed,
-            normal=normal_count,
+        return StepOutcome(
+            WorkflowStatus.SUCCESS if viewed >= count else WorkflowStatus.PARTIAL,
+            "视频浏览完成" if viewed >= count else "部分视频未能完成浏览",
+            {"requested": count, "viewed": viewed, "normal": normal_count},
         )
 
     @staticmethod

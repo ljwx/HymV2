@@ -1,15 +1,20 @@
 from __future__ import annotations
 
+from hym.runtime.navigation_budget import navigation_operation
+
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
+from datetime import timedelta
 
 from hym.apps.specs import AppSpec, PopupDismissSpec
 from hym.core.events import EventLevel
-from hym.core.models import Observation, SystemKey, UiTreeSource
-from hym.core.pages import PageMatchResult, PageSpec
-from hym.core.targets import LocatorKind, LocatorSpec, TargetSpec
+from hym.core.navigation import NavigationResult, NavigationStatus
+from hym.core.models import Observation, Rect, SystemKey, UiTreeSource
+from hym.core.pages import PageMatchResult, PageMatchStatus, PageSpec
+from hym.core.targets import LocatorKind, LocatorSpec, ResolvedTarget, TargetSpec
 from hym.runtime.context import AppContext
+from hym.runtime.task_navigation import record_navigation
 
 
 _INSTALLED_APPS_PERMISSION = TargetSpec(
@@ -51,6 +56,34 @@ _SYSTEM_PERMISSION_PACKAGES = frozenset(
         "com.huawei.systemmanager",
     )
 )
+_DIALOG_CLOSE = TargetSpec(
+    "通用弹窗关闭",
+    (
+        LocatorSpec("关闭弹窗描述", LocatorKind.UI_DESC, "关闭弹窗"),
+        LocatorSpec("关闭弹窗文本", LocatorKind.UI_TEXT, "关闭弹窗"),
+        LocatorSpec(
+            "弹窗关闭ID", LocatorKind.UI_REGEX,
+            r"(?:dialog|popup)[\w_]*close|close[\w_]*(?:dialog|popup)",
+            region=Rect(0.05, 0.10, 0.98, 0.95),
+        ),
+    ),
+)
+_LAUNCHER_PACKAGES = frozenset((
+    "com.huawei.android.launcher", "com.android.launcher", "com.android.launcher3",
+    "com.google.android.apps.nexuslauncher",
+))
+_SHORTCUT_PROMPT = PopupDismissSpec(
+    marker=TargetSpec("添加主屏幕提示", (
+        LocatorSpec("添加主屏幕文字", LocatorKind.UI_REGEX, r"添加到主屏幕|添加至主屏幕|创建快捷方式"),
+        LocatorSpec("添加主屏幕OCR", LocatorKind.OCR_TEXT, r"添加到主屏幕|添加至主屏幕|创建快捷方式",
+                    region=Rect(.02, .25, .98, .95), min_confidence=.4, options={"mode": "regex"}),
+    )),
+    close_target=TargetSpec("取消添加主屏幕", (
+        LocatorSpec("取消添加文字", LocatorKind.UI_TEXT, "取消"),
+        LocatorSpec("取消添加OCR", LocatorKind.OCR_TEXT, "取消", region=Rect(.02, .5, .65, 1),
+                    min_confidence=.4, options={"mode": "exact"}),
+    )),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,15 +91,24 @@ class NavigationController:
     """根据 App 导航规格完成页面进入和有限恢复。"""
 
     spec: AppSpec
+    task_popup_limit: int | None = field(default=None, kw_only=True)
+
+    def with_task_popups(self, popups, limit):
+        navigation = self.spec.navigation
+        additional = tuple(popup for popup in popups if popup not in navigation.task_intercepts)
+        return replace(self, spec=replace(self.spec, navigation=replace(
+            navigation, task_intercepts=(*navigation.task_intercepts, *additional),
+        )), task_popup_limit=limit)
 
     def dismiss_launch(self, context: AppContext) -> int:
         navigation = self.spec.navigation
+        launch_intercepts = (_SHORTCUT_PROMPT, *navigation.launch_intercepts)
         targets = [
             *navigation.launch_dismiss,
             _INSTALLED_APPS_PERMISSION,
             _OPTIONAL_PERMISSION_DENY,
         ]
-        for popup in navigation.launch_intercepts:
+        for popup in launch_intercepts:
             targets.append(popup.close_target)
             if popup.marker is not None:
                 targets.append(popup.marker)
@@ -91,7 +133,7 @@ class NavigationController:
             if target_id is None:
                 target_id = self.dismiss_popup_in(
                     context,
-                    navigation.launch_intercepts,
+                    launch_intercepts,
                     observation,
                 )
             if target_id is None:
@@ -104,18 +146,24 @@ class NavigationController:
             context.timing.operation_delay()
         return closed
 
+    @navigation_operation
     def go_home(self, context: AppContext, *, select_tab: bool = False) -> bool:
         navigation = self.spec.navigation
+        home_intercepts = (_SHORTCUT_PROMPT, *navigation.home_intercepts)
         home_page = navigation.home_page or PageSpec(
             f"{self.spec.identity.app_id}.home",
             self.spec.identity.package_name,
             (navigation.home_marker,),
         )
         home_targets = [navigation.home_marker, navigation.home_tab]
-        for popup in navigation.home_intercepts:
+        for popup in home_intercepts:
             home_targets.append(popup.close_target)
             if popup.marker is not None:
                 home_targets.append(popup.marker)
+        canvas_markers = tuple(
+            popup.marker for popup in navigation.home_intercepts if popup.marker is not None
+        )
+        next_visual = context.timing.clock.now()
 
         relaunched = False
         hard_restarted = False
@@ -143,6 +191,30 @@ class NavigationController:
                 permission_id = self.dismiss_optional_permission(context, observation)
                 if permission_id is not None:
                     self.emit_popup_dismissed(context, permission_id)
+                    context.timing.operation_delay()
+                    continue
+                if observation.activity.package_name in _LAUNCHER_PACKAGES and observation.screenshot is None:
+                    observation = context.actions.with_screenshot(observation) or observation
+                closed = self.dismiss_popup_in(
+                    context, tuple(p for p in home_intercepts if p.marker is not None), observation,
+                )
+                if (closed is None and observation.screenshot is None
+                        and not self._foreground_left_app(observation)
+                        and canvas_markers and context.actions.needs_screenshot(canvas_markers)
+                        and context.timing.clock.now() >= next_visual):
+                    # 首页标记可能只有原生定位；它不能决定已声明画布遮挡是否需要补图。
+                    visual = context.actions.with_screenshot(observation)
+                    next_visual = context.timing.clock.now() + timedelta(seconds=3)
+                    if visual is not None:
+                        observation = visual
+                        page_result = context.actions.match_page(
+                            home_page, observation=visual, visual_fallback=False,
+                        )
+                        closed = self.dismiss_popup_in(
+                            context, tuple(p for p in home_intercepts if p.marker is not None), observation,
+                        )
+                if closed is not None:
+                    self.emit_popup_dismissed(context, closed)
                     context.timing.operation_delay()
                     continue
             if self._foreground_left_app(observation):
@@ -204,6 +276,25 @@ class NavigationController:
                 unexpected_activity = ""
                 unexpected_activity_count = 0
 
+            if (
+                not page_result.matched and observation is not None
+                and context.actions.needs_screenshot(home_page.markers)
+            ):
+                # 原生树降级时仍须识别首页；只补截图，不再重复读取失败的树。
+                visual = context.actions.with_screenshot(observation)
+                if visual is not None:
+                    page_result = context.actions.match_page(
+                        home_page, observation=visual, visual_fallback=False,
+                    )
+                    observation = page_result.observation
+                    closed = self.dismiss_popup_in(
+                        context, tuple(p for p in home_intercepts if p.marker is not None), observation,
+                    )
+                    if closed is not None:
+                        self.emit_popup_dismissed(context, closed)
+                        context.timing.operation_delay()
+                        continue
+
             if page_result.matched and observation is not None:
                 # 某些 App 重复点击已选中的首页会切换展示模式。
                 if not select_tab or not navigation.reselect_home_tab:
@@ -221,7 +312,7 @@ class NavigationController:
             if observation is not None:
                 target_id = self.dismiss_popup_in(
                     context,
-                    navigation.home_intercepts,
+                    home_intercepts,
                     observation,
                 )
                 if target_id is not None:
@@ -230,8 +321,13 @@ class NavigationController:
                     continue
                 # 任务页常与首页共用 Activity，先点底栏，避免连续返回。
                 if not home_tab_attempted:
-                    tab_result = context.actions.resolve_in(navigation.home_tab, observation)
-                    if tab_result.found and tab_result.target is not None:
+                    # 独立任务页未必有底栏；固定坐标不能证明这里存在首页标签。
+                    tab_locators = tuple(locator for locator in navigation.home_tab.locators
+                                         if locator.kind is not LocatorKind.COORDINATE)
+                    tab_result = context.actions.resolve_in(
+                        replace(navigation.home_tab, locators=tab_locators), observation,
+                    ) if tab_locators else None
+                    if tab_result is not None and tab_result.found and tab_result.target is not None:
                         if context.actions.tap_resolved(tab_result.target):
                             home_tab_attempted = True
                             context.wait_for_page()
@@ -241,9 +337,33 @@ class NavigationController:
         return False
 
     def go_task_page(self, context: AppContext) -> bool:
+        return bool(self.navigate_task_page(context))
+
+    def navigate_task_page(self, context: AppContext) -> NavigationResult:
+        """保留布尔入口兼容 App 包装；详细结果使用同一条恢复链。"""
+        result = self._navigate_task_page(context)
+        if isinstance(result, NavigationResult):
+            return result
+        return context.step_progress("navigation.task")["last_result"]
+
+    @navigation_operation
+    def _navigate_task_page(self, context: AppContext) -> NavigationResult:
+        progress = context.step_progress("navigation.task")
+        retry_after = float(progress.get("retry_after", 0))
+        started = context.timing.clock.now().timestamp()
+        result = self._go_task_page(context, retry_after=retry_after)
+        if result.reached:
+            progress.pop("retry_after", None)
+        elif started >= retry_after:
+            # 一个步骤已耗尽恢复链，紧接着的余额、广告等步骤不重复消耗相同预算。
+            cooldown = max(0.0, float(context.option("task_navigation_retry_cooldown_seconds", 45.0)))
+            progress["retry_after"] = context.timing.clock.now().timestamp() + cooldown
+        return record_navigation(context, result)
+
+    def _go_task_page(self, context: AppContext, *, retry_after: float) -> NavigationResult:
         navigation = self.spec.navigation
         if navigation.task_entry is None or navigation.task_marker is None:
-            return False
+            return NavigationResult(NavigationStatus.UNSUPPORTED, "当前应用未配置任务页入口或标记")
         home_page = navigation.home_page or PageSpec(
             f"{self.spec.identity.app_id}.home",
             self.spec.identity.package_name,
@@ -254,22 +374,40 @@ class NavigationController:
             self.spec.identity.package_name,
             (navigation.task_marker,),
         )
-        current_result = context.actions.match_page(task_page, visual_fallback=False)
-        if current_result.matched:
-            return self._dismiss_then_match_task_page(
+        current_result = context.actions.match_page(task_page)
+        expected_layer = current_result.observation is not None and self.find_preserved_layer(
+            context, navigation.task_preserve, current_result.observation,
+        ) is not None
+        if current_result.matched or expected_layer:
+            return self._task_page_result(self._dismiss_then_match_task_page(
                 context,
                 task_page,
                 page_result=current_result,
-            ).matched
+            ))
+        remaining = retry_after - context.timing.clock.now().timestamp()
+        if remaining > 0:
+            context.emit(
+                "navigation.task_entry.deferred", "暂缓重复任务页恢复",
+                f"{self.spec.display_name}任务页恢复刚刚失败，暂缓重复入口操作",
+                level=EventLevel.WARNING, workflow_id="daily", status="failed",
+                data={"page_id": task_page.page_id, "retry_after_seconds": round(remaining, 1)},
+            )
+            return NavigationResult(NavigationStatus.COOLDOWN, "任务页恢复冷却中，继续其他任务")
+        if (current_result.observation is not None
+                and current_result.observation.activity.package_name in _LAUNCHER_PACKAGES):
+            recovered = self._dismiss_then_match_task_page(context, task_page, page_result=current_result)
+            if recovered.matched:
+                return self._task_page_result(recovered)
 
         back_attempts = 0
         source_stalls = 0
+        page_result = current_result
         for entry_attempt in range(1, navigation.task_entry_attempts + 1):
             if not self.go_home(
                 context,
                 select_tab=navigation.select_home_tab_before_task,
             ):
-                return False
+                return NavigationResult(NavigationStatus.EXHAUSTED, "无法恢复任务页来源页")
             if entry_attempt > 1:
                 context.emit(
                     "navigation.task_entry.retrying",
@@ -281,12 +419,24 @@ class NavigationController:
                 )
             if not context.actions.tap_target(navigation.task_entry, timeout=2.0):
                 continue
-            context.wait_for_page(navigation.page_wait_seconds)
+            # 入口点击后直接等目标内容，快页面不支付固定等待成本。
             page_result = self._dismiss_then_match_task_page(context, task_page)
             if page_result.matched:
-                return True
+                return self._task_page_result(page_result)
             if page_result.observation is None:
                 continue
+
+            if context.actions.match_page(
+                task_page, observation=page_result.observation, visual_fallback=False,
+            ).matched:
+                # 已到任务页但内容加载超时，返回重进只会重新开始加载。
+                context.emit(
+                    "navigation.task_page.not_ready", "任务页加载超时",
+                    f"{self.spec.display_name}任务页已到达，内容尚未就绪",
+                    level=EventLevel.WARNING, workflow_id="daily", status="failed",
+                    data={"page_id": task_page.page_id, "reason": page_result.message},
+                )
+                return NavigationResult(NavigationStatus.NOT_READY, page_result.message)
 
             source_matched = context.actions.match_page(
                 home_page,
@@ -330,9 +480,13 @@ class NavigationController:
                             "back_attempts": back_attempts,
                         },
                     )
-                    return True
+                    return self._task_page_result(page_result)
                 if page_result.observation is None:
                     break
+                if context.actions.match_page(
+                    task_page, observation=page_result.observation, visual_fallback=False,
+                ).matched:
+                    return NavigationResult(NavigationStatus.NOT_READY, page_result.message)
                 if self._foreground_left_app(page_result.observation):
                     break
                 if context.actions.match_page(
@@ -343,8 +497,22 @@ class NavigationController:
                     break
             else:
                 # 未知页面连续返回仍未恢复，不再叠加 go_home 的返回链。
-                return False
-        return False
+                return self._task_page_result(page_result)
+        return self._task_page_result(page_result)
+
+    @staticmethod
+    def _task_page_result(result: PageMatchResult) -> NavigationResult:
+        if result.matched:
+            status = NavigationStatus.REACHED
+        elif result.observation is None:
+            status = NavigationStatus.OBSERVATION_FAILED
+        elif result.status is PageMatchStatus.OBSTRUCTED:
+            status = NavigationStatus.OBSTRUCTED
+        elif result.status is PageMatchStatus.NOT_READY:
+            status = NavigationStatus.NOT_READY
+        else:
+            status = NavigationStatus.EXHAUSTED
+        return NavigationResult(status, result.message)
 
     def _dismiss_then_match_task_page(
         self,
@@ -353,43 +521,137 @@ class NavigationController:
         *,
         page_result: PageMatchResult | None = None,
     ) -> PageMatchResult:
-        """识别任务页并处理已知遮挡；发生动作后始终重新观察。"""
+        """保留业务弹层，清理干扰；等待加载，且只接受最后一次观察。"""
 
-        dismiss_targets = self.spec.navigation.task_dismiss
-        if page_result is None:
-            page_result = context.actions.match_page(
-                task_page,
-                extra_targets=dismiss_targets,
+        navigation = self.spec.navigation
+        preserved_ids = {target.target_id for target in navigation.task_preserve}
+        popups = (_SHORTCUT_PROMPT, *navigation.task_intercepts) + tuple(
+            popup for popup in navigation.home_intercepts
+            if popup.marker is not None and popup.marker.target_id not in preserved_ids
+        )
+        # 首页要关闭、任务页要保留的同一业务层不能自动继承为任务页干扰。
+        # task_intercepts 仍是显式干扰声明，优先级不变。
+        canvas_markers = tuple(
+            popup.marker for popup in popups
+            if popup.marker is not None
+        )
+        targets = (
+            *navigation.task_dismiss, *navigation.task_preserve, *navigation.task_ready, _DIALOG_CLOSE,
+            *(target for popup in popups for target in (popup.marker, popup.close_target) if target),
+        )
+        deadline = context.timing.clock.now() + timedelta(
+            seconds=max(0.0, float(context.option("page_ready_timeout_seconds", 12.0)))
+        )
+        dismissals = 0
+        limit = max(1, int(context.option("task_popup_limit", self.task_popup_limit or 5)))
+        next_visual = context.timing.clock.now()
+        while True:
+            if page_result is None:
+                page_result = context.actions.match_page(task_page, extra_targets=targets)
+            observation = page_result.observation
+            if observation is not None:
+                if observation.activity.package_name in _LAUNCHER_PACKAGES and observation.screenshot is None:
+                    observation = context.actions.with_screenshot(observation) or observation
+                # 明确的干扰优先处理，不能被背后的签到按钮掩盖。
+                close = self.find_popup_close_in(context, popups, observation)
+                if (close is None and observation.screenshot is None
+                        and not self._foreground_left_app(observation)
+                        and canvas_markers and context.actions.needs_screenshot(canvas_markers)
+                        and context.timing.clock.now() >= next_visual):
+                    # 原生树可能只有遮罩后的任务内容；声明了画布弹窗时验收前补图。
+                    visual = context.actions.with_screenshot(observation)
+                    next_visual = context.timing.clock.now() + timedelta(seconds=3)
+                    if visual is not None:
+                        observation = visual
+                        page_result = context.actions.match_page(
+                            task_page, observation=visual, visual_fallback=False,
+                        )
+                        close = self.find_popup_close_in(context, popups, observation)
+                preserved = self.find_preserved_layer(context, navigation.task_preserve, observation)
+                if close is None and preserved is not None and not self._foreground_left_app(observation):
+                    return PageMatchResult(
+                        task_page.page_id, PageMatchStatus.MATCHED, observation,
+                        matched_markers=(preserved,), message="已到达预期业务弹层",
+                    )
+                if close is None:
+                    for target in (*navigation.task_dismiss, _DIALOG_CLOSE):
+                        result = context.actions.resolve_in(target, observation)
+                        if result.found:
+                            close = result.target
+                            break
+                modal = any(
+                    node.visible is not False
+                    and re.search(r"(?:Dialog|PopupWindow|Modal)(?:$|[.$])", node.class_name or "")
+                    for node in observation.ui_nodes
+                )
+                if close is not None or modal:
+                    if dismissals >= limit:
+                        return PageMatchResult(
+                            task_page.page_id, PageMatchStatus.OBSTRUCTED, observation,
+                            message="弹窗恢复次数已达上限，仍有遮挡",
+                        )
+                    if close is not None:
+                        if not context.actions.tap_resolved(close):
+                            return PageMatchResult(task_page.page_id, PageMatchStatus.OBSTRUCTED,
+                                                   observation, message="弹窗关闭动作失败")
+                        target_id = close.target_id
+                    else:
+                        context.actions.press(SystemKey.BACK)
+                        target_id = "未知模态弹窗返回关闭"
+                    self.emit_popup_dismissed(context, target_id)
+                    dismissals += 1
+                    context.timing.operation_delay()
+                    # 最后一次允许的关闭也要重新验收，不能返回动作前的页面结果。
+                    page_result = context.actions.match_page(task_page, extra_targets=targets)
+                    continue
+                # 点击入口后 Activity 切换可能暂时报告桌面；仍使用同一就绪预算，
+                # 立即返回会让上层 BACK 取消尚未完成的任务页加载。
+            ready = page_result.matched and (
+                not navigation.task_ready or observation is not None and any(
+                    context.actions.resolve_in(target, observation).found for target in navigation.task_ready
+                )
             )
-        observation = page_result.observation
-        target_id = None
-        if observation is not None and dismiss_targets:
-            target_id = self.tap_first_in(context, dismiss_targets, observation)
+            if ready:
+                return page_result
+            if (
+                observation is not None and observation.screenshot is None
+                and navigation.task_ready and context.actions.needs_screenshot(navigation.task_ready)
+                and context.timing.clock.now() >= next_visual
+            ):
+                visual = context.actions.with_screenshot(observation)
+                next_visual = context.timing.clock.now() + timedelta(seconds=3)
+                if visual is not None:
+                    page_result = context.actions.match_page(task_page, observation=visual, visual_fallback=False)
+                    continue
+            if context.timing.clock.now() >= deadline:
+                return PageMatchResult(
+                    task_page.page_id, PageMatchStatus.NOT_READY, observation,
+                    message="任务页内容尚未就绪",
+                )
+            context.timing.sleep(min(1.0, max(0.0, (deadline - context.timing.clock.now()).total_seconds())))
+            page_result = None
 
-        # 结构定位失败时才允许图片策略补一次。
-        if target_id is None and dismiss_targets:
-            target_id = context.actions.tap_first(dismiss_targets, timeout=0)
-        if target_id is None:
-            return page_result
-
-        self.emit_popup_dismissed(context, target_id)
-        context.timing.operation_delay()
-        return context.actions.match_page(task_page)
-
+    @navigation_operation
     def recover_home(self, context: AppContext) -> None:
         if self.go_home(context):
             return
         self.hard_restart_app(context)
         self.go_home(context, select_tab=True)
 
+    @navigation_operation
     def restart_app(self, context: AppContext) -> None:
         context.actions.press(SystemKey.HOME)
+        if budget := getattr(context, "navigation_budget", None):
+            budget.check()
         context.session.start_app(self.spec.identity)
         context.timing.wait(float(context.option("launch_wait_seconds", 6.0)))
 
+    @navigation_operation
     def hard_restart_app(self, context: AppContext) -> None:
         """只在返回链已确认无效时清理当前任务栈。"""
 
+        if budget := getattr(context, "navigation_budget", None):
+            budget.check()
         context.session.stop_app(self.spec.identity)
         context.timing.operation_delay()
         context.session.start_app(self.spec.identity)
@@ -416,15 +678,47 @@ class NavigationController:
         popups: Sequence[PopupDismissSpec],
         observation: Observation,
     ) -> str | None:
+        close = cls.find_popup_close_in(context, popups, observation)
+        if close is not None and context.actions.tap_resolved(close):
+            return close.target_id
+        return None
+
+    @staticmethod
+    def find_preserved_layer(
+        context: AppContext, targets: Sequence[TargetSpec], observation: Observation,
+    ) -> str | None:
+        nodes = {node.node_id: node for node in observation.ui_nodes}
+        modals = [node.node_id for node in observation.ui_nodes if node.visible is not False
+                  and re.search(r"(?:Dialog|PopupWindow|Modal)(?:$|[.$])", node.class_name or "")]
+        for target in targets:
+            result = context.actions.resolve_in(target, observation)
+            if not result.found or result.target is None:
+                continue
+            if modals:
+                # 背景签到按钮不能保护盖在它上面的未知原生弹窗。
+                node_id = result.target.metadata.get("node_id")
+                seen = set()
+                while node_id in nodes and node_id not in seen and node_id != modals[-1]:
+                    seen.add(node_id)
+                    node_id = nodes[node_id].parent_id
+                if node_id != modals[-1]:
+                    continue
+            return target.target_id
+        return None
+
+    @staticmethod
+    def find_popup_close_in(
+        context: AppContext, popups: Sequence[PopupDismissSpec], observation: Observation,
+    ) -> ResolvedTarget | None:
         for popup in popups:
             if popup.marker is not None and not context.actions.resolve_in(
                 popup.marker,
                 observation,
             ).found:
                 continue
-            target_id = cls.tap_first_in(context, (popup.close_target,), observation)
-            if target_id is not None:
-                return target_id
+            result = context.actions.resolve_in(popup.close_target, observation)
+            if result.found:
+                return result.target
         return None
 
     @classmethod

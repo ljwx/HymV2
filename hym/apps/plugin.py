@@ -10,6 +10,7 @@ from hym.core.models import WorkflowResult
 from hym.runtime.audio import AudioContentTask, DefaultAudioPlayback
 from hym.runtime.content import ContentTask
 from hym.runtime.context import AppContext
+from hym.runtime.flow_plan import apply_app_flow
 from hym.runtime.navigation import NavigationController
 from hym.runtime.news import NewsContentTask
 from hym.runtime.rewards import (
@@ -41,7 +42,8 @@ class ComposedAppPlugin:
         return self.spec.identity.app_id
 
     def build_workflow(self, context: AppContext) -> WorkflowDefinition:
-        return self.workflow.build(context)
+        plan = getattr(getattr(context, "settings", None), "flow_steps", None)
+        return apply_app_flow(self.workflow.build(context), plan)
 
     def run(self, context: AppContext) -> WorkflowResult:
         definition = self.build_workflow(context)
@@ -62,6 +64,7 @@ def create_daily_plugin(
     tasks: DailyTaskSet | None = None,
     extra_steps: ExtraStepFactory | None = None,
     cleanup_steps: ExtraStepFactory | None = None,
+    ready_steps: ExtraStepFactory | None = None,
 ) -> ComposedAppPlugin:
     """按需组合现有任务；特殊 App 可以替换单项任务或整个工作流。"""
 
@@ -83,6 +86,7 @@ def create_daily_plugin(
         tasks=tasks,
         extra_steps=extra_steps,
         cleanup_steps=cleanup_steps,
+        ready_steps=ready_steps,
     )
     return ComposedAppPlugin(spec, workflow)
 

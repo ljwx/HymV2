@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from hym.apps.specs import AppSpec
 from hym.core.control import TaskScope
-from hym.runtime.context import AppContext
+from hym.core.models import WorkflowStatus
+from hym.runtime.context import AppContext, DailyActionStatus
 from hym.runtime.navigation import NavigationController
+from hym.runtime.reward_policy import efficiency_enabled
 from hym.runtime.workflow import StepDefinition, StepOutcome, WorkflowDefinition
 
 
@@ -35,6 +37,7 @@ class DailyWorkflowBuilder:
     tasks: DailyTaskSet
     extra_steps: ExtraStepFactory | None = None
     cleanup_steps: ExtraStepFactory | None = None
+    ready_steps: ExtraStepFactory | None = None
 
     def build(self, context: AppContext) -> WorkflowDefinition:
         steps = [
@@ -69,6 +72,8 @@ class DailyWorkflowBuilder:
         )
 
     def build_business_steps(self, context: AppContext) -> list[StepDefinition]:
+        efficient = efficiency_enabled(context)
+        planned = getattr(getattr(context, "settings", None), "flow_steps", None) is not None
         items: list[StepDefinition] = []
         if self.tasks.content is not None:
             items.append(
@@ -77,8 +82,8 @@ class DailyWorkflowBuilder:
                     "浏览内容",
                     self.tasks.content,
                     required=True,
-                    max_attempts=2,
-                    recovery=self.navigation.hard_restart_app,
+                    max_attempts=1 if efficient else 2,
+                    recovery=self.navigation.recover_home if efficient else self.navigation.hard_restart_app,
                     task_scope=TaskScope.MAIN,
                 )
             )
@@ -87,26 +92,40 @@ class DailyWorkflowBuilder:
             check_in = StepDefinition(
                 "每日签到",
                 "每日签到",
-                self.tasks.check_in,
+                self._run_check_in,
                 recovery=self.navigation.recover_home,
                 task_scope=TaskScope.CHECK_IN,
             )
             first_probability = float(context.option("first_check_in_probability", 0.5))
-            insert_at = 0 if context.random.random() < first_probability else len(items)
+            insert_at = 0 if efficient or context.random.random() < first_probability else len(items)
             items.insert(insert_at, check_in)
         if self.tasks.duration_reward is not None:
-            items.append(
-                StepDefinition(
-                    "领取时段奖励",
-                    "领取时段奖励",
-                    self.tasks.duration_reward,
-                    recovery=self.navigation.recover_home,
-                    task_scope=TaskScope.FULL_ONLY,
-                )
+            duration = StepDefinition(
+                "领取时段奖励",
+                "领取时段奖励",
+                self.tasks.duration_reward,
+                recovery=self.navigation.recover_home,
+                task_scope=TaskScope.FULL_ONLY,
             )
+            if efficient:
+                items.insert(1 if self.tasks.check_in is not None else 0, duration)
+            else:
+                items.append(duration)
+        if self.ready_steps is not None:
+            ready = list(self.ready_steps(context))
+            insert_at = next((index for index, item in enumerate(items) if item.step_id == "浏览内容"), len(items))
+            items[insert_at:insert_at] = ready
+        # 浏览结束后重新领取已达标奖励；与额外广告分开，避免广告失败丢掉直接奖励。
+        if self.tasks.duration_reward is not None and (efficient or planned):
+            items.append(StepDefinition(
+                "领取浏览后时段奖励", "领取浏览后时段奖励", self.tasks.duration_reward,
+                recovery=self.navigation.recover_home, task_scope=TaskScope.FULL_ONLY,
+            ))
+        if self.extra_steps is not None:
+            items.extend(self.extra_steps(context))
         if self.tasks.ad_reward is not None:
             probability = float(context.option("execute_ad_probability", 0.8))
-            if context.random.random() < probability:
+            if planned or (probability > 0 and (efficient or context.random.random() < probability)):
                 items.append(
                     StepDefinition(
                         "广告奖励",
@@ -116,9 +135,6 @@ class DailyWorkflowBuilder:
                         task_scope=TaskScope.AD_REWARD,
                     )
                 )
-
-        if self.extra_steps is not None:
-            items.extend(self.extra_steps(context))
 
         if self.tasks.balance is not None:
             items.append(
@@ -141,6 +157,21 @@ class DailyWorkflowBuilder:
                 )
             )
         return items
+
+    def _run_check_in(self, context: AppContext) -> StepOutcome:
+        outcome = self.tasks.check_in(context)
+        if outcome.outputs.get("reward_state") == "not_applicable":
+            return outcome
+        confirmed = context.daily_action_status("check_in") is DailyActionStatus.CONFIRMED
+        if not confirmed and outcome.status in {
+            WorkflowStatus.SUCCESS, WorkflowStatus.ALREADY_DONE, WorkflowStatus.SKIPPED,
+        }:
+            return StepOutcome.unconfirmed(
+                outcome.message or "未取得签到完成凭据", artifacts=outcome.artifacts,
+                **outcome.outputs,
+            )
+        return replace(outcome, outputs={**outcome.outputs,
+                                        "reward_state": "confirmed" if confirmed else "unconfirmed"})
 
     def _start_app(self, context: AppContext) -> StepOutcome:
         result = context.session.start_app(self.spec.identity)

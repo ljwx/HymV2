@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from hym.apps.specs import (
@@ -17,12 +17,28 @@ from hym.core.events import EventLevel
 from hym.core.models import Observation, SystemKey, WorkflowStatus
 from hym.core.targets import ResolveResult, TargetSpec
 from hym.runtime.ads import AdStateMachine
+from hym.runtime.reward_policy import optional_ad_reason, run_optional_ad
 from hym.runtime.context import AppContext, DailyActionStatus
 from hym.runtime.workflow import StepOutcome
+from hym.runtime.check_in_state import CheckInExecution, CorrectionDecision
+from hym.runtime.task_navigation import navigate_task_page
 
 
 TaskPageNavigator = Callable[[AppContext], bool]
 HomeRecovery = Callable[[AppContext], None]
+
+
+def _confirmation_grace_elapsed(context: AppContext) -> bool:
+    record = context.daily_value("action:check_in")
+    if not isinstance(record, dict) or not isinstance(record.get("updated_at"), str):
+        return False
+    try:
+        last_update = datetime.fromisoformat(record["updated_at"])
+        elapsed = (context.timing.clock.now() - last_update).total_seconds()
+    except (ValueError, TypeError):
+        return False
+    # updated_at 不早于实际提交；连最近一次确认都已过宽限时才停止重复等待。
+    return elapsed >= max(0.0, float(context.option("check_in_confirmation_grace_seconds", 60)))
 
 
 def _optional_reward_unavailable(context: AppContext, step_id: str, message: str) -> StepOutcome:
@@ -46,20 +62,93 @@ class CheckInTask:
     go_task_page: TaskPageNavigator
 
     def run(self, context: AppContext) -> StepOutcome:
-        if context.daily_value("check_in") is not None:
-            return StepOutcome(WorkflowStatus.ALREADY_DONE, "今天已经完成签到")
+        spec = self.app_spec.check_in
+        cached = context.daily_value("check_in") is not None
         checkpoint = context.daily_action_status("check_in")
-        if checkpoint is DailyActionStatus.CONFIRMED:
+        revalidate = spec is not None and spec.revalidate_cached
+        if cached and not revalidate:
+            return StepOutcome(WorkflowStatus.ALREADY_DONE, "今天已经完成签到", {"reward_state": "confirmed"})
+        if checkpoint is DailyActionStatus.CONFIRMED and not revalidate:
             context.mark_daily("check_in", True)
             return StepOutcome(
                 WorkflowStatus.ALREADY_DONE,
                 "签到检查点显示今天已经完成",
+                {"reward_state": "confirmed"},
             )
-        spec = self.app_spec.check_in
         if spec is None:
-            return StepOutcome.skipped("当前应用没有签到流程")
-        if not self.go_task_page(context):
-            return _optional_reward_unavailable(context, "每日签到", "签到时无法进入任务页")
+            return StepOutcome(WorkflowStatus.SKIPPED, "当前应用没有签到流程",
+                               {"reward_state": "not_applicable"})
+        recorded = context.daily_value("action:check_in")
+        retry_after = recorded.get("details", {}).get("confirmation_retry_after", 0) if isinstance(recorded, dict) else 0
+        if (checkpoint is DailyActionStatus.UNCERTAIN and isinstance(retry_after, (int, float))
+                and context.timing.clock.now().timestamp() < retry_after):
+            return StepOutcome(
+                WorkflowStatus.RETRYABLE_FAILURE, "签到结果尚未确认，确认冷却期间继续其他任务",
+                {"reward_state": "unconfirmed", "confirmation_retry_after": retry_after},
+            )
+        navigation = navigate_task_page(context, self.go_task_page)
+        if not navigation:
+            return StepOutcome.navigation_failed(
+                "签到时无法进入任务页", navigation, reward_state="unconfirmed",
+            )
+
+        if checkpoint in {DailyActionStatus.PENDING_CONFIRMATION, DailyActionStatus.UNCERTAIN}:
+            recorded = context.daily_value("action:check_in")
+            details = recorded.get("details", {}) if isinstance(recorded, dict) else {}
+            if any(
+                not stage.commit_action and stage.stage_id == details.get("stage_id")
+                and details.get("target_id") in {target.target_id for target in stage.action_targets}
+                for stage in spec.stages
+            ):
+                # 修正规格曾把“打开面板”错记成提交的旧检查点，真实提交仍不重放。
+                context.action_records.discard_non_submission(
+                    "check_in", stage_id=details["stage_id"], target_id=details["target_id"],
+                )
+                checkpoint = DailyActionStatus.NOT_STARTED
+
+        if revalidate and (cached or checkpoint is DailyActionStatus.CONFIRMED):
+            contrary = context.actions.wait_until(
+                spec.not_done_targets,
+                lambda observation: _resolve_first_in(context, spec.not_done_targets, observation)
+                if observation is not None and observation.activity.package_name == self.app_spec.identity.package_name
+                else None,
+                timeout=0,
+            )
+            if contrary is not None:
+                # 只在真实页面明确显示未签到时纠正旧缓存，不重放待确认的动作。
+                record = context.action_records.read("check_in")
+                details = {"reason": "页面未签到证据与旧完成状态冲突",
+                           "previous_status": checkpoint.value,
+                           "evidence_target_id": contrary[0].target_id}
+                if record["submission_attempts"]:
+                    if record["correction_attempts"]:
+                        context.mark_daily_action(
+                            "check_in", DailyActionStatus.UNCERTAIN,
+                            workflow_id="daily", step_id="每日签到", **details,
+                        )
+                        return StepOutcome.unconfirmed("完成记录与当前页面冲突，补交额度已用，停止重复提交")
+                    context.action_records.correct("check_in", **details)
+                else:
+                    context.mark_daily_action(
+                        "check_in", DailyActionStatus.NOT_STARTED,
+                        workflow_id="daily", step_id="每日签到", **details,
+                    )
+                checkpoint = DailyActionStatus.NOT_STARTED
+                context.emit(
+                    "reward.check_in.cache_invalidated", "纠正签到完成状态",
+                    "页面明确显示尚未签到，撤销旧完成缓存",
+                    workflow_id="daily", step_id="每日签到", status="corrected",
+                )
+            elif checkpoint is DailyActionStatus.CONFIRMED:
+                recorded = context.daily_value("action:check_in")
+                details = recorded.get("details", {}) if isinstance(recorded, dict) else {}
+                if details.get("evidence") and details.get("evidence_target_id") in {
+                    target.target_id for target in spec.success_targets
+                }:
+                    if not cached:
+                        context.mark_daily("check_in", True)
+                    return StepOutcome(WorkflowStatus.ALREADY_DONE, "已有明确签到完成凭据，当前未见未签到反证",
+                                       {"reward_state": "confirmed"})
 
         if self.app_spec.ad is not None:
             for _ in range(spec.pre_ad_attempts):
@@ -70,11 +159,7 @@ class CheckInTask:
                     break
                 AdStateMachine().run(context, self.app_spec.ad)
             if spec.pre_ad_attempts and not self.go_task_page(context):
-                return _optional_reward_unavailable(
-                    context,
-                    "每日签到",
-                    "签到前置广告结束后无法恢复任务页",
-                )
+                return StepOutcome.failure("签到前置广告结束后无法恢复任务页")
         return self._run_states(context, spec, checkpoint)
 
     def _run_states(
@@ -85,54 +170,83 @@ class CheckInTask:
     ) -> StepOutcome:
         """按当前页面动态选择阶段，结构失败后才补视觉观察。"""
 
-        executed: set[str] = set()
-        passive_observations: dict[str, int] = {}
-        committed = checkpoint in {
-            DailyActionStatus.PENDING_CONFIRMATION,
-            DailyActionStatus.UNCERTAIN,
-        }
+        execution = CheckInExecution(context, spec.stages)
+        popups = self.app_spec.navigation.task_intercepts
+        popup_targets = tuple(
+            target for popup in popups for target in (popup.marker, popup.close_target)
+            if target is not None
+        )
+        last_observation = None
+
+        def match_state(observation):
+            nonlocal last_observation
+            last_observation = observation
+            return self._match_state(context, spec, pending_stages, observation, committed=execution.committed)
+
         for _ in range(spec.max_transitions + 1):
-            # 已提交但未确认时只找成功证据，避免重复领取。
-            pending_stages = () if committed else tuple(
-                stage for stage in spec.stages if stage.stage_id not in executed
-            )
-            targets = tuple(spec.success_targets) + tuple(spec.passive_success_targets) + tuple(
+            # 已提交后允许再次打开结果面板，实际提交阶段始终禁止重放。
+            pending_stages = execution.pending_stages()
+            targets = popup_targets + tuple(spec.not_done_targets) + tuple(spec.success_targets) + tuple(spec.passive_success_targets) + tuple(
                 target
                 for stage in pending_stages
                 for target in (*stage.state_markers, *stage.action_targets)
             )
-            observation = context.actions.observe_for(targets, include_screenshot=False)
-            state = self._match_state(
-                context,
-                spec,
-                pending_stages,
-                observation,
-                committed=committed,
+            state = context.actions.wait_until(
+                targets,
+                match_state,
+                timeout=max(0.0, float(context.option("check_in_state_timeout_seconds", spec.state_timeout_seconds))),
             )
-            if state is None and context.actions.needs_screenshot(targets):
-                observation = context.actions.observe_for(targets, include_screenshot=True)
-                state = self._match_state(
-                    context,
-                    spec,
-                    pending_stages,
-                    observation,
-                    committed=committed,
-                )
             if state is None:
                 break
 
             kind, stage, target, resolved = state
+            if kind == "not_done":
+                decision = execution.observe_not_done(
+                    last_observation.observation_id if last_observation else None,
+                    evidence_target_id=target.target_id,
+                    evidence=resolved.target.evidence if resolved.target else None,
+                )
+                if decision is CorrectionDecision.WAIT:
+                    context.timing.operation_delay()
+                    continue
+                if decision is CorrectionDecision.STOP:
+                    execution.defer_confirmation(
+                        reason="补交额度已用，宽限期后仍连续显示今日未签到",
+                        evidence_target_id=target.target_id,
+                        evidence=resolved.target.evidence if resolved.target else None,
+                    )
+                    return StepOutcome(
+                        WorkflowStatus.RETRYABLE_FAILURE, "签到补交后仍未完成，停止本次无效等待",
+                        outputs={"reward_state": "unconfirmed"},
+                        artifacts=self._capture_unrecognized(context, last_observation, committed=execution.committed),
+                    )
+                context.emit(
+                    "reward.check_in.pending_corrected", "纠正签到待确认状态",
+                    "连续确认今日仍可签到，允许本日唯一一次补交",
+                    workflow_id="daily", step_id="每日签到", status="corrected",
+                )
+                continue
+            execution.not_done_observations.clear()
+            if kind == "intercept":
+                if resolved.target is None or not context.actions.tap_resolved(resolved.target):
+                    return StepOutcome.failure("签到前干扰弹窗关闭失败")
+                context.emit(
+                    "navigation.popup.dismissed", "弹窗处理完成", f"已处理弹窗: {target.target_id}",
+                    workflow_id="daily", step_id="每日签到", status="success",
+                )
+                context.timing.operation_delay()
+                continue
             if kind == "success":
                 return self._finish(
                     context,
                     spec,
-                    committed,
+                    execution.committed and checkpoint is not DailyActionStatus.CONFIRMED,
                     target.target_id,
                     evidence_kind="explicit_success",
+                    resolved=resolved,
                 )
             if kind == "passive_success":
-                count = passive_observations.get(target.target_id, 0) + 1
-                passive_observations[target.target_id] = count
+                count = execution.observe_passive(target.target_id, last_observation.observation_id)
                 if count < spec.passive_confirmation_observations:
                     context.emit(
                         "reward.check_in.passive_verifying",
@@ -152,9 +266,10 @@ class CheckInTask:
                 return self._finish(
                     context,
                     spec,
-                    committed,
+                    execution.committed and checkpoint is not DailyActionStatus.CONFIRMED,
                     target.target_id,
                     evidence_kind="stable_passive_state",
+                    resolved=resolved,
                 )
             if stage is None or resolved.target is None:
                 break
@@ -172,18 +287,10 @@ class CheckInTask:
                     "evidence": resolved.target.evidence,
                 },
             )
-            if stage.commit_action and not committed:
-                context.mark_daily_action(
-                    "check_in",
-                    DailyActionStatus.PENDING_CONFIRMATION,
-                    workflow_id="daily",
-                    step_id="每日签到",
-                    stage_id=stage.stage_id,
-                    target_id=target.target_id,
-                )
-                committed = True
+            if stage.commit_action and not execution.prepare_submission(stage, target):
+                return StepOutcome.unconfirmed("每日动作账本不允许再次提交签到")
             if not context.actions.tap_resolved(resolved.target):
-                if committed:
+                if execution.committed:
                     context.mark_daily_action(
                         "check_in",
                         DailyActionStatus.UNCERTAIN,
@@ -193,26 +300,50 @@ class CheckInTask:
                         reason="点击结果失败",
                     )
                 return StepOutcome.failure(f"签到阶段点击失败: {stage.stage_id}")
-            executed.add(stage.stage_id)
+            execution.stage_executed(stage)
             if stage.wait_seconds is None:
                 context.timing.operation_delay()
             else:
                 context.timing.wait(stage.wait_seconds)
+            if stage.ad_after_action and self.app_spec.ad is not None:
+                # 广告的退出结果不代替签到凭据，随后仍重新等待真实签到状态。
+                AdStateMachine().run(context, self.app_spec.ad)
 
-        if committed:
-            context.mark_daily_action(
-                "check_in",
-                DailyActionStatus.UNCERTAIN,
-                workflow_id="daily",
-                step_id="每日签到",
+        # 未知状态也是需要排查的签到结果；普通“跳过”不会触发失败阈值采集。
+        # 复用最后一次实际判断的观察，避免事后重采到已变化的页面。
+        artifacts = self._capture_unrecognized(context, last_observation, committed=execution.committed)
+        if execution.committed:
+            execution.defer_confirmation(
                 reason="状态流结束后未见成功信号",
             )
-            return StepOutcome.failure("签到动作已执行，但没有识别到完成状态")
-        return _optional_reward_unavailable(
-            context,
-            "每日签到",
-            "当前页面没有可领取或已完成的签到状态",
+            return StepOutcome(
+                WorkflowStatus.RETRYABLE_FAILURE, "签到动作已执行，但没有识别到完成状态",
+                outputs={"reward_state": "unconfirmed"},
+                artifacts=artifacts,
+            )
+        return StepOutcome.unconfirmed(
+            "未识别到有效签到状态，不能确认今天是否完成", artifacts=artifacts,
         )
+
+    @staticmethod
+    def _capture_unrecognized(context, observation, *, committed):
+        artifacts = ()
+        if observation is not None:
+            artifacts = context.diagnostics.capture(
+                f"{context.app.app_id}-签到状态未识别",
+                observation=observation,
+                metadata=context.diagnostic_metadata(
+                    "daily", "每日签到", "未识别到有效签到状态", 0,
+                ),
+            )
+        context.emit(
+            "reward.check_in.unrecognized", "签到状态未识别",
+            "没有取得签到完成凭据，保留最后一次判断现场",
+            level=EventLevel.WARNING, workflow_id="daily", step_id="每日签到",
+            status="uncertain", artifacts=artifacts,
+            data={"committed": committed},
+        )
+        return artifacts
 
     def _match_state(
         self,
@@ -223,14 +354,31 @@ class CheckInTask:
         *,
         committed: bool,
     ) -> tuple[str, CheckInStageSpec | None, TargetSpec, ResolveResult] | None:
-        if observation is None:
+        if observation is None or observation.activity.package_name != self.app_spec.identity.package_name:
             return None
+        popups = self.app_spec.navigation.task_intercepts
+        for popup in popups:
+            if popup.marker is None or not context.actions.resolve_in(popup.marker, observation).found:
+                continue
+            close = context.actions.resolve_in(popup.close_target, observation)
+            return ("intercept", None, popup.close_target, close) if close.found else None
+        popup_markers = tuple(popup.marker for popup in popups if popup.marker is not None)
+        if (popup_markers and observation.screenshot is None and not observation.ocr_texts
+                and context.actions.needs_screenshot(popup_markers)):
+            # 不能点击画布遮罩后的原生签到控件；等待同轮视觉检查。
+            return None
+        not_done = _resolve_first_in(context, spec.not_done_targets, observation)
+        if (committed and spec.retry_pending_once_if_not_done and not_done is not None
+                and (context.daily_value("check_in_pending_retried") is None
+                     or _confirmation_grace_elapsed(context))
+                and observation.activity.package_name == self.app_spec.identity.package_name):
+            return "not_done", None, not_done[0], not_done[1]
         success_targets = tuple(
             target
             for target in spec.success_targets
             if committed or not bool(target.metadata.get("requires_committed", False))
         )
-        success = _resolve_first_in(context, success_targets, observation)
+        success = None if not_done else _resolve_first_in(context, success_targets, observation)
         if success is not None:
             return "success", None, success[0], success[1]
         for stage in stages:
@@ -243,7 +391,7 @@ class CheckInTask:
             action = _resolve_first_in(context, stage.action_targets, observation)
             if action is not None:
                 return "action", stage, action[0], action[1]
-        passive = _resolve_first_in(context, spec.passive_success_targets, observation)
+        passive = None if not_done else _resolve_first_in(context, spec.passive_success_targets, observation)
         if passive is not None:
             return "passive_success", None, passive[0], passive[1]
         return None
@@ -256,6 +404,7 @@ class CheckInTask:
         evidence_target_id: str,
         *,
         evidence_kind: str,
+        resolved: ResolveResult | None = None,
     ) -> StepOutcome:
         context.mark_daily_action(
             "check_in",
@@ -264,6 +413,8 @@ class CheckInTask:
             step_id="每日签到",
             evidence_target_id=evidence_target_id,
             evidence_kind=evidence_kind,
+            evidence=resolved.target.evidence if resolved and resolved.target else None,
+            strategy_id=resolved.target.strategy_id if resolved and resolved.target else None,
         )
         context.mark_daily("check_in", True)
         context.emit(
@@ -276,21 +427,27 @@ class CheckInTask:
             data={
                 "evidence_target_id": evidence_target_id,
                 "evidence_kind": evidence_kind,
+                "evidence": resolved.target.evidence if resolved and resolved.target else None,
+                "strategy_id": resolved.target.strategy_id if resolved and resolved.target else None,
             },
         )
-        if spec.post_ad_target is not None and self.app_spec.ad is not None:
-            if context.actions.tap_target(spec.post_ad_target, timeout=1.0):
-                AdStateMachine().run(context, self.app_spec.ad)
+        if (spec.post_ad_target is not None and self.app_spec.ad is not None
+                and bool(context.option("check_in_extra_ad_enabled", False))):
+            if context.actions.exists(spec.post_ad_target, timeout=1.0):
+                run_optional_ad(
+                    context, self.app_spec.ad, "签到附加广告",
+                    lambda: context.actions.tap_target(spec.post_ad_target, timeout=1.0),
+                )
         if spec.close_with_back:
             context.actions.press(SystemKey.BACK)
         elif spec.close_target is not None:
             context.actions.tap_target(spec.close_target, timeout=1.0)
         if committed:
-            return StepOutcome.success("签到完成", evidence_kind=evidence_kind)
+            return StepOutcome.success("签到完成", evidence_kind=evidence_kind, reward_state="confirmed")
         return StepOutcome(
             WorkflowStatus.ALREADY_DONE,
             "页面显示今天已经签到",
-            {"evidence_kind": evidence_kind},
+            {"evidence_kind": evidence_kind, "reward_state": "confirmed"},
         )
 
 
@@ -314,11 +471,19 @@ class BalanceTask:
         attempt_count = _daily_attempt_count(attempted)
         max_attempts = max(1, int(option("balance_observation_attempts_per_day", 1)))
         if not record_each_run and attempt_count >= max_attempts:
-            return StepOutcome(WorkflowStatus.ALREADY_DONE, "今天已经尝试记录过余额")
+            return StepOutcome.skipped("今日余额采集次数已达上限，尚无有效记录")
+        navigation_failures = _daily_attempt_count(
+            context.daily_value("balance_navigation_failed")
+        )
+        navigation_limit = max(1, int(option("balance_navigation_attempts_per_day", 3)))
+        if navigation_failures >= navigation_limit:
+            return StepOutcome.skipped("今日余额页面导航失败次数已达上限，保留采集额度")
+        navigation = navigate_task_page(context, self.go_task_page)
+        if not navigation:
+            context.mark_daily("balance_navigation_failed", navigation_failures + 1)
+            return StepOutcome.navigation_failed("记录余额时无法进入任务页", navigation)
         if not record_each_run:
             context.mark_daily("balance_observation_attempted", attempt_count + 1)
-        if not self.go_task_page(context):
-            return _optional_reward_unavailable(context, "记录余额", "记录余额时无法进入任务页")
         if spec.enter_target is not None:
             if not context.actions.tap_target(spec.enter_target, timeout=2.0):
                 return _optional_reward_unavailable(context, "记录余额", "没有找到余额页面入口")
@@ -347,6 +512,8 @@ class BalanceTask:
         value = result.target.evidence or ""
         if spec.screenshot_only or re.search(r"\d", value) is None:
             artifacts = context.diagnostics.capture(f"{self.app_spec.identity.app_id}-balance")
+            if not artifacts:
+                return StepOutcome.failure("余额需要截图留证，但未能保存证据")
             value = "页面截图"
         amount_minor = _amount_minor(value, spec.scale)
         balances = [] if amount_minor is None else [
@@ -509,19 +676,30 @@ class WithdrawalTask:
             return StepOutcome(WorkflowStatus.ALREADY_DONE, "提现信息仍在刷新周期内")
         decision = context.daily_value("withdrawal_refresh_decision")
         if _has_daily_boolean(decision):
-            return StepOutcome(WorkflowStatus.ALREADY_DONE, "今天已经决定过是否更新提现信息")
-        probability = max(
-            0.0,
-            min(1.0, float(context.option("withdrawal_refresh_probability", 0.5))),
-        )
-        selected = context.random.random() < probability
-        context.mark_daily("withdrawal_refresh_decision", selected)
+            selected = decision["value"]
+        else:
+            probability = max(
+                0.0,
+                min(1.0, float(context.option("withdrawal_refresh_probability", 0.5))),
+            )
+            selected = context.random.random() < probability
+            context.mark_daily("withdrawal_refresh_decision", selected)
         if not selected:
             return StepOutcome.skipped("今天未抽中提现信息更新")
+        attempts = _daily_attempt_count(
+            context.daily_value("withdrawal_observation_attempted")
+        )
+        max_attempts = max(
+            1, int(context.option("withdrawal_observation_attempts_per_day", 2))
+        )
+        if attempts >= max_attempts:
+            return StepOutcome.skipped("今日提现信息采集次数已达上限，尚无有效快照")
         if context.ocr is None:
             return self._unavailable(context, "提现信息需要 OCR，但当前没有可用 OCR 引擎")
-        if not self.go_task_page(context):
-            return self._unavailable(context, "更新提现信息时无法进入任务页")
+        context.mark_daily("withdrawal_observation_attempted", attempts + 1)
+        navigation = navigate_task_page(context, self.go_task_page)
+        if not navigation:
+            return StepOutcome.navigation_failed("更新提现信息时无法进入任务页", navigation)
 
         opened = 0
         for entry in spec.entry_sequence:
@@ -804,12 +982,9 @@ class DurationRewardTask:
         spec = self.app_spec.duration_reward
         if spec is None:
             return StepOutcome.skipped("当前应用没有时段奖励")
-        if not self.go_task_page(context):
-            return _optional_reward_unavailable(
-                context,
-                "领取时段奖励",
-                "领取时段奖励时无法进入任务页",
-            )
+        navigation = navigate_task_page(context, self.go_task_page)
+        if not navigation:
+            return StepOutcome.navigation_failed("领取时段奖励时无法进入任务页", navigation)
         if not context.actions.tap_target(spec.reward_target, timeout=2.0):
             return StepOutcome.skipped("当前没有可领取的时段奖励")
         if spec.result_wait_seconds is None:
@@ -833,12 +1008,16 @@ class DurationRewardTask:
                 evidence_target_id=spec.success_target.target_id,
             )
         ad_outcome: StepOutcome | None = None
-        if spec.ad_target is not None and self.app_spec.ad is not None:
-            if context.actions.tap_target(spec.ad_target, timeout=1.0):
-                ad_outcome = AdStateMachine().run(context, self.app_spec.ad)
+        if (spec.ad_target is not None and self.app_spec.ad is not None
+                and bool(context.option("duration_extra_ad_enabled", False))):
+            if context.actions.exists(spec.ad_target, timeout=1.0):
+                ad_outcome = run_optional_ad(
+                    context, self.app_spec.ad, "时段奖励附加广告",
+                    lambda: context.actions.tap_target(spec.ad_target, timeout=1.0),
+                )
         if spec.close_target is not None:
             context.actions.tap_target(spec.close_target, timeout=1.0)
-        if ad_outcome is not None and ad_outcome.status is not WorkflowStatus.SUCCESS:
+        if ad_outcome is not None and ad_outcome.status not in {WorkflowStatus.SUCCESS, WorkflowStatus.SKIPPED}:
             context.emit(
                 "reward.duration.extra_ad.unavailable",
                 "附加广告暂不可用",
@@ -871,7 +1050,15 @@ class AdRewardTask:
         completed = 0
         uncertain = 0
         failed = 0
+        unavailable = 0
+        attempted = 0
         for index in range(1, total + 1):
+            reason = optional_ad_reason(context, self.app_spec.ad, "广告奖励")
+            if reason is not None:
+                self._emit_finished(context, index, total, reason, "skipped")
+                break
+            started_at = context.timing.clock.now()
+            attempted += 1
             context.emit(
                 "reward.ad.item.started",
                 "广告任务开始",
@@ -881,30 +1068,39 @@ class AdRewardTask:
                 status="running",
                 data={"index": index, "total": total},
             )
-            if not self.go_task_page(context):
+            if not navigate_task_page(context, self.go_task_page):
+                self._record_search_time(context, started_at)
                 failed += 1
                 self._emit_finished(context, index, total, "无法进入任务页", "failed")
-                continue
-            entered = False
+                break
+            entry = None
             search_swipes = int(context.option("ad_entry_search_swipes", 2))
             for attempt in range(search_swipes + 1):
-                if context.actions.tap_target(self.app_spec.ad_entry, timeout=1.0):
-                    entered = True
+                resolved = context.actions.resolve(self.app_spec.ad_entry, timeout=1.0)
+                if resolved.found and resolved.target is not None:
+                    entry = resolved.target
                     break
                 if attempt >= search_swipes:
                     break
                 context.actions.swipe_up()
                 context.timing.operation_delay()
-            if not entered:
-                failed += 1
-                self._emit_finished(context, index, total, "没有找到入口", "failed")
-                self.recover_home(context)
-                continue
-            outcome = AdStateMachine().run(context, self.app_spec.ad)
+            if entry is None:
+                self._record_search_time(context, started_at)
+                unavailable += 1
+                self._emit_finished(context, index, total, "没有找到入口", "skipped")
+                # 同一轮入口缺失不重新导航、滑动和搜索多次。
+                break
+            outcome = run_optional_ad(
+                context, self.app_spec.ad, "广告奖励",
+                lambda: context.actions.tap_resolved(entry),
+                evidence=entry.evidence, started_at=started_at,
+            )
             if outcome.status is WorkflowStatus.SUCCESS:
                 completed += 1
             elif outcome.status is WorkflowStatus.PARTIAL:
                 uncertain += 1
+            elif outcome.status is WorkflowStatus.SKIPPED:
+                unavailable += 1
             else:
                 failed += 1
                 self.recover_home(context)
@@ -922,24 +1118,38 @@ class AdRewardTask:
                 status=outcome.status.value,
                 data={"index": index, "total": total, "result": outcome.status.value},
             )
-        return self._summarize(completed, uncertain, failed, total)
+            if outcome.status is not WorkflowStatus.SUCCESS:
+                break
+        summary = self._summarize(completed, uncertain, failed, total, unavailable=unavailable)
+        return StepOutcome(summary.status, summary.message,
+                           {**summary.outputs, "attempted": attempted, "not_attempted": total - attempted})
 
     @staticmethod
-    def _summarize(completed: int, uncertain: int, failed: int, total: int) -> StepOutcome:
+    def _record_search_time(context: AppContext, started_at) -> None:
+        cached = context.daily_value("optional_ad_effort_seconds")
+        spent = float(cached["value"]) if cached is not None else 0.0
+        elapsed = max(0.0, (context.timing.clock.now() - started_at).total_seconds())
+        context.mark_daily("optional_ad_effort_seconds", spent + elapsed)
+
+    @staticmethod
+    def _summarize(completed: int, uncertain: int, failed: int, total: int, *, unavailable: int = 0) -> StepOutcome:
         outputs = {
             "completed": completed,
             "uncertain": uncertain,
             "failed": failed,
             "total": total,
+            "unavailable": unavailable,
         }
-        if completed > 0:
+        if completed > 0 and not uncertain and not failed:
             return StepOutcome.success("可用广告奖励领取完成", **outputs)
-        if uncertain > 0:
+        if completed > 0 or uncertain > 0:
             return StepOutcome(
                 WorkflowStatus.PARTIAL,
                 "广告任务结果未能完全确认",
                 outputs,
             )
+        if failed > 0:
+            return StepOutcome(WorkflowStatus.RETRYABLE_FAILURE, "广告任务未能完成", outputs)
         return StepOutcome(WorkflowStatus.SKIPPED, "当前没有可领取的广告奖励", outputs)
 
     @staticmethod

@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -91,6 +92,16 @@ def text_target(target_id, text):
 
 
 class PageMatcherTest(unittest.TestCase):
+    def test_coordinate_fallback_cannot_satisfy_a_mixed_page_marker(self):
+        marker = TargetSpec('首页标签', (
+            LocatorSpec('文字', LocatorKind.UI_TEXT, '首页'),
+            LocatorSpec('坐标', LocatorKind.COORDINATE, options={'point': (0.1, 0.96)}),
+        ))
+        _, actions = create_actions(StubSession())
+        page = PageSpec('example.home', 'com.example', (marker,))
+        assert not actions.match_page(page).matched
+        assert actions.resolve(marker, timeout=0).found  # 点击仍保留坐标兜底。
+
     def test_page_signal_cannot_be_only_a_coordinate(self):
         marker = TargetSpec(
             "固定坐标",
@@ -159,6 +170,40 @@ class PageMatcherTest(unittest.TestCase):
         self.assertTrue(all(item.ui_tree_source is UiTreeSource.APPLICATION for item in session.requests))
         self.assertEqual(720, session.requests[-1].screenshot_max_size)
 
+    def test_visual_page_fallback_reuses_tree_only_while_activity_is_unchanged(self):
+        class RequestedTreeSession(StubSession):
+            changed_activity = False
+
+            def observe(self, request):
+                result = super().observe(request)
+                if not request.include_ui_tree:
+                    activity = (ActivityInfo("com.example", "OtherActivity")
+                                if self.changed_activity else result.observation.activity)
+                    return replace(result, observation=replace(
+                        result.observation, ui_nodes=(), activity=activity,
+                    ))
+                return result
+
+        marker = TargetSpec("目标页", (LocatorSpec("OCR", LocatorKind.OCR_TEXT, "目标页"),))
+        page = PageSpec("example.mixed", "com.example", (text_target("锚点", "底栏"), marker),
+                        minimum_markers=2)
+        for changed in (False, True):
+            with self.subTest(activity_changed=changed):
+                session = RequestedTreeSession(nodes=(UiNode(
+                    "anchor", None, text="底栏", bounds=Rect(0, .9, .2, 1),
+                ),))
+                session.changed_activity = changed
+                _, actions = create_actions(session, ocr=StubOcr())
+                result = actions.match_page(page)
+                self.assertEqual(not changed, result.matched)
+                self.assertEqual([True, False], [r.include_ui_tree for r in session.requests])
+
+
+class WaitingActions:
+    wait_until = ActionController.wait_until
+    _wait_until = ActionController._wait_until
+    wait_for_any = ActionController.wait_for_any
+
 
 class RuntimeStateTest(unittest.TestCase):
     def test_daily_key_is_frozen_when_context_crosses_midnight(self):
@@ -195,6 +240,15 @@ class RuntimeStateTest(unittest.TestCase):
         self.assertEqual("签到到账提示", event.data["evidence_target_id"])
         self.assertEqual("explicit_success", event.data["evidence_kind"])
 
+    def test_uncertain_checkpoint_retains_the_submitted_stage_for_recovery(self):
+        context, _ = create_actions(StubSession())
+        context.mark_daily_action('check_in', DailyActionStatus.PENDING_CONFIRMATION,
+                                  stage_id='实际领取', target_id='领取按钮')
+        context.mark_daily_action('check_in', DailyActionStatus.UNCERTAIN, reason='成功提示尚未出现')
+        details = context.daily_value('action:check_in')['details']
+        self.assertEqual('实际领取', details['stage_id'])
+        self.assertEqual('领取按钮', details['target_id'])
+
     def test_device_lease_rejects_second_worker(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "device.lock"
@@ -216,13 +270,13 @@ class RuntimeStateTest(unittest.TestCase):
         task = CheckInTask(spec, lambda _: True)
         action_id = spec.check_in.stages[0].action_targets[0].target_id
 
-        class CheckInActions:
+        class CheckInActions(WaitingActions):
             def __init__(self):
                 self.taps = 0
                 self.current = {action_id}
 
             def observe_for(self, targets, *, include_screenshot):
-                return Observation("device-1", ActivityInfo("com.example", "MainActivity"))
+                return Observation("device-1", ActivityInfo(spec.identity.package_name, "MainActivity"))
 
             def resolve_in(self, target, observation):
                 if target.target_id not in self.current:
@@ -244,6 +298,7 @@ class RuntimeStateTest(unittest.TestCase):
                 return True
 
         context.actions = CheckInActions()
+        context.actions.context = context
         first = task.run(context)
         second = task.run(context)
 
@@ -264,7 +319,7 @@ class RuntimeStateTest(unittest.TestCase):
         )
         success = spec.check_in.success_targets[0]
 
-        class MultiStageActions:
+        class MultiStageActions(WaitingActions):
             def __init__(self):
                 self.states = [
                     {
@@ -282,7 +337,7 @@ class RuntimeStateTest(unittest.TestCase):
                 self.pressed = []
 
             def observe_for(self, targets, *, include_screenshot):
-                return Observation("device-1", ActivityInfo("com.example", "MainActivity"))
+                return Observation("device-1", ActivityInfo(spec.identity.package_name, "MainActivity"))
 
             def resolve_in(self, target, observation):
                 if target.target_id not in self.states[self.index]:
@@ -305,6 +360,7 @@ class RuntimeStateTest(unittest.TestCase):
                 return True
 
         context.actions = MultiStageActions()
+        context.actions.context = context
         outcome = task.run(context)
 
         self.assertEqual("success", outcome.status.value)
@@ -321,14 +377,14 @@ class RuntimeStateTest(unittest.TestCase):
         action = spec.check_in.stages[0].action_targets[0]
         passive = spec.check_in.passive_success_targets[0]
 
-        class PassiveSuccessActions:
+        class PassiveSuccessActions(WaitingActions):
             def __init__(self):
                 self.states = [{action.target_id, passive.target_id}, {passive.target_id}]
                 self.index = 0
                 self.tapped = []
 
             def observe_for(self, targets, *, include_screenshot):
-                return Observation("device-1", ActivityInfo("com.example", "MainActivity"))
+                return Observation("device-1", ActivityInfo(spec.identity.package_name, "MainActivity"))
 
             def resolve_in(self, target, observation):
                 if target.target_id not in self.states[self.index]:
@@ -350,6 +406,7 @@ class RuntimeStateTest(unittest.TestCase):
                 return True
 
         context.actions = PassiveSuccessActions()
+        context.actions.context = context
         outcome = task.run(context)
 
         self.assertEqual("success", outcome.status.value)
@@ -361,7 +418,7 @@ class RuntimeStateTest(unittest.TestCase):
         task = CheckInTask(spec, lambda _: True)
         passive = spec.check_in.passive_success_targets[0]
 
-        class TransientPassiveActions:
+        class TransientPassiveActions(WaitingActions):
             def __init__(self):
                 self.observations = 0
 
@@ -390,10 +447,11 @@ class RuntimeStateTest(unittest.TestCase):
                 return None
 
         context.actions = TransientPassiveActions()
+        context.actions.context = context
 
         outcome = task.run(context)
 
-        self.assertEqual(WorkflowStatus.SKIPPED, outcome.status)
+        self.assertEqual(WorkflowStatus.NO_PROGRESS, outcome.status)
         self.assertIsNone(context.daily_value("check_in"))
         self.assertEqual(DailyActionStatus.NOT_STARTED, context.daily_action_status("check_in"))
 
@@ -407,7 +465,8 @@ class ExtensibilityTest(unittest.TestCase):
             return StepOutcome.success("自定义策略完成")
 
         plugin = create_daily_plugin(ximalaya_spec(), content_handler=handler)
-        context = SimpleNamespace(option=lambda key, default: default)
+        context = SimpleNamespace(option=lambda key, default: default,
+                                  timing=SimpleNamespace(clock=FakeClock()))
         definition = plugin.build_workflow(context)
         content_step = next(step for step in definition.steps if step.step_id == "浏览内容")
 
@@ -415,7 +474,7 @@ class ExtensibilityTest(unittest.TestCase):
 
         self.assertEqual("success", outcome.status.value)
         self.assertEqual(["audio"], called)
-        self.assertEqual(2, content_step.max_attempts)
+        self.assertEqual(1, content_step.max_attempts)
         self.assertIsNotNone(content_step.recovery)
 
     def test_real_observations_are_reflected_in_app_specs(self):
@@ -424,9 +483,9 @@ class ExtensibilityTest(unittest.TestCase):
         fanqie_audio = fanqie_audio_spec()
         ximalaya = ximalaya_spec()
 
-        self.assertEqual(1, douyin.navigation.home_page.minimum_markers)
+        self.assertEqual(2, douyin.navigation.home_page.minimum_markers)
         self.assertEqual(
-            (douyin.navigation.home_marker,),
+            (douyin.navigation.home_marker, douyin.navigation.home_tab),
             douyin.navigation.home_page.markers,
         )
         self.assertTrue(

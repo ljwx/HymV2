@@ -1,13 +1,50 @@
 import unittest
+from unittest.mock import patch
 
 from hym.core.config import RetrySettings
 from hym.core.events import InMemoryEventSink
-from hym.core.models import ActionResult, ActionStatus, DeviceDescriptor, Point
+from hym.core.models import ActionResult, ActionStatus, DeviceDescriptor, Point, ObservationRequest, ObservationResult
 from hym.runtime.session import DeviceSession
 from hym.testing import FakeClock, FakeDeviceFactory
 
 
 class DeviceSessionTest(unittest.TestCase):
+    def test_diagnostic_observation_also_gets_a_finite_default_timeout(self):
+        session = DeviceSession(DeviceDescriptor('device-1'), FakeDeviceFactory(),
+                                InMemoryEventSink(), FakeClock(), RetrySettings())
+        self.assertTrue(session.connect())
+        with patch.object(session.device, 'observe', return_value=ObservationResult(ActionStatus.TIMEOUT)) as read:
+            session.observe(ObservationRequest())
+        self.assertEqual(12, read.call_args.args[0].timeout_seconds)
+
+    def test_observation_cannot_reconnect_and_get_a_new_budget_after_expiry(self):
+        clock = FakeClock()
+        factory = FakeDeviceFactory()
+        session = DeviceSession(DeviceDescriptor('device-1'), factory, InMemoryEventSink(),
+                                clock, RetrySettings())
+        self.assertTrue(session.connect())
+        def exhausted(request):
+            clock.sleep(request.timeout_seconds)
+            return ObservationResult(ActionStatus.FAILED, retryable=True)
+        with patch.object(session.device, 'observe', side_effect=exhausted) as read:
+            result = session.observe(ObservationRequest(timeout_seconds=1))
+        self.assertEqual(ActionStatus.TIMEOUT, result.status)
+        self.assertEqual(1, read.call_count)
+        self.assertEqual(1, len(factory.created))
+
+    def test_failed_input_records_cause_before_reconnect_without_replay(self):
+        factory = FakeDeviceFactory()
+        events = InMemoryEventSink()
+        session = DeviceSession(DeviceDescriptor('device-1'), factory, events,
+                                FakeClock(), RetrySettings())
+        self.assertTrue(session.connect())
+        factory.created[0].script_action('tap', ActionResult.failure('tap', 'input channel closed'))
+        self.assertFalse(session.tap(Point(.5, .5), .1).succeeded)
+        failures = [e for e in events.events if e.event_type == 'device.action.failed']
+        self.assertEqual(1, len(failures))
+        self.assertIn('input channel closed', failures[0].message)
+        self.assertFalse(any(op.name == 'tap' for op in factory.created[1].operations))
+
     def test_health_check_is_not_repeated_for_every_action(self):
         factory = FakeDeviceFactory()
         clock = FakeClock()

@@ -25,12 +25,14 @@ class AdStateMachine:
             *spec.exit_targets,
         )
         needs_screenshot = actions.needs_screenshot(page_targets)
-        entered = None
-        for _ in range(spec.entry_attempts):
-            entered = actions.resolve_many(spec.start_markers, include_screenshot=needs_screenshot)
-            if entered is not None:
-                break
-            context.timing.operation_delay()
+        # 广告启动也按状态等待，慢设备不再受固定三次短轮询限制。
+        entered = actions.wait_for_any(
+            spec.start_markers,
+            timeout=max(0.0, float(context.option(
+                "ad_entry_timeout_seconds",
+                context.option("page_ready_timeout_seconds", spec.entry_attempts * 2.0),
+            ))),
+        )
         if entered is None:
             return StepOutcome.failure("没有识别到广告播放页")
 
@@ -39,6 +41,8 @@ class AdStateMachine:
         progress_count = 0
         ad_stage = 0
         wait_count = 0
+        unverified_stages = 0
+        prompt_close_requested = None
         extra_round_limit = _extra_round_limit(context, spec)
         extra_rounds_started = 0
         if spec.exit_prompt_continue_targets:
@@ -71,7 +75,7 @@ class AdStateMachine:
             prompt_match = _first_match(actions, spec.exit_prompt_markers, observation)
             if prompt_match is not None:
                 if extra_rounds_started < extra_round_limit:
-                    clicked = actions.tap_first(spec.exit_prompt_continue_targets, timeout=1.0)
+                    clicked = _tap_first_in(actions, spec.exit_prompt_continue_targets, observation)
                     if clicked is not None:
                         extra_rounds_started += 1
                         ad_stage += 1
@@ -91,13 +95,14 @@ class AdStateMachine:
                         )
                         context.timing.operation_delay()
                         continue
-                clicked = actions.tap_first(spec.exit_prompt_close_targets, timeout=1.0)
+                clicked = _tap_first_in(actions, spec.exit_prompt_close_targets, observation)
                 if clicked is not None:
                     progress_count += 1
+                    prompt_close_requested = clicked
                     context.emit(
-                        "ad.exit.prompt.closed",
-                        "广告退出弹窗已关闭",
-                        "已关闭广告退出确认弹窗",
+                        "ad.exit.prompt.close.requested",
+                        "请求关闭广告退出弹窗",
+                        "已点击退出目标，等待页面确认",
                         workflow_id="daily",
                         step_id="ad",
                         status="success",
@@ -105,6 +110,7 @@ class AdStateMachine:
                             "cycle": cycle,
                             "stage": ad_stage + 1,
                             "extra_rounds_started": extra_rounds_started,
+                            "target_id": clicked,
                         },
                     )
                     context.timing.operation_delay()
@@ -112,11 +118,18 @@ class AdStateMachine:
 
             start_match = _first_match(actions, spec.start_markers, observation)
             if start_match is None and _matches_any(actions, spec.exit_targets, observation):
-                return StepOutcome.success(
-                    "广告流程已结束",
-                    cycles=cycle,
-                    progress_count=progress_count,
-                    wait_count=wait_count,
+                if prompt_close_requested is not None:
+                    context.emit(
+                        "ad.exit.prompt.closed", "广告退出弹窗已关闭",
+                        "后续观察确认广告已退出", workflow_id="daily", step_id="ad",
+                        status="success", data={"target_id": prompt_close_requested, "cycle": cycle},
+                    )
+                verified = wait_count > 0 and stage_waited and unverified_stages == 0
+                return StepOutcome(
+                    WorkflowStatus.SUCCESS if verified else WorkflowStatus.PARTIAL,
+                    "广告完成并已退出" if verified else "广告已退出，奖励完成信号未确认",
+                    {"cycles": cycle, "progress_count": progress_count, "wait_count": wait_count,
+                     "completion_verified": verified, "unverified_stages": unverified_stages},
                 )
 
             if start_match is not None and not stage_waited:
@@ -144,6 +157,7 @@ class AdStateMachine:
                 wait_result = _wait_for_completion(context, spec)
                 stage_waited = True
                 wait_count += 1
+                unverified_stages += int(wait_result.target_id is None)
                 progress_count += 1
                 if wait_result.target_id is not None:
                     context.emit(
@@ -190,7 +204,7 @@ class AdStateMachine:
                     context.emit(
                         "ad.exit.requested",
                         "请求退出广告",
-                        "广告已完成一轮，返回并等待退出确认弹窗",
+                        "本轮广告等待结束，返回并等待退出确认弹窗",
                         workflow_id="daily",
                         step_id="ad",
                         status="success" if pressed else "failed",
@@ -270,12 +284,25 @@ def _matches_any(actions, targets, observation) -> bool:
     return _first_match(actions, targets, observation) is not None
 
 
+def _tap_first_in(actions, targets, observation):
+    # 保留本帧中语义目标优先于结构兜底的顺序，避免重新读取时原生弱命中抢先返回。
+    matched = _first_match(actions, targets, observation)
+    if matched is not None:
+        target, resolved = matched
+        if resolved.target is not None and actions.tap_resolved(resolved.target):
+            return target.target_id
+    return None
+
+
 def _matches_current_page(context: AppContext, targets) -> bool:
     return context.actions.resolve_many(targets, include_screenshot=False) is not None
 
 
 def _extra_round_limit(context: AppContext, spec: AdSpec) -> int:
     if not spec.exit_prompt_continue_targets:
+        return 0
+    if bool(context.option("reward_efficiency_enabled", True)):
+        # 挽留弹窗的追加奖励没有独立收益、耗时证据，不随机追加长广告。
         return 0
     minimum = max(0, int(context.option("ad_extra_rounds_min", spec.extra_rounds_min)))
     maximum = max(minimum, int(context.option("ad_extra_rounds_max", spec.extra_rounds_max)))
@@ -302,8 +329,9 @@ def _wait_for_completion(context: AppContext, spec: AdSpec) -> _CompletionWaitRe
         context.option("ad_fallback_wait_seconds", spec.completion_wait_seconds)
     )
     budget = context.timing.baseline_seconds(fallback_seconds, reward_wait=True)
+    sleep = getattr(context.timing, "sleep", context.timing.clock.sleep)
     if not spec.completion_markers:
-        context.timing.clock.sleep(budget)
+        sleep(budget)
         return _CompletionWaitResult(budget)
 
     interval_min = max(
@@ -381,7 +409,7 @@ def _wait_for_completion(context: AppContext, spec: AdSpec) -> _CompletionWaitRe
             ),
         )
         if interval > 0:
-            context.timing.clock.sleep(interval)
+            sleep(interval)
         if context.timing.clock.now() >= deadline:
             break
         matched = context.actions.resolve_many(
@@ -406,7 +434,7 @@ def _wait_for_completion(context: AppContext, spec: AdSpec) -> _CompletionWaitRe
             else 0.0
         )
         if settle_seconds > 0:
-            context.timing.clock.sleep(settle_seconds)
+            sleep(settle_seconds)
         return _CompletionWaitResult(
             waited_seconds=max(
                 0.0,

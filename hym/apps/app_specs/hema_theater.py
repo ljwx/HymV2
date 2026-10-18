@@ -12,12 +12,15 @@
 - 首页 Activity 为 MainActivity，书架页包含 iv_search/rv_tabs；进入剧集后，短剧容器 ID 为
   container/root_textureview。书架页和播放器必须分开判断。
 - 底栏中央“赚钱”进入福利中心，页头包含“福利中心/福利商城”。
-- 宝箱只有显示“点击领金币”时才可领取；签到到账弹层包含“恭喜你获得”。
+- 宝箱只有显示“点击领金币”时才可领取；签到以“明日签到可领”等当日完成状态确认。
 """
 
 from __future__ import annotations
 
+from hym.runtime.navigation_budget import navigation_operation
+
 from dataclasses import dataclass, replace
+import re
 
 from hym.apps.plugin import (
     ComposedAppPlugin,
@@ -49,13 +52,127 @@ from hym.apps.targets import (
     target,
     text_locator,
 )
-from hym.core.models import AppIdentity, Point, Rect, UiTreeSource
+from hym.core.models import AppIdentity, Observation, Point, Rect, SwipeGesture, UiTreeSource, WorkflowStatus
 from hym.core.pages import ObservationProfile, PageSpec
 from hym.core.targets import TargetSpec
-from hym.runtime.context import AppContext
+from hym.runtime.context import AppContext, DailyActionStatus
 from hym.runtime.navigation import NavigationController
-from hym.runtime.rewards import BalanceTask, CheckInTask, DurationRewardTask, WithdrawalTask
+from hym.runtime.rewards import CheckInTask
 from hym.runtime.video import VideoContentTask
+from hym.runtime.workflow import StepOutcome
+
+
+class HemaCheckInTask(CheckInTask):
+    """结果弹层已消失时，用同日、同一行的签到入账记录只读核实。"""
+
+    def _run_states(self, context, spec, checkpoint):
+        if checkpoint not in {DailyActionStatus.PENDING_CONFIRMATION, DailyActionStatus.UNCERTAIN}:
+            return super()._run_states(context, spec, checkpoint)
+        if context.action_records.read("check_in").get("invalid"):
+            return StepOutcome.failure("签到记录不可读，保留原记录")
+        visible_states = (*spec.success_targets, *spec.passive_success_targets,
+                          *(goal for stage in spec.stages for goal in stage.action_targets))
+        if context.actions.wait_for_any(visible_states, timeout=0) is not None:
+            return super()._run_states(context, spec, checkpoint)
+        receipt = self._find_receipt(context)
+        if not receipt:
+            return StepOutcome.failure("未找到今日签到的完成凭据，继续保留待确认")
+        observation, evidence = receipt
+        artifacts = context.diagnostics.capture("河马今日签到账单", observation, evidence)
+        context.mark_daily_action(
+            "check_in", DailyActionStatus.CONFIRMED, workflow_id="daily", step_id="每日签到",
+            evidence_target_id="河马今日签到账单", evidence_kind="dated_receipt",
+            evidence=evidence, artifact_uris=[item.uri for item in artifacts],
+        )
+        context.emit("reward.check_in.reconciled", "签到账单复核完成", "今日签到已入账，无需再次提交",
+                     workflow_id="daily", step_id="每日签到", status="already_done", data=evidence)
+        return StepOutcome(WorkflowStatus.ALREADY_DONE, "今日签到账单已确认，未重复领取")
+
+    @navigation_operation
+    def _find_receipt(self, context):
+        entry = target(
+            "河马只读金币明细入口",
+            text_locator("金币余额入口文本", "金币余额", contains=True, region=Rect(.02, .10, .46, .20)),
+            ocr_locator("金币余额入口OCR", "金币余额", region=Rect(.02, .10, .46, .20), confidence=.4),
+        )
+        if not context.actions.tap_target(entry, timeout=0):
+            return None
+        ledger = target("河马账户明细页", text_locator("账户明细文本", "账户明细"),
+                        ocr_locator("账户明细OCR", "账户明细", region=Rect(.15, .04, .8, .12), confidence=.5))
+        if context.actions.wait_for_any((ledger,), timeout=6) is None:
+            return None
+        for attempt in range(3):
+            observation = context.actions.observe(include_ui_tree=True, include_screenshot=True)
+            if observation is None or observation.activity.package_name != self.app_spec.identity.package_name:
+                return None
+            if not observation.ocr_texts and context.ocr is not None and observation.screenshot is not None:
+                observation = replace(observation, ocr_texts=tuple(context.ocr.recognize(observation.screenshot)))
+            evidence = self._receipt_in(context, observation)
+            if evidence is not None:
+                return observation, evidence
+            if attempt == 2 or not context.actions.swipe(SwipeGesture(Point(.5, .70), Point(.5, .54), .6)):
+                break
+            context.timing.operation_delay()
+        return None
+
+    def _receipt_in(self, context, observation: Observation):
+        if observation.activity.package_name != self.app_spec.identity.package_name:
+            return None
+        texts = tuple(item for item in observation.ocr_texts if item.confidence >= .5)
+        if not any(item.text.strip() == "账户明细" for item in texts):
+            return None
+        today = context.business_date.isoformat()
+        for label in texts:
+            if label.text.strip() != "签到任务赠送" or label.bounds.center.x >= .6:
+                continue
+            dates = sorted((item for item in texts
+                            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", item.text.strip())
+                            and 0 < item.bounds.center.y - label.bounds.center.y < .045
+                            and abs(item.bounds.left - label.bounds.left) < .08),
+                           key=lambda item: item.bounds.center.y)
+            amounts = tuple(item for item in texts if re.fullmatch(r"\+\s*[1-9]\d*", item.text.strip())
+                            and item.bounds.center.x > .7
+                            and abs(item.bounds.center.y - label.bounds.center.y) < .025)
+            if dates and dates[0].text.strip() == today and amounts:
+                return {"source": "签到任务赠送", "date": today,
+                        "amount": amounts[0].text.strip(), "package_name": observation.activity.package_name}
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class HemaCheckInPageNavigator:
+    """任务列表保留滚动位置，签到前有限回到签到区域；不执行领取。"""
+
+    spec: AppSpec
+    navigation: NavigationController
+
+    @navigation_operation
+    def __call__(self, context: AppContext) -> bool:
+        if not self.navigation.go_task_page(context):
+            return False
+        check_in = self.spec.check_in
+        if check_in is None:
+            return True
+        # 页头金币卡可见就已到顶，继续下滑不会产生新的签到入口。
+        page_top = target(
+            "河马任务列表已到顶部",
+            text_locator("顶部金币余额文本", "金币余额", contains=True,
+                         region=Rect(.02, .10, .46, .22)),
+            ocr_locator("顶部金币余额OCR", "金币余额",
+                        region=Rect(.02, .10, .46, .22), confidence=.4),
+        )
+        targets = (*check_in.success_targets, *check_in.passive_success_targets,
+                   *(goal for stage in check_in.stages for goal in stage.action_targets), page_top)
+        for attempt in range(4):
+            if context.actions.wait_for_any(targets, timeout=0) is not None:
+                return True
+            if attempt == 3:
+                break
+            if not context.actions.swipe_down():
+                return False
+            context.timing.operation_delay()
+        # 页面已到达，缺少业务状态仍交公共状态机保留真实失败。
+        return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +187,7 @@ class HemaTheaterContentNavigation:
     def spec(self) -> AppSpec:
         return self.base.spec
 
+    @navigation_operation
     def go_home(self, context: AppContext, *, select_tab: bool = False) -> bool:
         if context.actions.exists(self.feed_marker, timeout=1.0):
             return True
@@ -79,11 +197,15 @@ class HemaTheaterContentNavigation:
             )
             if not self.base.go_home(context, select_tab=True):
                 return False
+        # 新版首页直接播放推荐短剧，返回首页后不能再点卡片坐标把视频暂停。
+        if context.actions.exists(self.feed_marker, timeout=1.0):
+            return True
         if not context.actions.tap_target(self.player_entry, timeout=2.0):
             return False
         context.wait_for_page()
         return context.actions.exists(self.feed_marker, timeout=3.0)
 
+    @navigation_operation
     def recover_home(self, context: AppContext) -> None:
         if self.go_home(context, select_tab=True):
             return
@@ -105,6 +227,7 @@ def hema_theater_spec() -> AppSpec:
     home_tab = target(
         "河马剧场首页标签",
         text_locator("首页底栏文本", "首页", region=Rect(0.0, 0.90, 0.20, 1.0)),
+        ocr_locator("首页底栏OCR", "首页", mode="exact", region=Rect(0.0, 0.90, 0.20, 1.0), confidence=0.4),
         coordinate_locator("首页底栏坐标", Point(0.10, 0.96)),
         required=True,
     )
@@ -113,6 +236,8 @@ def hema_theater_spec() -> AppSpec:
         id_locator("首页搜索ID", prefix + "iv_search"),
         id_locator("首页分类栏ID", prefix + "rv_tabs", priority=11),
         text_locator("首页热播文本", "热播", priority=20),
+        text_locator("首页推荐频道文本", "推荐", region=Rect(0.0, 0.03, 0.85, 0.16), priority=21),
+        ocr_locator("首页推荐频道OCR", "推荐", mode="exact", region=Rect(0.0, 0.03, 0.85, 0.16), confidence=0.4),
         ocr_locator(
             "首页热播OCR",
             "热播",
@@ -125,7 +250,6 @@ def hema_theater_spec() -> AppSpec:
     )
     feed_marker = target(
         "河马剧场短剧流标记",
-        id_locator("短剧容器ID", prefix + "container"),
         id_locator("视频画面ID", prefix + "root_textureview", priority=11),
         id_locator("剧名ID", prefix + "tv_name_new", priority=12),
         activity_locator(
@@ -133,6 +257,16 @@ def hema_theater_spec() -> AppSpec:
             r"NewPlayDetailActivity$",
             package_name=package_name,
             priority=20,
+        ),
+        ocr_locator(
+            "短剧集数局部OCR", r"第\s*\d+\s*集", mode="regex",
+            # 长简介会拉低整行置信度；先单独识别左侧集数，不降低识别门槛。
+            region=Rect(0.0, 0.72, 0.22, 0.90), confidence=0.4, priority=79,
+        ),
+        ocr_locator(
+            "短剧集数OCR", r"第\s*\d+\s*集", mode="regex",
+            # 首页推荐流的集数行比全屏播放器更高；从 .76 裁剪会切掉字头。
+            region=Rect(0.0, 0.72, 0.90, 0.94), confidence=0.4,
         ),
         required=True,
     )
@@ -161,6 +295,17 @@ def hema_theater_spec() -> AppSpec:
             confidence=0.45,
         ),
         required=True,
+    )
+    signin_panel = target(
+        "河马剧场保留签到面板",
+        text_locator("保留立即签到面板文本", "立即签到", contains=True,
+                     region=Rect(0.10, 0.62, 0.90, 0.74)),
+        text_locator("保留签到完成面板文本", "明日签到可领",
+                     region=Rect(0.10, 0.35, 0.55, 0.46)),
+        ocr_locator("保留立即签到面板OCR", r"立即签到\s*\+?\s*\d*\s*金币?", mode="regex",
+                    region=Rect(0.10, 0.62, 0.90, 0.74), confidence=0.4),
+        ocr_locator("保留签到完成面板OCR", "明日签到可领", mode="exact",
+                    region=Rect(0.10, 0.35, 0.55, 0.46), confidence=0.4),
     )
     ad_close = target(
         "河马剧场广告关闭",
@@ -231,13 +376,6 @@ def hema_theater_spec() -> AppSpec:
             coordinate_locator("待领取奖励关闭坐标", Point(0.855, 0.235)),
         ),
     )
-    leave_player = PopupDismissSpec(
-        marker=feed_marker,
-        close_target=target(
-            "河马剧场退出沉浸播放器",
-            coordinate_locator("播放器左上角返回坐标", Point(0.055, 0.077)),
-        ),
-    )
     return AppSpec(
         identity=AppIdentity("hema_theater", package_name, "河马剧场", "3.11.1"),
         display_name="河马剧场",
@@ -246,8 +384,10 @@ def hema_theater_spec() -> AppSpec:
             home_tab=home_tab,
             task_entry=task_entry,
             task_marker=task_marker,
+            task_preserve=(signin_panel,),
             launch_intercepts=(youth_mode, pending_reward),
-            home_intercepts=(youth_mode, pending_reward, leave_player),
+            # 播放器是正常内容页面，不能作为弹窗交给视频循环关闭。
+            home_intercepts=(youth_mode, pending_reward),
             reselect_home_tab=False,
             select_home_tab_before_task=False,
             home_page=PageSpec(
@@ -294,13 +434,26 @@ def hema_theater_spec() -> AppSpec:
                             ),
                         ),
                     ),
+                    commit_action=False,
+                    reopen_for_confirmation=True,
+                ),
+                CheckInStageSpec(
+                    "提交今日签到",
+                    (target(
+                        "河马剧场立即签到",
+                        text_locator("立即签到文本", "立即签到", contains=True,
+                                     region=Rect(0.10, 0.62, 0.90, 0.74)),
+                        ocr_locator("立即签到OCR", r"立即签到\s*\+?\s*\d*\s*金币?", mode="regex",
+                                    region=Rect(0.10, 0.62, 0.90, 0.74), confidence=0.4),
+                    ),),
                 ),
             ),
             success_targets=(
                 target(
                     "河马剧场签到到账",
-                    ocr_locator("签到到账OCR", "恭喜你获得", confidence=0.45),
-                    regex_locator("签到金币结果", r"\d+金币", priority=81),
+                    text_locator("签到完成面板文本", "明日签到可领", region=Rect(0.10, 0.35, 0.55, 0.46)),
+                    ocr_locator("签到完成面板OCR", "明日签到可领", mode="exact",
+                                region=Rect(0.10, 0.35, 0.55, 0.46), confidence=0.4),
                     required=True,
                 ),
             ),
@@ -425,6 +578,17 @@ def hema_theater_spec() -> AppSpec:
             result_wait_seconds=2.0,
         ),
         content=VideoContentSpec(
+            item_identity_targets=(target(
+                "河马短剧剧名身份",
+                id_locator("短剧剧名身份ID", prefix + "tv_name_new"),
+                ocr_locator("短剧剧名身份OCR", r".+[〉›>]", mode="regex",
+                            region=Rect(0.0, 0.70, 0.85, 0.86), confidence=0.4),
+            ), target(
+                "河马短剧内容身份",
+                regex_locator("短剧集数身份", r"第\s*\d+\s*集", region=Rect(0.0, 0.72, 0.90, 0.94)),
+                ocr_locator("短剧集数身份OCR", r"第\s*\d+\s*集", mode="regex",
+                            region=Rect(0.0, 0.72, 0.90, 0.94), confidence=0.4),
+            ),),
             feed_marker=feed_marker,
             ad_markers=(
                 target(
@@ -467,20 +631,10 @@ def create_plugin() -> ComposedAppPlugin:
     )
     content = VideoContentTask(spec.identity, video, content_navigation)
 
-    def go_fresh_task_page(context: AppContext) -> bool:
-        navigation.hard_restart_app(context)
-        return navigation.go_task_page(context)
-
     tasks = create_daily_task_set(
         spec,
         navigation=navigation,
         content_handler=content.run,
     )
-    tasks = replace(
-        tasks,
-        check_in=CheckInTask(spec, go_fresh_task_page).run,
-        balance=BalanceTask(spec, go_fresh_task_page).run,
-        withdrawal=WithdrawalTask(spec, go_fresh_task_page).run,
-        duration_reward=DurationRewardTask(spec, go_fresh_task_page).run,
-    )
+    tasks = replace(tasks, check_in=HemaCheckInTask(spec, HemaCheckInPageNavigator(spec, navigation)).run)
     return create_daily_plugin(spec, navigation=navigation, tasks=tasks)

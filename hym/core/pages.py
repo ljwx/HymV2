@@ -45,6 +45,8 @@ class PageMatchStatus(str, Enum):
     MATCHED = "matched"
     NOT_MATCHED = "not_matched"
     OBSERVATION_FAILED = "observation_failed"
+    NOT_READY = "not_ready"
+    OBSTRUCTED = "obstructed"
 
 
 @dataclass(frozen=True, slots=True)

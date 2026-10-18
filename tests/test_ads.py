@@ -63,6 +63,9 @@ class StubActions:
     def needs_screenshot(self, targets):
         return False
 
+    def wait_for_any(self, targets, *, timeout):
+        return self.resolve_many(targets)
+
     def resolve_many(self, targets, *, include_screenshot=False):
         self.screenshot_requests.append(include_screenshot)
         if targets and targets[0].target_id == self.start_target.target_id:
@@ -118,6 +121,9 @@ class ExitPromptActions:
     def needs_screenshot(self, targets):
         return False
 
+    def wait_for_any(self, targets, *, timeout):
+        return self.resolve_many(targets)
+
     def resolve_many(self, targets, *, include_screenshot=False):
         for target_spec in targets:
             if self._visible(target_spec):
@@ -163,8 +169,16 @@ class ExitPromptActions:
         return (
             (self.state == "ad" and target_spec == self.start_target)
             or (self.state == "prompt" and target_spec == self.prompt_target)
+            or (self.state == "prompt" and target_spec == self.prompt_close_target)
+            or (self.state == "prompt" and target_spec == self.prompt_continue_target)
             or (self.state == "exit" and target_spec == self.exit_target)
         )
+
+    def tap_resolved(self, resolved):
+        for candidate in (self.prompt_continue_target, self.prompt_close_target):
+            if candidate is not None and candidate.target_id == resolved.target_id:
+                return self.tap_first((candidate,), timeout=0) is not None
+        return False
 
 
 class CompletionExitPromptActions(ExitPromptActions):
@@ -212,13 +226,15 @@ class AdStateMachineTest(unittest.TestCase):
             events=events,
         )
 
-    def test_returns_success_after_recovering_to_exit_page(self):
+    def test_fallback_wait_and_exit_do_not_confirm_reward_completion(self):
         actions = StubActions(self.start_target, self.exit_target)
         context = self._context(actions)
 
         outcome = AdStateMachine().run(context, self.spec)
 
-        self.assertEqual(WorkflowStatus.SUCCESS, outcome.status)
+        self.assertEqual(WorkflowStatus.PARTIAL, outcome.status)
+        self.assertFalse(outcome.outputs['completion_verified'])
+        self.assertEqual(1, outcome.outputs['unverified_stages'])
         self.assertEqual([35], context.timing.clock.sleeps)
         self.assertEqual(1, len(actions.pressed))
         self.assertTrue(all(request is False for request in actions.screenshot_requests))
@@ -277,7 +293,7 @@ class AdStateMachineTest(unittest.TestCase):
 
         outcome = AdStateMachine().run(context, spec)
 
-        self.assertEqual(WorkflowStatus.SUCCESS, outcome.status)
+        self.assertEqual(WorkflowStatus.PARTIAL, outcome.status)
         self.assertEqual([35], context.timing.clock.sleeps)
         self.assertEqual([SystemKey.BACK], actions.pressed)
         self.assertEqual([prompt_close_target.target_id], actions.clicked)
@@ -297,6 +313,7 @@ class AdStateMachineTest(unittest.TestCase):
             prompt_continue_target,
         )
         context = self._context(actions)
+        context.option = lambda key, default: False if key == "reward_efficiency_enabled" else default
         spec = AdSpec(
             start_markers=(self.start_target,),
             continue_targets=(),
@@ -318,7 +335,8 @@ class AdStateMachineTest(unittest.TestCase):
 
         outcome = AdStateMachine().run(context, spec)
 
-        self.assertEqual(WorkflowStatus.SUCCESS, outcome.status)
+        self.assertEqual(WorkflowStatus.PARTIAL, outcome.status)
+        self.assertEqual(3, outcome.outputs['unverified_stages'])
         self.assertEqual([35] * 3, context.timing.clock.sleeps)
         self.assertEqual([SystemKey.BACK] * 3, actions.pressed)
         self.assertEqual(

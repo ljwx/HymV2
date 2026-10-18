@@ -5,7 +5,7 @@
 
 任务与限制：
 - 主线选择小说阅读，不用短视频替代；进入书籍后横向翻页，页数和停留时间均由配置控制。
-- 签到每天只提交一次，完成视频后以完成文案或签到入口消失作为成功证据。
+- 签到每天只提交一次，广告退出后仍需明确签到完成文案；入口消失不代表到账。
 - 广告失败只结束当前广告任务，不阻断阅读和余额记录。
 
 页面与状态标记：
@@ -18,11 +18,14 @@
 
 from __future__ import annotations
 
+from hym.runtime.navigation_budget import navigation_operation
+
 from dataclasses import dataclass, replace
 
 from hym.apps.app_specs.common import TaskPagePopupNavigator, text_target
 from hym.apps.plugin import ComposedAppPlugin, create_daily_plugin, create_daily_task_set
 from hym.apps.specs import (
+    AdExitStrategy,
     AdSpec,
     AppSpec,
     BalanceAssetSpec,
@@ -49,8 +52,10 @@ from hym.core.models import AppIdentity, Point, Rect, SwipeGesture, SystemKey, U
 from hym.core.pages import ObservationProfile, PageSpec
 from hym.core.targets import TargetSpec
 from hym.runtime.ads import AdStateMachine
+from hym.runtime.reward_policy import content_budget, run_optional_ad
 from hym.runtime.context import AppContext, DailyActionStatus
 from hym.runtime.navigation import NavigationController
+from hym.runtime.rewards import CheckInTask
 from hym.runtime.workflow import StepDefinition, StepOutcome
 
 
@@ -67,10 +72,66 @@ def _audio_reader_marker() -> TargetSpec:
     )
 
 
+def _jump_game_popup() -> PopupDismissSpec:
+    return PopupDismissSpec(
+        marker=target(
+            "番茄小说跳一跳活动弹窗",
+            text_locator("跳一跳活动文本", "玩跳一跳", contains=True),
+            ocr_locator(
+                "跳一跳活动OCR", r"玩跳一跳|跳一跳赢大额金币",
+                mode="regex", region=Rect(0.15, 0.14, 0.85, 0.36), confidence=0.4,
+            ),
+        ),
+        close_target=target(
+            "番茄小说跳一跳活动弹窗关闭",
+            query_locator("跳一跳关闭描述", options={"contains_desc": "close button", "clickable": True}),
+            ocr_locator(
+                "跳一跳底部关闭OCR", r"[×Xx✕✖]", mode="regex",
+                region=Rect(0.40, 0.64, 0.60, 0.86), confidence=0.3,
+            ),
+        ),
+    )
+
+
+def _sign_in_panel() -> PopupDismissSpec:
+    """任务页保留签到面板；离开福利中心阅读时才关闭。"""
+    return PopupDismissSpec(
+        marker=target(
+            "番茄小说今日签到面板",
+            text_locator("今日签到可领面板文本", "今日签到可领"),
+            ocr_locator("今日签到可领面板OCR", "今日签到可领", mode="exact",
+                        region=Rect(.08, .28, .42, .38), confidence=.4),
+        ),
+        close_target=target(
+            "番茄小说离开签到面板",
+            replace(query_locator("签到面板关闭描述", options={"contains_desc": "close button", "clickable": True}),
+                    region=Rect(.38, .72, .62, .83)),
+            ocr_locator("签到面板底部关闭OCR", r"[×Xx✕✖]", mode="regex",
+                        region=Rect(.40, .73, .60, .82), confidence=.3),
+            coordinate_locator("签到面板底部关闭坐标", Point(.50, .767)),
+        ),
+    )
+
+
 def fanqie_novel_spec() -> AppSpec:
     package_name = "com.dragon.read"
     prefix = f"{package_name}:id/"
     profile = ObservationProfile(UiTreeSource.APPLICATION)
+    meal_promotion = PopupDismissSpec(
+        marker=target(
+            "番茄小说限时加餐活动弹窗",
+            regex_locator("限时加餐标题文本", r"吃饭还能赚金币|限时加餐\s*\d+\s*金币"),
+            ocr_locator("限时加餐标题OCR", r"吃饭还能赚金币|限时加餐\s*\d+\s*金币",
+                        mode="regex", region=Rect(.10, .15, .90, .32), confidence=.4),
+        ),
+        close_target=target(
+            "番茄小说关闭限时加餐活动",
+            ocr_locator("限时加餐底部关闭OCR", r"[×Xx✕✖]", mode="regex",
+                        region=Rect(.40, .79, .60, .90), confidence=.3),
+            coordinate_locator("限时加餐底部关闭坐标", Point(.50, .855)),
+        ),
+    )
+    sign_in_panel = _sign_in_panel()
 
     home_tab = target(
         "番茄小说书城标签",
@@ -141,10 +202,12 @@ def fanqie_novel_spec() -> AppSpec:
     ad_close = target(
         "番茄小说广告关闭",
         text_locator("广告关闭文本", "关闭"),
+        ocr_locator("广告实际关闭符号OCR", r"^[×Xx✕✖]$", mode="regex",
+                    region=Rect(0.85, 0.02, 0.98, 0.14), confidence=0.3),
     )
     ad_close_fallback = target(
         "番茄小说广告关闭坐标兜底",
-        coordinate_locator("广告右上角关闭坐标", Point(0.94, 0.06)),
+        coordinate_locator("广告右上角关闭坐标", Point(0.91, 0.081)),
     )
     ad_exit_prompt = target(
         "番茄小说广告追加奖励弹窗",
@@ -175,7 +238,6 @@ def fanqie_novel_spec() -> AppSpec:
                     confidence=0.4,
                 ),
             ),
-            text_target("番茄小说广告页面", "广告", contains=True),
         ),
         completion_markers=(
             target(
@@ -184,7 +246,8 @@ def fanqie_novel_spec() -> AppSpec:
                 ocr_locator(
                     "广告领取成功OCR",
                     "领取成功",
-                    region=Rect(0.62, 0.02, 0.98, 0.14),
+                    # 排除右侧 X，避免局部 OCR 将“领取成功X”合并并降至低置信度。
+                    region=Rect(0.68, 0.05, 0.88, 0.11),
                     confidence=0.4,
                 ),
             ),
@@ -198,7 +261,7 @@ def fanqie_novel_spec() -> AppSpec:
         exit_prompt_close_targets=(ad_exit,),
         final_close_targets=(ad_exit, ad_close, ad_close_fallback),
         exit_targets=(task_marker, home_tab),
-        exit_after_wait_with_back=True,
+        exit_strategy=AdExitStrategy.CLOSE_FIRST,
         completion_wait_seconds=50.0,
         extra_rounds_min=1,
         extra_rounds_max=2,
@@ -212,6 +275,10 @@ def fanqie_novel_spec() -> AppSpec:
             home_tab=home_tab,
             task_entry=task_entry,
             task_marker=task_marker,
+            launch_intercepts=(meal_promotion,),
+            home_intercepts=(sign_in_panel, meal_promotion),
+            task_intercepts=(_jump_game_popup(), meal_promotion),
+            task_preserve=(sign_in_panel.marker,),
             reselect_home_tab=False,
             home_page=PageSpec(
                 "fanqie_novel.home",
@@ -228,6 +295,14 @@ def fanqie_novel_spec() -> AppSpec:
             ),
         ),
         check_in=CheckInSpec(
+            # 真实页面仍显示今日可领时，旧广告提交失败不能冻结整日签到。
+            retry_pending_once_if_not_done=True,
+            max_transitions=7,
+            not_done_targets=(target(
+                "番茄小说今日仍可签到",
+                ocr_locator("今日签到可领OCR", "今日签到可领", mode="exact",
+                            region=Rect(0.08, 0.28, 0.42, 0.38), confidence=0.4),
+            ),),
             stages=(
                 CheckInStageSpec(
                     "打开每日签到面板",
@@ -256,6 +331,7 @@ def fanqie_novel_spec() -> AppSpec:
                         ),
                     ),
                     commit_action=False,
+                    reopen_for_confirmation=True,
                 ),
                 CheckInStageSpec(
                     "观看视频完成签到",
@@ -286,6 +362,7 @@ def fanqie_novel_spec() -> AppSpec:
                             ),
                         ),
                     ),
+                    ad_after_action=True,
                 ),
             ),
             success_targets=(
@@ -296,11 +373,9 @@ def fanqie_novel_spec() -> AppSpec:
                     text_locator("明日再来文本", "明日再来", priority=21),
                     text_locator("明天再来文本", "明天再来", priority=22),
                     text_locator("明日可领文本", "明日可领", contains=True, priority=23),
-                    regex_locator("今日签到金币", r"今日签到领\d+金币", priority=22),
-                    regex_locator("连续签到天数", r"已连续签到[1-9]\d*天", priority=23),
                     ocr_locator(
-                        "签到奖励加倍OCR",
-                        r"(?:今日签到领\d+金币|奖励加倍惊喜|\d+金币打包带走)",
+                        "签到完成状态OCR",
+                        r"(?:今日已签到|签到成功|已签到|明[日天]再来|明日可领)",
                         mode="regex",
                         region=Rect(0.08, 0.12, 0.88, 0.38),
                         confidence=0.4,
@@ -388,6 +463,7 @@ class FanqieNovelContentTask:
         if content is None:
             return StepOutcome.failure("番茄小说缺少阅读规格")
         progress = context.step_progress("浏览内容")
+        budget = content_budget(context)
         audio_reader = _audio_reader_marker()
         resumed_reader = bool(progress) and context.actions.exists(
             content.detail_marker,
@@ -401,7 +477,8 @@ class FanqieNovelContentTask:
             context.timing.operation_delay()
             start_reading = text_target("番茄小说开始阅读提示", "左滑开始阅读", contains=True)
             if context.actions.exists(start_reading, timeout=1.5):
-                self._turn_page(context)
+                if not self._turn_page(context):
+                    return StepOutcome.failure("阅读引导横滑失败")
                 context.timing.operation_delay()
             if not context.actions.exists(content.detail_marker, timeout=3.0):
                 return StepOutcome.failure("进入书籍后没有识别到阅读页")
@@ -419,106 +496,39 @@ class FanqieNovelContentTask:
         else:
             audio_mode = progress.get("content_kind") == "audio_reader"
         pages = int(progress["target_pages"])
+        completed = int(progress.get("next_page", 1)) - 1
+        incomplete_reason = "阅读达到本轮时间预算，转去领取奖励"
         for index in range(int(progress.get("next_page", 1)), pages + 1):
-            context.timing.clock.sleep(
-                context.sample_seconds("novel_page_seconds", 8.0, 14.0, default_center=10.0)
-            )
+            seconds = context.sample_seconds("novel_page_seconds", 8.0, 14.0, default_center=10.0)
+            if not budget.allows(seconds):
+                break
+            context.timing.clock.sleep(seconds)
+            completed = index
             if index < pages and not audio_mode:
-                self._turn_page(context)
+                if not self._turn_page(context):
+                    incomplete_reason = "横向翻页失败，已结束本轮阅读"
+                    break
             progress["next_page"] = index + 1
             context.reach_safe_point("content.novel.page", page_index=index, target_pages=pages)
         context.actions.press(SystemKey.BACK)
         context.clear_step_progress("浏览内容")
         message = "真人讲书收听完成" if audio_mode else "小说阅读完成"
-        return StepOutcome.success(message, pages=pages, audio_mode=audio_mode)
+        return StepOutcome(
+            WorkflowStatus.SUCCESS if completed >= pages else WorkflowStatus.PARTIAL,
+            message if completed >= pages else incomplete_reason,
+            {"pages": completed, "requested_pages": pages, "audio_mode": audio_mode},
+        )
 
     @staticmethod
-    def _turn_page(context: AppContext) -> None:
-        context.session.swipe(
+    def _turn_page(context: AppContext) -> bool:
+        return context.actions.swipe(
             SwipeGesture(Point(0.82, 0.56), Point(0.18, 0.56), context.timing.swipe_duration())
         )
 
 
 @dataclass(frozen=True, slots=True)
-class FanqieNovelCheckInTask:
-    """常规两阶段签到：打开面板、看完视频并确认奖励。"""
-
-    spec: AppSpec
-    go_task_page: TaskPagePopupNavigator
-
-    def run(self, context: AppContext) -> StepOutcome:
-        if context.daily_value("check_in") is not None:
-            return StepOutcome(WorkflowStatus.ALREADY_DONE, "今天已经完成签到")
-        checkpoint = context.daily_action_status("check_in")
-        if checkpoint is DailyActionStatus.CONFIRMED:
-            context.mark_daily("check_in", True)
-            return StepOutcome(WorkflowStatus.ALREADY_DONE, "签到检查点显示今天已经完成")
-        if not self.go_task_page(context):
-            return StepOutcome.skipped("签到时无法进入任务页")
-
-        assert self.spec.check_in is not None
-        open_stage, video_stage = self.spec.check_in.stages
-        success = context.actions.resolve_many(
-            self.spec.check_in.success_targets,
-            include_screenshot=True,
-        )
-        if success is not None:
-            return self._confirm(context, "页面签到完成标记")
-
-        open_action = context.actions.resolve_many(open_stage.action_targets, include_screenshot=True)
-        video_action = context.actions.resolve_many(video_stage.action_targets, include_screenshot=True)
-        if checkpoint in {DailyActionStatus.PENDING_CONFIRMATION, DailyActionStatus.UNCERTAIN}:
-            if open_action is None:
-                return self._confirm(context, "签到入口已消失")
-            return StepOutcome.failure("签到提交状态不确定，页面仍有签到入口")
-        if open_action is not None and open_action[1].target is not None:
-            if not context.actions.tap_resolved(open_action[1].target):
-                return StepOutcome.failure("打开签到面板失败")
-            context.timing.operation_delay()
-            video_action = context.actions.resolve_many(video_stage.action_targets, include_screenshot=True)
-        elif video_action is None or video_action[1].target is None:
-            return StepOutcome.skipped("当前页面没有可领取或已完成的签到状态")
-        if video_action is None or video_action[1].target is None:
-            return StepOutcome.failure("签到面板没有找到看视频签到按钮")
-        context.mark_daily_action(
-            "check_in",
-            DailyActionStatus.PENDING_CONFIRMATION,
-            workflow_id="daily",
-            step_id="每日签到",
-            stage_id=video_stage.stage_id,
-        )
-        if not context.actions.tap_resolved(video_action[1].target):
-            context.mark_daily_action("check_in", DailyActionStatus.UNCERTAIN)
-            return StepOutcome.failure("看视频签到按钮点击失败")
-        context.timing.operation_delay()
-        assert self.spec.ad is not None
-        ad_result = AdStateMachine().run(context, self.spec.ad)
-        if ad_result.status not in {WorkflowStatus.SUCCESS, WorkflowStatus.PARTIAL}:
-            context.mark_daily_action("check_in", DailyActionStatus.UNCERTAIN)
-            return StepOutcome.failure("签到广告未能正常完成")
-        return self._confirm(context, "签到广告奖励完成")
-
-    @staticmethod
-    def _confirm(context: AppContext, evidence: str) -> StepOutcome:
-        context.mark_daily_action(
-            "check_in",
-            DailyActionStatus.CONFIRMED,
-            workflow_id="daily",
-            step_id="每日签到",
-            evidence=evidence,
-        )
-        context.mark_daily("check_in", True)
-        context.emit(
-            "reward.check_in.recorded",
-            "签到结果记录",
-            "今日签到成功",
-            workflow_id="daily",
-            step_id="每日签到",
-            status="success",
-            data={"evidence": evidence},
-        )
-        return StepOutcome.success("签到完成")
-
+class FanqieNovelCheckInTask(CheckInTask):
+    """复用公共等待和弹窗处理，广告阶段结束后独立核对签到结果。"""
 
 @dataclass(frozen=True, slots=True)
 class FanqieNovelChestRewardTask:
@@ -568,8 +578,9 @@ class FanqieNovelChestRewardTask:
                 priority=81,
             ),
         )
-        selected_high_reward = context.actions.tap_target(high_reward, timeout=2.0)
-        if not selected_high_reward:
+        def activate():
+            if context.actions.tap_target(high_reward, timeout=2.0):
+                return True
             selection_popup = target(
                 "番茄小说宝箱奖励选择弹窗",
                 text_locator("选择宝箱奖励文本", "请选择宝箱奖励", contains=True),
@@ -585,15 +596,21 @@ class FanqieNovelChestRewardTask:
                 include_screenshot=True,
             ) is not None:
                 # 该弹窗由画布渲染，按钮 OCR 偶发漏字；确认弹窗后再点右侧高档。
-                selected_high_reward = context.actions.tap_target(
+                return context.actions.tap_target(
                     target(
                         "番茄小说宝箱视频高奖励坐标",
                         coordinate_locator("宝箱右侧高奖励坐标", Point(0.71, 0.60)),
                     ),
                     timeout=1.0,
                 )
+            return False
 
-        if not selected_high_reward:
+        assert self.spec.ad is not None
+        result = run_optional_ad(context, self.spec.ad, "番茄任务页宝箱", activate)
+        if result.status is WorkflowStatus.SKIPPED:
+            context.actions.press(SystemKey.BACK)
+            return result
+        if result.outputs.get("entry_confirmed") is False:
             jump_game = target(
                 "番茄小说宝箱跳一跳推广",
                 ocr_locator(
@@ -619,9 +636,6 @@ class FanqieNovelChestRewardTask:
             context.actions.press(SystemKey.BACK)
             context.timing.operation_delay()
             return StepOutcome.skipped("宝箱弹窗没有视频高奖励选项，已关闭并跳过")
-        context.timing.operation_delay()
-        assert self.spec.ad is not None
-        result = AdStateMachine().run(context, self.spec.ad)
         received = target(
             "番茄小说宝箱奖励到账弹窗",
             text_locator("宝箱奖励到账文本", "恭喜获得开宝箱奖励", contains=True),
@@ -684,10 +698,10 @@ class FanqieNovelChestRewardTask:
                 "宝箱广告已观看，但没有识别到到账弹窗或冷却状态",
                 {"ad_status": result.status.value},
             )
-        return StepOutcome.failure(
+        return StepOutcome(
+            WorkflowStatus.RETRYABLE_FAILURE,
             "任务页宝箱高奖励未能确认到账",
-            ad_status=result.status.value,
-            ad_message=result.message,
+            {"ad_status": result.status.value, "ad_message": result.message},
         )
 
 
@@ -770,7 +784,7 @@ class FanqieNovelMealSubsidyTask:
 
 @dataclass(frozen=True, slots=True)
 class FanqieNovelTaskPageNavigator:
-    """进入任务页时优先领取会遮挡整页的加倍视频奖励。"""
+    """导航只关闭遮挡；加倍视频作为独立的可选奖励处理。"""
 
     base: TaskPagePopupNavigator
     bonus_action: TargetSpec
@@ -789,6 +803,7 @@ class FanqieNovelTaskPageNavigator:
     def popups(self) -> tuple[PopupDismissSpec, ...]:
         return self.base.popups
 
+    @navigation_operation
     def __call__(self, context: AppContext) -> bool:
         if not self.base(context):
             return False
@@ -799,28 +814,38 @@ class FanqieNovelTaskPageNavigator:
         if resolved is None or resolved[1].target is None:
             return True
 
+        context.actions.tap_target(self.bonus_close, timeout=1.0)
+        context.timing.operation_delay()
+        return self.base(context)
+
+    def claim_bonus(self, context: AppContext) -> StepOutcome:
+        if not self.base(context):
+            return StepOutcome.skipped("加倍奖励入口暂不可用")
+        resolved = context.actions.resolve_many((self.bonus_action,), include_screenshot=True)
+        if resolved is None or resolved[1].target is None:
+            return StepOutcome.skipped("当前没有任务页加倍视频奖励")
         attempt_key = "task_bonus_video_attempted"
         if context.daily_value(attempt_key) is not None:
             context.actions.tap_target(self.bonus_close, timeout=1.0)
-            context.timing.operation_delay()
-            return self.base(context)
-        if not context.actions.tap_resolved(resolved[1].target):
-            return False
+            return StepOutcome.skipped("今天已经尝试过任务页加倍奖励")
 
-        context.mark_daily(attempt_key, True)
-        context.timing.operation_delay()
-        result = AdStateMachine().run(context, self.ad)
-        if result.status in {WorkflowStatus.SUCCESS, WorkflowStatus.PARTIAL}:
+        def activate():
+            context.mark_daily(attempt_key, True)
+            return context.actions.tap_resolved(resolved[1].target)
+
+        result = run_optional_ad(context, self.ad, "任务页加倍视频奖励", activate,
+                                 evidence=resolved[1].target.evidence)
+        if result.status is WorkflowStatus.SUCCESS:
             context.record_reward(
                 "fanqie_task_bonus_video",
                 "番茄任务页加倍视频奖励已领取",
                 workflow_id="daily",
                 step_id="任务页加倍视频奖励",
             )
-        else:
+        elif result.status is not WorkflowStatus.PARTIAL:
             context.actions.tap_target(self.bonus_close, timeout=1.0)
             context.timing.operation_delay()
-        return self.base(context)
+        return result
 
 
 def create_plugin() -> ComposedAppPlugin:
@@ -841,26 +866,11 @@ def create_plugin() -> ComposedAppPlugin:
         "番茄小说任务页加倍视频奖励关闭",
         query_locator(
             "加倍视频奖励关闭描述",
-            options={"content_desc": "close button", "clickable": True},
+            options={"contains_desc": "close button", "clickable": True},
         ),
         coordinate_locator("加倍视频奖励底部关闭坐标", Point(0.50, 0.86)),
     )
-    jump_game_popup = PopupDismissSpec(
-        marker=target(
-            "番茄小说跳一跳活动弹窗",
-            ocr_locator(
-                "跳一跳活动OCR",
-                r"(?:玩跳一跳|跳一跳赢大额金币)",
-                mode="regex",
-                region=Rect(0.15, 0.14, 0.85, 0.36),
-                confidence=0.4,
-            ),
-        ),
-        close_target=target(
-            "番茄小说跳一跳活弹窗关闭",
-            coordinate_locator("跳一跳底部关闭坐标", Point(0.50, 0.69)),
-        ),
-    )
+    jump_game_popup = _jump_game_popup()
     reservation_popup = PopupDismissSpec(
         marker=text_target("番茄小说预约礼包弹窗", "预约最高领", contains=True),
         close_target=target(
@@ -907,18 +917,15 @@ def create_plugin() -> ComposedAppPlugin:
     def extra_steps(context: AppContext):
         return (
             StepDefinition(
-                "领取饭点补贴",
-                "领取当前饭点直接金币",
-                FanqieNovelMealSubsidyTask(task_page).run,
-                recovery=navigation.recover_home,
-                task_scope=TaskScope.FULL_ONLY,
-            ),
-            StepDefinition(
                 "领取任务页宝箱",
                 "领取任务页宝箱",
                 FanqieNovelChestRewardTask(spec, task_page).run,
                 recovery=navigation.recover_home,
                 task_scope=TaskScope.FULL_ONLY,
+            ),
+            StepDefinition(
+                "任务页加倍视频奖励", "任务页加倍视频奖励", task_page.claim_bonus,
+                recovery=navigation.recover_home, task_scope=TaskScope.FULL_ONLY,
             ),
         )
 
@@ -927,4 +934,8 @@ def create_plugin() -> ComposedAppPlugin:
         navigation=navigation,
         tasks=tasks,
         extra_steps=extra_steps,
+        ready_steps=lambda _: (StepDefinition(
+            "领取饭点补贴", "领取当前饭点直接金币", FanqieNovelMealSubsidyTask(task_page).run,
+            recovery=navigation.recover_home, task_scope=TaskScope.FULL_ONLY,
+        ),),
     )

@@ -45,6 +45,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
+from hym.runtime.navigation_budget import navigation_operation
+
 from hym.apps.app_specs.common import FRAME, IMAGE, TEXT, text_target
 from hym.apps.plugin import ComposedAppPlugin, create_daily_plugin, create_daily_task_set
 from hym.apps.specs import (
@@ -365,6 +367,7 @@ class QutoutiaoTaskPageNavigator:
     spec: AppSpec
     navigation: NavigationController
 
+    @navigation_operation
     def __call__(self, context: AppContext) -> bool:
         recovered_ad = False
         for attempt in range(2):

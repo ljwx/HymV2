@@ -1,5 +1,6 @@
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -10,6 +11,37 @@ from hym.core.models import AppIdentity, ArtifactRef, DeviceDescriptor
 
 
 class DurableHttpEventSinkTest(unittest.TestCase):
+    def test_slow_upload_does_not_block_events_or_drop_concurrent_appends(self):
+        entered = threading.Event()
+        release = threading.Event()
+        uploaded = []
+
+        def send(method, url, headers, body):
+            entered.set()
+            self.assertTrue(release.wait(2))
+            uploaded.extend(event["event_id"] for event in json.loads(body)["events"])
+            return b"{}"
+
+        with tempfile.TemporaryDirectory() as directory:
+            queue = Path(directory) / "queue.jsonl"
+            sink = self._sink(queue, send, background=True)
+            sink.emit(self._event("first", "step.started"))
+            self.assertTrue(entered.wait(2))
+            appended = threading.Event()
+            writer = threading.Thread(target=lambda: (
+                sink.emit(self._event("second", "step.finished")), appended.set()
+            ))
+            writer.start()
+            try:
+                self.assertTrue(appended.wait(1), "网络请求不应持有本地队列锁")
+                self.assertEqual(2, len(queue.read_text().splitlines()))
+            finally:
+                release.set()
+                writer.join(2)
+                sink.flush()
+            self.assertEqual(["first", "second"], uploaded)
+            self.assertFalse(queue.exists())
+
     def test_progress_event_uploads_immediately_and_removes_queue(self):
         requests = []
 
@@ -162,7 +194,7 @@ class DurableHttpEventSinkTest(unittest.TestCase):
             self.assertEqual(b"png", requests[1][3])
 
     @staticmethod
-    def _sink(queue, sender):
+    def _sink(queue, sender, *, background=False):
         return DurableHttpEventSink(
             ReportingSettings(
                 enabled=True,
@@ -181,6 +213,7 @@ class DurableHttpEventSinkTest(unittest.TestCase):
                 ),
             ),
             sender=sender,
+            background=background,
         )
 
     @staticmethod

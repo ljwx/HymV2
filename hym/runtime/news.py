@@ -7,6 +7,7 @@ from hym.core.models import SystemKey, WorkflowStatus
 from hym.core.pages import PageSpec
 from hym.runtime.context import AppContext
 from hym.runtime.navigation import NavigationController
+from hym.runtime.reward_policy import content_budget
 from hym.runtime.workflow import StepOutcome
 
 
@@ -18,6 +19,7 @@ class NewsContentTask:
     navigation: NavigationController
 
     def run(self, context: AppContext) -> StepOutcome:
+        budget = content_budget(context)
         if not self.navigation.go_home(context, select_tab=True):
             return StepOutcome.failure("无法进入新闻首页")
         progress = context.step_progress("浏览内容")
@@ -39,6 +41,8 @@ class NewsContentTask:
             observation_profile=context.observation_profile,
         )
         for index in range(int(progress.get("next_index", 1)), count + 1):
+            if not budget.allows():
+                break
             if not context.actions.tap_target(self.spec.feed_item, timeout=2.0):
                 context.actions.swipe_up()
                 context.timing.operation_delay()
@@ -116,4 +120,8 @@ class NewsContentTask:
                 {"requested": count},
             )
         context.clear_step_progress("浏览内容")
-        return StepOutcome.success("文章浏览完成", requested=count, viewed=viewed)
+        return StepOutcome(
+            WorkflowStatus.SUCCESS if viewed >= count else WorkflowStatus.PARTIAL,
+            "文章浏览完成" if viewed >= count else "已完成部分文章，转去领取奖励",
+            {"requested": count, "viewed": viewed},
+        )

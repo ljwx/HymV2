@@ -1,0 +1,1680 @@
+"""使用真实定位器和延迟页面验证弹窗、慢加载与签到反证。"""
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import pytest
+
+from hym.apps.app_specs.common import TaskPagePopupNavigator, text_target
+from hym.apps.app_specs.kuaishou import KuaishouCheckInTask, kuaishou_spec
+from hym.apps.app_specs.fanqie_novel import FanqieNovelCheckInTask, fanqie_novel_spec, _jump_game_popup, _sign_in_panel
+from hym.apps.app_specs.hema_theater import HemaCheckInPageNavigator, HemaCheckInTask, hema_theater_spec
+from hym.apps.app_specs.douyin import douyin_spec
+from hym.apps.app_specs.baidu_audio import BaiduAudioCheckInTask, BaiduAudioTaskPageNavigator, baidu_audio_spec
+from hym.apps.app_specs.baidu_lite import BaiduLiteNavigationController, baidu_lite_spec
+from hym.apps.specs import AdSpec, CheckInStageSpec, PopupDismissSpec
+from hym.apps.targets import ocr_locator, target, text_locator
+from hym.core.config import AppRunSettings, BehaviorSettings
+from hym.core.events import InMemoryEventSink
+from hym.core.models import ActionResult, ActionStatus, ActivityInfo, ArtifactRef, DeviceDescriptor, ImageFrame, Observation, ObservationResult, OcrText, Point, Rect, UiNode, WorkflowStatus
+from hym.locators.hybrid import HybridLocator
+from hym.runtime.actions import ActionController
+from hym.runtime.behavior import BehaviorTiming
+from hym.runtime.context import AppContext, DailyActionStatus
+from hym.runtime.navigation import NavigationController
+from hym.runtime.rewards import CheckInTask
+from hym.runtime.ads import AdStateMachine
+from hym.runtime.video import VideoContentClassifier, VideoContentKind, VideoContentTask
+from hym.runtime.workflow import StepOutcome
+from hym.testing import DeterministicRandom, FakeClock, InMemoryStateStore
+
+
+def label(name, text=None, description=None, class_name=None):
+    return UiNode(name, None, text=text, description=description, class_name=class_name,
+                  bounds=Rect(0.2, 0.3, 0.8, 0.7), visible=True)
+
+
+class ChangingSession:
+    descriptor = DeviceDescriptor('slow-device')
+    activity = ActivityInfo('com.kuaishou.nebula', 'KwaiRnActivity')
+
+    def __init__(self, clock, nodes):
+        self.clock = clock
+        self.nodes = nodes
+        self.phase = 0
+        self.taps = 0
+        self.backs = 0
+        self.observations = 0
+        self.screenshots = 0
+        self.action_at = None
+        self.requests = []
+
+    def observe(self, request):
+        self.requests.append(request)
+        self.observations += 1
+        self.screenshots += int(request.include_screenshot)
+        return ObservationResult(ActionStatus.SUCCESS, Observation(
+            self.descriptor.device_id,
+            self.activity,
+            ui_nodes=tuple(self.nodes(self)),
+        ))
+
+    def tap(self, point, duration):
+        self.taps += 1
+        self.phase += 1
+        self.action_at = self.clock.now()
+        return ActionResult.success('tap')
+
+    def press(self, key):
+        self.backs += 1
+        self.phase += 1
+        return ActionResult.success('press')
+
+    def swipe(self, gesture):
+        self.phase += 1
+        return ActionResult.success('swipe')
+
+
+def setup(nodes, *, spec_factory=kuaishou_spec, **options):
+    clock = FakeClock()
+    session = ChangingSession(clock, nodes)
+    spec = spec_factory()
+    if spec.identity.app_id != 'kuaishou':
+        session.activity = ActivityInfo(spec.identity.package_name, 'MainActivity')
+    random = DeterministicRandom()
+    context = AppContext(
+        app=spec.identity, settings=AppRunSettings(spec.identity.app_id, options=options),
+        session=session, timing=BehaviorTiming(BehaviorSettings(), clock, random),
+        random_source=random, state=InMemoryStateStore(), events=InMemoryEventSink(),
+        diagnostics=SimpleNamespace(capture=lambda *args, **kwargs: ()),
+    )
+    context.actions = ActionController(context, HybridLocator(random))
+    return context, session, spec
+
+
+def test_unknown_submitted_signin_defers_repeated_reads_and_accepts_late_receipt():
+    context, session, spec = setup(lambda _: (), check_in_state_timeout_seconds=0,
+                                    check_in_confirmation_cooldown_seconds=60)
+    context.mark_daily_action('check_in', DailyActionStatus.PENDING_CONFIRMATION)
+    navigate = Mock(return_value=True)
+    first = CheckInTask(spec, navigate).run(context)
+    assert first.status is WorkflowStatus.RETRYABLE_FAILURE
+    observations = session.observations
+    record = context.action_records.read('check_in')
+    assert record['submission_attempts'] == 1
+    assert record['correction_attempts'] == 0
+    second = CheckInTask(spec, navigate).run(context)
+    assert second.status is WorkflowStatus.RETRYABLE_FAILURE
+    assert second.outputs['reward_state'] == 'unconfirmed'
+    assert session.observations == observations
+    assert navigate.call_count == 1
+    assert session.taps == 0
+
+    session.nodes = lambda _: (label('done', '今日已签到'),)
+    context.timing.clock.sleep(61)
+    final = CheckInTask(spec, navigate).run(context)
+    assert final.status is WorkflowStatus.SUCCESS
+    assert navigate.call_count == 2
+    assert session.taps == 0
+    assert context.action_records.read('check_in')['submission_attempts'] == 1
+    assert context.daily_action_status('check_in') is DailyActionStatus.CONFIRMED
+
+
+def test_one_cached_frame_cannot_authorize_a_signin_correction():
+    context, session, spec = pending_signin_context(lambda _: (
+        label('eligible', '今日签到可领'), label('submit', '看视频签到'),
+    ))
+    original = context.actions.observe_for
+    def same_frame(*args, **kwargs):
+        return replace(original(*args, **kwargs), observation_id='one-frame')
+    with patch.object(context.actions, 'observe_for', side_effect=same_frame):
+        result = CheckInTask(spec, lambda _: True).run(context)
+    assert result.status is WorkflowStatus.RETRYABLE_FAILURE
+    assert session.taps == 0
+    assert context.action_records.read('check_in')['correction_attempts'] == 0
+
+
+def test_signin_submission_is_not_clicked_when_journal_write_fails():
+    context, session, spec = setup(lambda _: (label('claim', '立即签到'),),
+                                    check_in_state_timeout_seconds=0)
+    with patch.object(context.state, 'set', side_effect=OSError('磁盘写入失败')):
+        with pytest.raises(OSError):
+            CheckInTask(spec, lambda _: True).run(context)
+    assert session.taps == 0
+
+
+def test_old_panel_open_checkpoint_does_not_consume_a_real_submission():
+    context, session, spec = setup(lambda current: (
+        (label('submit', '提交签到'),) if not current.taps else (label('done', '今日已签到'),)
+    ), spec_factory=fanqie_novel_spec, check_in_state_timeout_seconds=0)
+    spec = replace(spec, navigation=replace(spec.navigation, task_intercepts=()), check_in=replace(
+        spec.check_in, pre_ad_attempts=0, close_target=None, post_ad_target=None,
+        stages=(CheckInStageSpec('打开面板', (text_target('open', '打开签到'),), commit_action=False),
+                CheckInStageSpec('提交', (text_target('submit', '提交签到'),))),
+        success_targets=(text_target('done', '今日已签到'),),
+    ))
+    context.mark_daily_action('check_in', DailyActionStatus.PENDING_CONFIRMATION,
+                              stage_id='打开面板', target_id='open')
+    result = CheckInTask(spec, lambda _: True).run(context)
+    assert result.status is WorkflowStatus.SUCCESS
+    assert session.taps == 1
+    assert context.action_records.read('check_in')['submission_attempts'] == 1
+    assert context.action_records.read('check_in')['correction_attempts'] == 0
+
+
+def test_contradictory_completion_cache_cannot_allow_a_third_submission():
+    context, session, spec = pending_signin_context(lambda _: (
+        label('eligible', '今日签到可领'), label('submit', '看视频签到'),
+    ))
+    context.mark_daily_action('check_in', DailyActionStatus.PENDING_CONFIRMATION)
+    context.action_records.correct('check_in')
+    context.mark_daily_action('check_in', DailyActionStatus.PENDING_CONFIRMATION)
+    context.mark_daily_action('check_in', DailyActionStatus.CONFIRMED)
+    spec = replace(spec, check_in=replace(spec.check_in, revalidate_cached=True))
+    result = CheckInTask(spec, lambda _: True).run(context)
+    assert result.status is WorkflowStatus.NO_PROGRESS
+    assert context.daily_action_status('check_in') is DailyActionStatus.UNCERTAIN
+    assert context.action_records.read('check_in')['submission_attempts'] == 2
+    assert session.taps == 0
+
+
+def test_navigation_reports_not_ready_and_does_not_repeat_entry():
+    from hym.core.navigation import NavigationStatus
+    from hym.runtime.task_navigation import navigate_task_page
+    context, session, spec = setup(lambda _: TASK[:1], page_ready_timeout_seconds=1)
+    result = navigate_task_page(context, NavigationController(spec).go_task_page)
+    assert result.status is NavigationStatus.NOT_READY
+    assert session.taps == session.backs == 0
+
+
+def test_failed_app_validation_cannot_reuse_inner_navigation_success():
+    from hym.core.navigation import NavigationResult, NavigationStatus
+    from hym.runtime.task_navigation import navigate_task_page, record_navigation
+    context, _, _ = setup(lambda _: TASK)
+    def app_validation(current):
+        record_navigation(current, NavigationResult(NavigationStatus.REACHED))
+        return False
+    result = navigate_task_page(context, app_validation)
+    assert result.status is NavigationStatus.UNKNOWN
+    assert not result.reached
+
+
+def test_navigation_passes_only_remaining_time_to_device_reads():
+    context, session, _ = setup(lambda _: (), observation_timeout_seconds=20)
+    started = context.timing.clock.now()
+    original = session.observe
+    def slow_read(request):
+        context.timing.clock.sleep(.6)
+        return original(request)
+    session.observe = slow_read
+    with context.navigation_budget.scope('任务页', 3):
+        context.actions.wait_until((), lambda _: None, timeout=2, poll_interval=.2)
+    timeouts = [request.timeout_seconds for request in session.requests]
+    assert timeouts[0] == 3
+    assert timeouts[-1] < timeouts[0]
+    assert (context.timing.clock.now() - started).total_seconds() <= 2.2
+
+
+def test_slow_first_observation_can_finish_even_when_poll_window_is_shorter():
+    context, session, _ = setup(lambda _: (label('claim', '领取'),))
+    original = session.observe
+    def capture(request):
+        context.timing.clock.sleep(3)
+        return original(request)
+    session.observe = capture
+    found = context.actions.wait_for_any((text_target('claim', '领取'),), timeout=2)
+    assert found is not None
+    assert session.observations == 1
+    assert session.requests[0].timeout_seconds == 12
+
+
+@pytest.mark.parametrize('reported', [WorkflowStatus.SKIPPED, WorkflowStatus.SUCCESS])
+def test_daily_workflow_does_not_hide_a_checkin_without_a_completion_record(reported):
+    from hym.apps.daily import DailyTaskSet, DailyWorkflowBuilder
+    from hym.runtime.workflow import WorkflowExecutor
+    context, session, spec = setup(lambda _: TASK)
+    builder = DailyWorkflowBuilder(spec, NavigationController(spec), DailyTaskSet(
+        check_in=lambda _: StepOutcome(reported, '入口暂未识别'),
+    ))
+    result = WorkflowExecutor().run(context, 'daily', '签到', builder.build_business_steps(context))
+    assert result.status is WorkflowStatus.NO_PROGRESS
+    assert result.outputs['reward_states'] == {'每日签到': 'unconfirmed'}
+    assert session.observations == session.taps == 0
+
+
+def test_locator_query_typo_is_rejected_before_any_device_action():
+    from hym.core.targets import LocatorKind, LocatorSpec
+    with pytest.raises(ValueError, match='content_desc'):
+        LocatorSpec('关闭按钮', LocatorKind.UI_QUERY, options={'content_desc': 'close', 'clickable': True})
+
+
+TASK = (label('title', '任务中心'), label('content', '日常任务'))
+
+
+@pytest.mark.parametrize('row_y', [.64, .80])
+@pytest.mark.parametrize('native', [True, False])
+@pytest.mark.parametrize('day', ['今日', '明日'])
+def test_douyin_wallet_entry_follows_signin_row_and_ignores_neighbor_claim_buttons(row_y, native, day):
+    context, _, spec = setup(lambda _: (), spec_factory=douyin_spec)
+    nodes = [replace(label('meal', '去领取'), bounds=Rect(.77, row_y - .16, .95, row_y - .10))]
+    if native:
+        nodes.append(replace(label('signin-description', description=f'{day}签到立即领11金币，做任务最高领34461金币'),
+                             bounds=Rect(.16, row_y + .005, .71, row_y + .045)))
+    observation = Observation(
+        context.device_id, ActivityInfo(spec.identity.package_name, 'SplashActivity'),
+        ui_nodes=tuple(nodes), ocr_texts=() if native else (
+            OcrText('天天领金币', Rect(.16, row_y - .035, .40, row_y - .015), 1, 'vision'),
+            OcrText('去领取', Rect(.77, row_y - .16, .95, row_y - .10), 1, 'vision'),
+        ),
+    )
+
+    state = CheckInTask(spec, lambda _: True)._match_state(
+        context, spec.check_in, spec.check_in.stages, observation, committed=False,
+    )
+
+    assert state is not None and state[0] == 'action'
+    assert state[1].stage_id == '打开钱包签到页'
+    assert not state[1].commit_action
+    point = state[3].target.point
+    assert .8 < point.x < .92 and abs(point.y - row_y) < .03
+
+
+def test_douyin_other_claim_rows_cannot_become_wallet_signin_entry():
+    context, _, spec = setup(lambda _: (), spec_factory=douyin_spec)
+    observation = Observation(
+        context.device_id, ActivityInfo(spec.identity.package_name, 'SplashActivity'),
+        ui_nodes=(label('meal', '吃饭打卡赚金币'), label('claim', '去领取')),
+        ocr_texts=(OcrText('去领取', Rect(.77, .77, .95, .82), 1, 'vision'),),
+    )
+    assert CheckInTask(spec, lambda _: True)._match_state(
+        context, spec.check_in, spec.check_in.stages, observation, committed=False,
+    ) is None
+
+
+def test_douyin_wallet_reopen_uses_title_crop_when_full_row_ocr_merges_amount():
+    context, session, spec = setup(lambda _: (), spec_factory=douyin_spec)
+    def recognize(frame, region):
+        if region == Rect(.12, .45, .41, .92):
+            return (OcrText('天天领金币', Rect(.161, .767, .371, .786), .5, 'vision'),)
+        return (OcrText('天天领金币 ¥ 最高35935', Rect(.159, .765, .641, .790), .3, 'vision'),)
+    context.actions = ActionController(context, HybridLocator(
+        context.random, ocr_engine=SimpleNamespace(recognize=recognize),
+    ))
+    observation = Observation(context.device_id, session.activity,
+                              screenshot=ImageFrame(1, 1, b'\x00\x00\x00'))
+    stages = tuple(s for s in spec.check_in.stages if s.reopen_for_confirmation and not s.commit_action)
+
+    state = CheckInTask(spec, lambda _: True)._match_state(
+        context, spec.check_in, stages, observation, committed=True,
+    )
+
+    assert state is not None and state[0] == 'action'
+    assert state[1].stage_id == '打开钱包签到页'
+    assert .8 < state[3].target.point.x < .90
+    assert .79 < state[3].target.point.y < .82
+    assert session.taps == 0
+
+
+@pytest.mark.parametrize('evidence', ['今日已领', '明日再领'])
+def test_douyin_wallet_completion_uses_local_crop_without_lowering_confidence(evidence):
+    context, _, spec = setup(lambda _: (), spec_factory=douyin_spec)
+    local = Rect(.68, .29, .91, .35) if evidence == '今日已领' else Rect(.04, .28, .40, .37)
+    bounds = Rect(.72, .31, .87, .328) if evidence == '今日已领' else Rect(.108, .309, .278, .329)
+    def recognize(frame, region):
+        if region == local:
+            return (OcrText(evidence, bounds, .5 if evidence == '今日已领' else 1, 'vision'),)
+        # 当天原图大区域的真实输出：浅色“已”误作“己”，另一行与金额合并且置信度不足。
+        return (
+            OcrText('今日己领', Rect(.72, .31, .87, .328), .3, 'vision'),
+            OcrText('明日再领 ¥12', Rect(.108, .31, .38, .329), .3, 'vision'),
+        )
+    context.actions.locator = HybridLocator(context.random, ocr_engine=SimpleNamespace(recognize=recognize))
+    observation = Observation(context.device_id, ActivityInfo(spec.identity.package_name, 'CJLiveDummyActivity'),
+                              screenshot=ImageFrame(1, 1, b'\0\0\0'))
+    target = spec.check_in.success_targets[0]
+    old = replace(target, locators=tuple(l for l in target.locators if '局部OCR' not in l.strategy_id))
+
+    assert not context.actions.resolve_in(old, observation).found
+    state = CheckInTask(spec, lambda _: True)._match_state(
+        context, spec.check_in, (), observation, committed=True,
+    )
+    assert state is not None and state[0] == 'success'
+    assert state[3].target.strategy_id == f'钱包{evidence}局部OCR'
+
+
+def test_douyin_pending_signin_reopens_wallet_for_confirmation_without_resubmitting():
+    def nodes(current):
+        if current.phase:
+            return (replace(label('claimed', '今日已领'), bounds=Rect(.72, .31, .87, .33)),)
+        return (
+            label('title', '天天领金币'),
+            replace(label('description', description='今日签到立即领11金币，做任务最高领34461金币'),
+                    bounds=Rect(.16, .80, .71, .84)),
+        )
+    context, session, spec = setup(nodes, spec_factory=douyin_spec, check_in_state_timeout_seconds=0)
+    context.mark_daily_action('check_in', DailyActionStatus.UNCERTAIN,
+                              stage_id='领取今日签到金币', target_id='抖音钱包今日领取')
+
+    outcome = CheckInTask(spec, lambda _: True).run(context)
+
+    assert outcome.status is WorkflowStatus.SUCCESS
+    assert session.taps == 1  # 唯一点击是重新打开结果页。
+    assert session.backs == 1
+    assert context.daily_action_status('check_in') is DailyActionStatus.CONFIRMED
+    stages = [e.data['stage_id'] for e in context.events.events
+              if e.event_type == 'reward.check_in.stage.matched']
+    assert stages == ['打开钱包签到页']
+
+
+@pytest.mark.parametrize('popup_factory', [_jump_game_popup, _sign_in_panel])
+@pytest.mark.parametrize('close_present', [True, False])
+def test_fanqie_close_description_never_resolves_an_unrelated_clickable_button(popup_factory, close_present):
+    context, _, _ = setup(lambda _: (), spec_factory=fanqie_novel_spec)
+    # 两个控件均在关闭区域，只有描述区分“继续签到”与真正的关闭按钮。
+    nodes = [replace(label('submit', description='继续签到'), clickable=True,
+                     bounds=Rect(.40, .73, .60, .80))]
+    if close_present:
+        nodes.append(replace(label('close', description='close button'), clickable=True,
+                             bounds=Rect(.46, .75, .54, .79)))
+    popup = popup_factory()
+    observation = Observation(context.device_id, context.session.activity, ui_nodes=tuple(nodes))
+
+    resolved = context.actions.resolve_in(popup.close_target, observation)
+
+    if close_present:
+        assert resolved.found and resolved.target.metadata['node_id'] == 'close'
+    else:
+        # 已有受标题保护的坐标兜底可以保留，但绝不能把无关原生按钮当关闭按钮。
+        assert not resolved.found or '坐标' in resolved.target.strategy_id
+
+
+@pytest.mark.parametrize('popup_visible', [True, False])
+def test_fanqie_meal_campaign_close_requires_its_title(popup_visible):
+    context, session, spec = setup(lambda _: (), spec_factory=fanqie_novel_spec)
+    popup = spec.navigation.task_intercepts[-1]
+    observation = Observation(context.device_id, session.activity, ocr_texts=(
+        OcrText('吃饭还能赚金币', Rect(.30, .186, .70, .219), 1, 'vision'),
+    ) if popup_visible else ())
+
+    closed = NavigationController.dismiss_popup_in(context, (popup,), observation)
+
+    assert bool(closed) is popup_visible
+    assert session.taps == int(popup_visible)
+    assert context.daily_value('check_in') is None
+
+
+@pytest.mark.parametrize('tap_changes_page', [True, False])
+def test_ad_prompt_uses_current_visual_target_and_only_confirms_observed_exit(tap_changes_page):
+    start = target('广告播放', text_locator('播放文本', '广告播放'))
+    strong = target('坚持退出', ocr_locator('退出OCR', '坚持退出', mode='exact'))
+    weak = target('关闭结构', text_locator('弱结构替身', '关闭结构'))
+    exit_target = target('任务页', text_locator('任务文本', '任务中心'))
+    context, session, _ = setup(lambda s: (
+        (label('playing', '广告播放'),) if s.phase == 0 else
+        (label('weak', '关闭结构'),) if s.phase == 1 else TASK
+    ), ad_fallback_wait_seconds=0)
+    # 真正的截图 OCR 位于明确的退出按钮；原生观察只剩另一个结构关闭点。
+    context.actions.locator = HybridLocator(
+        context.random, ocr_engine=SimpleNamespace(recognize=lambda *args: ()),
+    )
+    original_observe = session.observe
+    def observe(request):
+        result = original_observe(request)
+        if session.phase == 1 and request.include_screenshot:
+            return replace(result, observation=replace(result.observation, ocr_texts=(
+                OcrText('坚持退出', Rect(.3, .65, .7, .75), 1, 'vision'),
+            )))
+        return result
+    session.observe = observe
+    clicked = []
+    def tap(point, duration):
+        clicked.append(point)
+        if tap_changes_page and point.y > .6:
+            session.phase = 2
+        return ActionResult.success('tap')
+    session.tap = tap
+    spec = AdSpec(
+        start_markers=(start,), continue_targets=(), next_sequences=(),
+        close_targets=(), final_close_targets=(), exit_targets=(exit_target,),
+        exit_prompt_markers=(strong, weak), exit_prompt_close_targets=(strong, weak),
+        exit_after_wait_with_back=True, max_cycles=3, max_back_attempts=0,
+    )
+
+    outcome = AdStateMachine().run(context, spec)
+
+    assert clicked and all(point.y > .6 for point in clicked)
+    # 入场一帧、状态循环三帧；失败时另有最终退出检查，点击不重新读取。
+    assert session.observations == (4 if tap_changes_page else 5)
+    events = [event.event_type for event in context.events.events]
+    assert 'ad.exit.prompt.close.requested' in events
+    assert ('ad.exit.prompt.closed' in events) is tap_changes_page
+    assert outcome.status is (WorkflowStatus.PARTIAL if tap_changes_page else WorkflowStatus.RETRYABLE_FAILURE)
+
+
+@pytest.mark.parametrize('pending', [False, True])
+def test_unrecognized_signin_keeps_the_judged_observation_without_more_device_reads(pending):
+    context, session, spec = setup(lambda _: TASK, check_in_state_timeout_seconds=0)
+    if pending:
+        context.mark_daily_action('check_in', DailyActionStatus.PENDING_CONFIRMATION,
+                                  stage_id='领取签到奖励')
+    artifact = ArtifactRef('unknown-signin', '页面结构', '/evidence.json', 'application/json')
+    context.diagnostics.capture = Mock(return_value=(artifact,))
+    with patch.object(context.actions, 'observe_for', wraps=context.actions.observe_for) as observe:
+        outcome = CheckInTask(spec, lambda _: True).run(context)
+
+    assert session.observations == observe.call_count == 1
+    assert session.taps == session.backs == 0
+    assert outcome.status is (WorkflowStatus.RETRYABLE_FAILURE if pending else WorkflowStatus.NO_PROGRESS)
+    assert outcome.outputs['reward_state'] == 'unconfirmed'
+    assert outcome.artifacts == (artifact,)
+    snapshot = context.diagnostics.capture.call_args.kwargs['observation']
+    assert snapshot.ui_nodes == TASK
+    assert context.daily_value('check_in') is None
+    event = next(e for e in context.events.events if e.event_type == 'reward.check_in.unrecognized')
+    assert event.artifacts == (artifact,)
+    assert event.data['committed'] is pending
+    assert event.status == 'uncertain'
+
+
+@pytest.mark.parametrize('top', [.746, .80])
+def test_hema_recommendation_and_fullscreen_episode_rows_are_countable(top):
+    context, _, spec = setup(lambda _: (), spec_factory=hema_theater_spec)
+    observation = Observation(
+        context.device_id, ActivityInfo(spec.identity.package_name, 'MainActivity'),
+        ocr_texts=(OcrText('第1集 苏晚一岁时被遗弃…展开', Rect(.03, top, .81, top + .024), .5, 'vision'),),
+    )
+    result = VideoContentClassifier().classify(context, spec.video, observation)
+    assert result.kind is VideoContentKind.NORMAL
+    assert result.matched_target_id == spec.video.feed_marker.target_id
+    identity = context.actions.resolve_in(spec.video.item_identity_targets[1], observation)
+    assert identity.found
+    assert identity.target.evidence == '第1集 苏晚一岁时被遗弃…展开'
+
+
+def test_task_entry_waits_through_transient_launcher_without_backing_out():
+    context, session, spec = setup(lambda _: (), page_ready_timeout_seconds=12)
+    def nodes(current):
+        if current.phase == 0:
+            current.activity = ActivityInfo(spec.identity.package_name, 'HomeActivity')
+            return (replace(label('home', '首页'), bounds=Rect(0, .9, .2, 1)),)
+        ready = (current.clock.now() - current.action_at).total_seconds() >= 6
+        current.activity = (ActivityInfo(spec.identity.package_name, 'KwaiRnActivity') if ready
+                            else ActivityInfo('com.huawei.android.launcher', 'NewSimpleLauncher'))
+        return TASK if ready else ()
+    session.nodes = nodes
+    session.activity = ActivityInfo(spec.identity.package_name, 'HomeActivity')
+    with patch.object(NavigationController, 'go_home', return_value=True):
+        assert NavigationController(spec).go_task_page(context)
+    assert session.backs == 0
+    assert session.taps == 1
+
+
+def test_novel_task_navigation_preserves_pending_signin_panel():
+    context, session, spec = setup(lambda _: (
+        label('task', '福利中心'), label('panel', '今日签到可领'),
+    ), spec_factory=fanqie_novel_spec)
+    context.mark_daily_action('check_in', DailyActionStatus.UNCERTAIN,
+                              workflow_id='daily', step_id='每日签到')
+
+    assert NavigationController(spec).go_task_page(context)
+    assert session.taps == session.backs == 0
+    assert context.daily_action_status('check_in') is DailyActionStatus.UNCERTAIN
+
+
+def test_novel_home_navigation_closes_pending_signin_panel_without_claiming_it():
+    def nodes(session):
+        if session.phase == 0:
+            return (label('task', '福利中心'), label('panel', '今日签到可领'))
+        return (
+            replace(label('home', '书城'), bounds=Rect(0, .91, .2, .99)),
+            UiNode('book', None, resource_id='com.dragon.read:id/gb1', clickable=True,
+                   bounds=Rect(.1, .3, .9, .7)),
+        )
+
+    context, session, spec = setup(nodes, spec_factory=fanqie_novel_spec)
+    context.mark_daily_action('check_in', DailyActionStatus.UNCERTAIN,
+                              workflow_id='daily', step_id='每日签到')
+    with patch.object(session, 'tap', wraps=session.tap) as tap:
+        assert NavigationController(spec).go_home(context, select_tab=True)
+
+    assert session.taps == 1 and session.backs == 0
+    assert .73 < tap.call_args.args[0].y < .82
+    assert context.daily_value('check_in') is None
+    assert context.daily_action_status('check_in') is DailyActionStatus.UNCERTAIN
+
+
+@pytest.mark.parametrize('native_home_visible', [False, True])
+def test_home_navigation_checks_canvas_intercept_even_with_native_only_home_markers(native_home_visible):
+    book = UiNode('book', None, resource_id='com.dragon.read:id/gb1', clickable=True,
+                  bounds=Rect(.1, .3, .9, .7))
+    home = replace(label('home', '书城'), bounds=Rect(0, .91, .2, .99))
+    def nodes(session):
+        if session.phase or native_home_visible:
+            return (home, book)
+        return (label('task', '福利中心'),)
+
+    context, session, spec = setup(nodes, spec_factory=fanqie_novel_spec)
+    context.actions = ActionController(context, HybridLocator(
+        DeterministicRandom(), ocr_engine=SimpleNamespace(),
+    ))
+    original_observe = session.observe
+    def observe(request):
+        result = original_observe(request)
+        if request.include_screenshot and session.phase == 0:
+            return replace(result, observation=replace(result.observation, ocr_texts=(
+                OcrText('今日签到可领', Rect(.10, .31, .35, .35), .95, 'test'),
+            )))
+        return result
+    session.observe = observe
+    context.mark_daily_action('check_in', DailyActionStatus.UNCERTAIN)
+
+    assert NavigationController(spec).go_home(context, select_tab=True)
+    assert session.screenshots >= 1
+    assert session.taps == 1 and session.backs == 0
+    assert context.daily_action_status('check_in') is DailyActionStatus.UNCERTAIN
+
+
+def test_native_home_without_declared_canvas_intercept_needs_no_screenshot():
+    context, session, spec = setup(lambda _: (
+        replace(label('home', '书城'), bounds=Rect(0, .91, .2, .99)),
+        UiNode('book', None, resource_id='com.dragon.read:id/gb1', clickable=True,
+               bounds=Rect(.1, .3, .9, .7)),
+    ), spec_factory=fanqie_novel_spec)
+    spec = replace(spec, navigation=replace(spec.navigation, home_intercepts=()))
+
+    assert NavigationController(spec).go_home(context, select_tab=True)
+    assert session.screenshots == session.taps == session.backs == 0
+
+
+def test_hema_signin_navigation_scrolls_until_entry_is_visible_without_submitting():
+    def nodes(session):
+        return (label('task', '福利中心'),) + (
+            (replace(label('entry', '去签到'), bounds=Rect(.75, .35, .95, .45)),)
+            if session.phase else ()
+        )
+
+    context, session, spec = setup(nodes, spec_factory=hema_theater_spec)
+    context.mark_daily_action('check_in', DailyActionStatus.UNCERTAIN,
+                              workflow_id='daily', step_id='每日签到')
+    with patch.object(session, 'swipe', wraps=session.swipe) as swipe:
+        assert HemaCheckInPageNavigator(spec, NavigationController(spec))(context)
+
+    swipe.assert_called_once()
+    assert swipe.call_args.args[0].start.y < swipe.call_args.args[0].end.y
+    assert session.taps == 0
+    assert context.daily_action_status('check_in') is DailyActionStatus.UNCERTAIN
+
+
+def test_hema_signin_navigation_leaves_existing_claim_panel_in_place():
+    context, session, spec = setup(lambda _: (
+        label('task', '福利中心'),
+        replace(label('panel', '立即签到+988金币'), bounds=Rect(.2, .65, .8, .72)),
+    ), spec_factory=hema_theater_spec)
+    with patch.object(session, 'swipe', wraps=session.swipe) as swipe:
+        assert HemaCheckInPageNavigator(spec, NavigationController(spec))(context)
+
+    swipe.assert_not_called()
+    assert session.taps == session.backs == 0
+
+
+def test_canvas_promotion_is_closed_before_accepting_native_task_page_behind_it():
+    context, session, spec = setup(lambda _: (label('task', '福利中心'),),
+                                    spec_factory=fanqie_novel_spec)
+    context.actions = ActionController(context, HybridLocator(
+        context.random, ocr_engine=SimpleNamespace(recognize=lambda *args: ()),
+    ))
+    original = context.actions.observe
+    def visual(observation):
+        current = original(include_ui_tree=False, include_screenshot=True)
+        return replace(current, ocr_texts=(
+            OcrText('玩跳一跳', Rect(.25, .16, .59, .22), .5, 'test'),
+            OcrText('×', Rect(.47, .778, .53, .804), .3, 'test'),
+        ) if session.phase == 0 else ())
+    points = []
+    tap = session.tap
+    def record_tap(point, duration):
+        points.append(point)
+        return tap(point, duration)
+    session.tap = record_tap
+    with patch.object(context.actions, 'with_screenshot', side_effect=visual):
+        assert NavigationController(spec).go_task_page(context)
+    assert session.taps == 1
+    assert .77 < points[0].y < .81
+    assert session.backs == 0
+
+
+def test_audio_boost_overlay_is_closed_before_accepting_task_page():
+    context, session, spec = setup(lambda _: (label('task', '精选福利'),),
+                                    spec_factory=baidu_audio_spec)
+    context.actions = ActionController(context, HybridLocator(
+        context.random, ocr_engine=SimpleNamespace(recognize=lambda *args: ()),
+    ))
+    original = context.actions.observe
+    def visual(observation):
+        current = original(include_ui_tree=False, include_screenshot=True)
+        return replace(current, ocr_texts=(
+            OcrText('送你一个翻倍特权', Rect(.31, .284, .69, .307), 1.0, 'test'),
+            OcrText('X', Rect(.809, .26, .846, .279), .3, 'test'),
+        ) if session.phase == 0 else ())
+    points = []
+    tap = session.tap
+    def record_tap(point, duration):
+        points.append(point)
+        return tap(point, duration)
+    session.tap = record_tap
+    with patch.object(context.actions, 'with_screenshot', side_effect=visual):
+        assert NavigationController(spec).go_task_page(context)
+    assert session.taps == 1
+    assert .80 < points[0].x < .85 and .26 < points[0].y < .28
+    assert session.backs == 0
+
+
+@pytest.mark.parametrize('visible', [True, False])
+def test_audio_thirty_day_challenge_is_closed_only_with_its_own_title(visible):
+    context, session, spec = setup(lambda _: (label('task', '精选福利'),),
+                                  spec_factory=baidu_audio_spec)
+    context.actions.locator = HybridLocator(
+        context.random, ocr_engine=SimpleNamespace(recognize=lambda *args: ()),
+    )
+    original = context.actions.observe
+    def visual(observation):
+        current = original(include_ui_tree=False, include_screenshot=True)
+        return replace(current, ocr_texts=(
+            OcrText('连续签到30天，必得20元', Rect(.20, .23, .80, .26), 1, 'vision'),
+        ) if visible and session.phase == 0 else ())
+    points = []
+    original_tap = session.tap
+    def tap(point, duration):
+        points.append(point)
+        return original_tap(point, duration)
+    session.tap = tap
+    with patch.object(context.actions, 'with_screenshot', side_effect=visual):
+        assert NavigationController(spec).go_task_page(context)
+    assert session.taps == int(visible)
+    assert not points or (.88 < points[0].x < .90 and .13 < points[0].y < .14)
+    assert session.backs == 0
+    assert context.daily_value('check_in') is None
+
+
+def test_hema_expected_signin_dialog_is_kept_for_business_state_machine():
+    dialog = UiNode('signin-dialog', None, class_name='android.app.Dialog',
+                    bounds=Rect(.05, .3, .95, .8), visible=True)
+    submit = UiNode('submit', 'signin-dialog', text='立即签到 +988金币',
+                    bounds=Rect(.15, .64, .85, .72), visible=True)
+    context, session, spec = setup(lambda _: (dialog, submit), spec_factory=hema_theater_spec)
+
+    assert NavigationController(spec).go_task_page(context)
+
+    assert session.taps == 0
+
+
+def test_hema_signin_navigation_does_not_scroll_again_when_already_at_top():
+    context, session, spec = setup(lambda _: (
+        replace(label('top', '金币余额(币)'), bounds=Rect(.04, .12, .28, .16)),
+    ), spec_factory=hema_theater_spec)
+    with patch.object(NavigationController, 'go_task_page', return_value=True):
+        assert HemaCheckInPageNavigator(spec, NavigationController(spec))(context)
+    assert session.phase == 0
+    assert session.observations == 1
+    assert session.taps == 0
+
+
+def hema_receipt(context, *, date=None, package=None, amount='+1888', heading='账户明细'):
+    return Observation(context.device_id, ActivityInfo(package or context.app.package_name), ocr_texts=(
+        OcrText(heading, Rect(.3, .06, .6, .09), .99, 'fake'),
+        OcrText('签到任务赠送', Rect(.05, .60, .40, .62), .99, 'fake'),
+        OcrText(date or context.business_date.isoformat(), Rect(.05, .63, .25, .65), .99, 'fake'),
+        OcrText(amount, Rect(.8, .60, .95, .62), .99, 'fake'),
+    ))
+
+
+@pytest.mark.parametrize('date,package,amount,heading', [
+    (None, None, '+1888', '账户明细'),
+    ('2000-01-01', None, '+1888', '账户明细'),
+    (None, 'com.other', '+1888', '账户明细'),
+    (None, None, '-1888', '账户明细'),
+    (None, None, '+1888', '其他页面'),
+])
+def test_hema_receipt_requires_today_same_app_ledger_and_positive_amount(date, package, amount, heading):
+    context, session, spec = setup(lambda _: (), spec_factory=hema_theater_spec)
+    observation = hema_receipt(context, date=date, package=package, amount=amount, heading=heading)
+    result = HemaCheckInTask(spec, lambda _: True)._receipt_in(context, observation)
+    assert bool(result) == (date is package is None and amount == '+1888' and heading == '账户明细')
+
+
+def test_hema_receipt_cannot_borrow_today_date_or_amount_from_another_row():
+    context, session, spec = setup(lambda _: (), spec_factory=hema_theater_spec)
+    old = hema_receipt(context, date='2000-01-01')
+    observation = replace(old, ocr_texts=old.ocr_texts + (
+        OcrText(context.business_date.isoformat(), Rect(.05, .76, .25, .78), .99, 'fake'),
+    ))
+    assert HemaCheckInTask(spec, lambda _: True)._receipt_in(context, observation) is None
+    other_row_amount = replace(hema_receipt(context), ocr_texts=tuple(
+        replace(item, bounds=Rect(.8, .76, .95, .78)) if item.text == '+1888' else item
+        for item in hema_receipt(context).ocr_texts
+    ))
+    assert HemaCheckInTask(spec, lambda _: True)._receipt_in(context, other_row_amount) is None
+
+
+def test_hema_reconciles_pending_from_receipt_without_committing_again():
+    context, session, spec = setup(lambda _: (), spec_factory=hema_theater_spec)
+    context.mark_daily_action('check_in', DailyActionStatus.PENDING_CONFIRMATION, stage_id='提交今日签到')
+    observation = hema_receipt(context)
+    task = HemaCheckInTask(spec, lambda _: True)
+    evidence = task._receipt_in(context, observation)
+    with patch.object(HemaCheckInTask, '_find_receipt', return_value=(observation, evidence)):
+        result = task.run(context)
+    assert result.status is WorkflowStatus.ALREADY_DONE
+    assert session.taps == 0
+    assert context.daily_action_status('check_in') is DailyActionStatus.CONFIRMED
+    assert context.daily_value('action:check_in')['details']['evidence_kind'] == 'dated_receipt'
+
+
+def test_hema_missing_receipt_keeps_pending_without_false_confirmation():
+    context, session, spec = setup(lambda _: (), spec_factory=hema_theater_spec)
+    context.mark_daily_action('check_in', DailyActionStatus.UNCERTAIN, stage_id='提交今日签到')
+    with patch.object(HemaCheckInTask, '_find_receipt', return_value=None):
+        result = HemaCheckInTask(spec, lambda _: True).run(context)
+    assert result.status is WorkflowStatus.RETRYABLE_FAILURE
+    assert context.daily_action_status('check_in') is DailyActionStatus.UNCERTAIN
+    assert session.taps == 0
+    assert session.backs == 0
+
+
+def test_promotion_arriving_after_navigation_does_not_receive_background_signin_tap():
+    context, session, spec = setup(lambda s: (
+        (label('open', '去签到'),) if s.phase < 2 else
+        (label('video', '看视频签到'),) if s.phase == 2 else
+        (label('done', '今日已签到'),)
+    ), spec_factory=fanqie_novel_spec)
+    context.actions = ActionController(context, HybridLocator(
+        context.random, ocr_engine=SimpleNamespace(recognize=lambda *args: ()),
+    ))
+    original = context.actions.observe
+    def visual(observation):
+        current = original(include_ui_tree=True, include_screenshot=True)
+        return replace(current, ocr_texts=(
+            OcrText('玩跳一跳', Rect(.25, .16, .59, .22), .5, 'test'),
+            OcrText('×', Rect(.47, .778, .53, .804), .3, 'test'),
+        ) if session.phase == 0 else (OcrText('清晰页面', Rect(0, 0, .1, .1), 1, 'test'),))
+    taps = []
+    tap = session.tap
+    def record_tap(point, duration):
+        taps.append((point, context.daily_action_status('check_in')))
+        return tap(point, duration)
+    session.tap = record_tap
+    with patch.object(context.actions, 'with_screenshot', side_effect=visual), patch(
+        'hym.runtime.rewards.AdStateMachine.run', return_value=StepOutcome.success('广告结束'),
+    ):
+        outcome = FanqieNovelCheckInTask(spec, lambda _: True).run(context)
+    assert outcome.status is WorkflowStatus.SUCCESS
+    assert len(taps) == 4
+    assert .77 < taps[0][0].y < .81
+    assert [status for _, status in taps] == [
+        DailyActionStatus.NOT_STARTED, DailyActionStatus.NOT_STARTED,
+        DailyActionStatus.PENDING_CONFIRMATION, DailyActionStatus.CONFIRMED,
+    ]
+
+
+def test_failed_navigation_is_not_replayed_by_the_next_task_but_recovers_when_ready():
+    context, session, spec = setup(lambda _: (), task_navigation_retry_cooldown_seconds=45)
+    navigation = NavigationController(spec)
+    with patch.object(NavigationController, 'go_home', return_value=False) as home:
+        assert not navigation.go_task_page(context)
+        assert not navigation.go_task_page(context)
+        assert home.call_count == 1
+        # 失败缓存不会阻止已经加载完成的真实任务页。
+        session.nodes = lambda _: TASK
+        assert navigation.go_task_page(context)
+        assert home.call_count == 1
+    assert session.backs == session.taps == 0
+
+
+def test_failed_navigation_retry_window_expires_without_being_extended_by_callers():
+    context, session, spec = setup(lambda _: (), task_navigation_retry_cooldown_seconds=45)
+    navigation = NavigationController(spec)
+    with patch.object(NavigationController, 'go_home', return_value=False) as home:
+        assert not navigation.go_task_page(context)
+        context.timing.clock.sleep(30)
+        assert not navigation.go_task_page(context)
+        assert home.call_count == 1
+        context.timing.clock.sleep(16)
+        assert not navigation.go_task_page(context)
+        assert home.call_count == 2
+
+
+def hema_signin_nodes(session):
+    if session.phase == 0:
+        return (replace(label('entry', '去签到'), bounds=Rect(.8, .36, .95, .45)),)
+    if session.phase == 1:
+        return (replace(label('submit', '立即签到 +988金币'), bounds=Rect(.2, .66, .8, .72)),)
+    return (replace(label('done', '已签到'), bounds=Rect(.8, .36, .95, .45)),)
+
+
+def test_hema_opens_panel_before_committing_signin():
+    context, session, spec = setup(hema_signin_nodes, spec_factory=hema_theater_spec)
+    outcome = CheckInTask(spec, lambda _: True).run(context)
+    assert outcome.status is WorkflowStatus.SUCCESS
+    assert session.taps == 2
+    assert context.daily_action_status('check_in') is DailyActionStatus.CONFIRMED
+
+
+def test_hema_new_completion_panel_reconciles_pending_signin_without_another_tap():
+    context, session, spec = setup(lambda _: (
+        replace(label('tomorrow', '明日签到可领'), bounds=Rect(.15, .38, .38, .42)),
+        label('calendar', '已连续签到1/7天'),
+    ), spec_factory=hema_theater_spec)
+    context.mark_daily_action('check_in', DailyActionStatus.UNCERTAIN,
+                              stage_id='提交今日签到', target_id='河马剧场立即签到')
+    assert CheckInTask(spec, lambda _: True).run(context).status is WorkflowStatus.SUCCESS
+    assert session.taps == 0
+    assert context.daily_action_status('check_in') is DailyActionStatus.CONFIRMED
+
+
+def test_pending_hema_can_reopen_result_panel_without_resubmitting():
+    def nodes(session):
+        if session.phase == 0:
+            return (replace(label('entry', '去签到'), bounds=Rect(.8, .36, .95, .45)),)
+        return (replace(label('done', '明日签到可领'), bounds=Rect(.15, .38, .38, .42)),)
+    context, session, spec = setup(nodes, spec_factory=hema_theater_spec)
+    context.mark_daily_action('check_in', DailyActionStatus.UNCERTAIN,
+                              stage_id='提交今日签到', target_id='河马剧场立即签到')
+    assert CheckInTask(spec, lambda _: True).run(context).status is WorkflowStatus.SUCCESS
+    assert session.taps == 1
+
+
+def test_pending_signin_does_not_repeat_other_noncommit_actions():
+    context, session, spec = setup(hema_signin_nodes, spec_factory=hema_theater_spec,
+                                    check_in_state_timeout_seconds=0)
+    stages = tuple(replace(s, reopen_for_confirmation=False) for s in spec.check_in.stages)
+    spec = replace(spec, check_in=replace(spec.check_in, stages=stages))
+    context.mark_daily_action('check_in', DailyActionStatus.UNCERTAIN,
+                              stage_id='提交今日签到', target_id='河马剧场立即签到')
+    assert CheckInTask(spec, lambda _: True).run(context).status is WorkflowStatus.RETRYABLE_FAILURE
+    assert session.taps == 0
+
+
+def test_old_panel_open_checkpoint_can_continue_but_actual_submission_is_not_replayed():
+    for stage, target_id, should_submit in (
+        ('领取新人签到', '河马剧场签到领取按钮', True),
+        ('提交今日签到', '河马剧场立即签到', False),
+    ):
+        context, session, spec = setup(hema_signin_nodes, spec_factory=hema_theater_spec)
+        session.phase = 1
+        context.mark_daily_action('check_in', DailyActionStatus.UNCERTAIN,
+                                  stage_id=stage, target_id=target_id)
+        outcome = CheckInTask(spec, lambda _: True).run(context)
+        assert session.taps == int(should_submit)
+        assert (outcome.status is WorkflowStatus.SUCCESS) is should_submit
+
+
+def test_douyin_shared_activity_and_viewpager_are_not_proof_of_video_feed():
+    context, session, spec = setup(lambda _: (
+        replace(label('pager', class_name='ViewPager'), resource_id='com.ss.android.ugc.aweme.lite:id/viewpager'),
+    ), spec_factory=douyin_spec)
+    session.activity = ActivityInfo(spec.identity.package_name, 'SplashActivity')
+    current = context.actions.observe(include_ui_tree=True, include_screenshot=False)
+    assert not context.actions.resolve_in(spec.video.feed_marker, current).found
+    assert not context.actions.resolve_in(spec.navigation.home_marker, current).found
+
+
+def test_douyin_dimmed_feed_label_is_recognized_only_in_header():
+    context, session, spec = setup(lambda _: (), spec_factory=douyin_spec)
+    current = context.actions.observe(include_ui_tree=True, include_screenshot=False)
+    header = OcrText('推荐', Rect(.566, .057, .683, .084), .3, 'macos_vision')
+    assert context.actions.resolve_in(spec.video.feed_marker, replace(current, ocr_texts=(header,))).found
+    body = replace(header, bounds=Rect(.566, .55, .683, .58))
+    assert not context.actions.resolve_in(spec.video.feed_marker, replace(current, ocr_texts=(body,))).found
+
+
+def test_video_waits_for_delayed_feed_controls_after_swipe():
+    from hym.apps.app_specs.common import text_target
+    context, session, spec = setup(lambda _: (), spec_factory=douyin_spec,
+                                   content_count_min=1, content_count_max=1,
+                                   video_content_ready_timeout_seconds=3)
+    session.activity = ActivityInfo(spec.identity.package_name, 'SplashActivity')
+    started = session.clock.now()
+    session.nodes = lambda s: ((label('feed', '播放中'),)
+                               if (s.clock.now() - started).total_seconds() >= 2 else ())
+    video = replace(spec.video, feed_marker=text_target('播放控件', '播放中'),
+                    ad_markers=(), long_markers=(), normal_markers=(), interaction=None)
+    spec = replace(spec, content=video, navigation=replace(spec.navigation, task_marker=None, task_entry=None))
+    navigation = NavigationController(spec)
+    with patch.object(NavigationController, 'go_home', return_value=True):
+        outcome = VideoContentTask(spec.identity, video, navigation).run(context)
+    assert outcome.status is WorkflowStatus.SUCCESS
+    assert outcome.outputs['viewed'] == 1
+    assert not any(e.event_type == 'content.item.skipped' for e in context.events.events)
+
+
+@pytest.mark.parametrize('text,bounds,matched', [
+    ('现金：29.78', Rect(.331, .062, .532, .081), True),
+    ('金币：2124', Rect(.076, .062, .267, .081), False),
+    ('提醒签到', Rect(.331, .062, .532, .081), False),
+    ('现金：29.78', Rect(.331, .30, .532, .32), False),
+])
+def test_baidu_audio_scrolled_task_page_uses_its_sticky_cash_header(text, bounds, matched):
+    context, session, spec = setup(lambda _: (), spec_factory=baidu_audio_spec)
+    observation = Observation(context.device_id, session.activity,
+                              ocr_texts=(OcrText(text, bounds, 1, 'vision'),))
+
+    assert context.actions.match_page(spec.navigation.task_page, observation=observation).matched is matched
+    assert all(not context.actions.resolve_in(t, observation).found for t in spec.check_in.success_targets)
+    assert session.taps == session.backs == 0
+
+
+def test_baidu_audio_sticky_task_header_avoids_reentering_or_back_recovery():
+    context, session, spec = setup(lambda _: (), spec_factory=baidu_audio_spec)
+    original = session.observe
+    def observe(request):
+        result = original(request)
+        return replace(result, observation=replace(result.observation, ocr_texts=(
+            OcrText('现金：29.78', Rect(.331, .062, .532, .081), 1, 'vision'),
+        )))
+
+    with patch.object(session, 'observe', side_effect=observe):
+        assert NavigationController(spec).go_task_page(context)
+
+    assert session.taps == session.backs == 0
+    assert not any(e.event_type == 'navigation.task_entry.retrying' for e in context.events.events)
+    assert context.daily_value('check_in') is None
+
+
+def test_baidu_audio_video_rewards_are_not_signin_evidence():
+    context, session, spec = setup(lambda _: (
+        label('offer', '连续看视频奖励'), label('tomorrow', '明日500金币已备好'),
+    ), spec_factory=baidu_audio_spec)
+    observation = context.actions.observe(include_ui_tree=True, include_screenshot=False)
+    assert all(not context.actions.resolve_in(t, observation).found for t in spec.check_in.success_targets)
+
+
+@pytest.mark.parametrize('stuck', [True, False])
+def test_audio_player_source_returns_first_and_restarts_only_if_still_stuck(stuck):
+    def nodes(current):
+        if current.phase and not stuck:
+            return (replace(label('tab', '百度'), bounds=Rect(0, .92, .18, .98)),)
+        return (label('episode', '第7集共115集'),)
+    context, session, spec = setup(nodes, spec_factory=baidu_audio_spec)
+    navigator = BaiduAudioTaskPageNavigator(TaskPagePopupNavigator(NavigationController(spec), ()))
+
+    with patch.object(NavigationController, 'hard_restart_app') as restart:
+        navigator._restore_player_source(context)
+        navigator._restore_player_source(context)
+
+    assert session.backs == 1
+    assert session.taps == 0
+    assert restart.call_count == int(stuck)
+    assert context.daily_value('check_in') is None
+
+
+@pytest.mark.parametrize('protected', ['task', 'reward', 'ad', 'unknown'])
+def test_audio_player_source_never_restarts_task_reward_ad_or_unknown_pages(protected):
+    node = {
+        'task': label('task', '精选福利'),
+        'reward': label('reward', '金币到账'),
+        'ad': label('episode', '第7集共115集'),
+        'unknown': label('unknown', '小说详情'),
+    }[protected]
+    nodes = (node,) if protected == 'unknown' else (node, label('underlying-player', '第7集共115集'))
+    context, session, spec = setup(lambda _: nodes, spec_factory=baidu_audio_spec)
+    if protected == 'ad':
+        session.activity = ActivityInfo(spec.identity.package_name, 'NadRewardVideoActivityV2')
+    popups = (PopupDismissSpec(text_target('close', '关闭'), text_target('reward', '金币到账')),)
+    navigator = BaiduAudioTaskPageNavigator(TaskPagePopupNavigator(NavigationController(spec), popups))
+
+    with patch.object(NavigationController, 'hard_restart_app') as restart:
+        navigator._restore_player_source(context)
+
+    assert session.backs == session.taps == 0
+    restart.assert_not_called()
+
+
+@pytest.mark.parametrize('reveal_after', [0, 1, 2])
+def test_audio_finds_offscreen_signin_row_and_confirms_only_its_result(reveal_after):
+    def nodes(current):
+        if current.phase < reveal_after:
+            return (label('task', '精选福利'), label('reminder', '提醒签到'))
+        if current.taps:
+            return (replace(label('tomorrow', '明日签到'), bounds=Rect(.05, .30, .45, .38)),)
+        return (
+            replace(label('signin-title', '今日签到'), bounds=Rect(.05, .30, .45, .38)),
+            replace(label('signin-submit', '去签到'), bounds=Rect(.70, .30, .95, .38)),
+        )
+    context, session, spec = setup(nodes, spec_factory=baidu_audio_spec,
+                                    check_in_state_timeout_seconds=0)
+    spec = replace(spec, navigation=replace(spec.navigation, task_intercepts=()))
+    with patch.object(session, 'swipe', wraps=session.swipe) as swipe:
+        outcome = BaiduAudioCheckInTask(spec, lambda _: True).run(context)
+
+    assert outcome.status is WorkflowStatus.SUCCESS
+    assert swipe.call_count == reveal_after
+    assert session.taps == 1
+    assert context.daily_action_status('check_in') is DailyActionStatus.CONFIRMED
+
+
+@pytest.mark.parametrize('task_page', [True, False])
+def test_audio_signin_search_is_bounded_and_does_not_scroll_an_unknown_page(task_page):
+    context, session, spec = setup(lambda _: (
+        label('task', '精选福利' if task_page else '小说详情'), label('reminder', '提醒签到'),
+    ), spec_factory=baidu_audio_spec)
+    spec = replace(spec, navigation=replace(spec.navigation, task_intercepts=()))
+
+    with patch.object(session, 'swipe', wraps=session.swipe) as swipe:
+        assert not BaiduAudioCheckInTask(spec, lambda _: True)._find_check_in_row(context, spec.check_in)
+
+    assert swipe.call_count == (2 if task_page else 0)
+    assert session.taps == 0
+    assert context.daily_value('check_in') is None
+
+
+@pytest.mark.parametrize('reward_panel', [True, False])
+def test_audio_signin_finish_closes_only_an_actual_reward_panel(reward_panel):
+    context, session, spec = setup(lambda _: (
+        (label('success', '签到成功'), label('collect', '开心收下')) if reward_panel else
+        (replace(label('tomorrow', '明日签到'), bounds=Rect(.05, .30, .45, .38)),)
+    ), spec_factory=baidu_audio_spec, check_in_state_timeout_seconds=0)
+    spec = replace(spec, navigation=replace(spec.navigation, task_intercepts=()))
+
+    outcome = BaiduAudioCheckInTask(spec, lambda _: True).run(context)
+
+    assert outcome.status is WorkflowStatus.ALREADY_DONE
+    assert session.taps == int(reward_panel)
+
+
+def test_closing_baidu_audio_coin_popup_does_not_commit_daily_signin():
+    context, session, spec = setup(lambda current: (
+        (label('coins', '+100金币'),) if current.phase == 0 else ()
+    ), spec_factory=baidu_audio_spec, check_in_state_timeout_seconds=0)
+
+    outcome = CheckInTask(spec, lambda _: True).run(context)
+
+    assert session.taps == 1
+    assert outcome.status is WorkflowStatus.NO_PROGRESS
+    assert context.daily_action_status('check_in') is DailyActionStatus.NOT_STARTED
+    assert context.daily_value('check_in') is None
+
+
+def test_baidu_lite_streak_and_tomorrow_calendar_are_not_daily_completion():
+    context, session, spec = setup(lambda _: (label('streak', '已连续签到5天'),),
+                                    spec_factory=baidu_lite_spec)
+    current = context.actions.observe(include_ui_tree=True, include_screenshot=False)
+    current = replace(current, ocr_texts=(OcrText('明天', Rect(.25, .45, .4, .5), 1.0, 'test'),))
+    assert all(not context.actions.resolve_in(t, current).found for t in spec.check_in.success_targets)
+
+
+def test_pending_fanqie_signin_is_not_confirmed_when_entry_disappears():
+    context, session, spec = setup(lambda _: (), spec_factory=fanqie_novel_spec)
+    context.mark_daily_action('check_in', DailyActionStatus.PENDING_CONFIRMATION)
+    outcome = FanqieNovelCheckInTask(spec, lambda _: True).run(context)
+    assert outcome.status is WorkflowStatus.RETRYABLE_FAILURE
+    assert context.daily_value('check_in') is None
+    assert context.daily_action_status('check_in') is DailyActionStatus.UNCERTAIN
+    assert session.taps == 0
+
+
+def test_partial_fanqie_ad_requires_real_signin_completion():
+    context, session, spec = setup(lambda s: (
+        (label('open', '去签到'),) if s.phase == 0 else
+        (label('video', '看视频签到'),) if s.phase == 1 else ()
+    ), spec_factory=fanqie_novel_spec)
+    with patch('hym.apps.app_specs.fanqie_novel.AdStateMachine.run', return_value=StepOutcome(
+        WorkflowStatus.PARTIAL, '广告退出但奖励未确认',
+    )):
+        outcome = FanqieNovelCheckInTask(spec, lambda _: True).run(context)
+    assert outcome.status is WorkflowStatus.RETRYABLE_FAILURE
+    assert context.daily_value('check_in') is None
+    assert session.taps == 2
+
+
+def test_fanqie_promotion_and_streak_are_not_completion_evidence():
+    context, session, spec = setup(lambda _: (
+        label('streak', '已连续签到3天'), label('offer', '今日签到领300金币'),
+        label('promotion', '奖励加倍惊喜'),
+    ), spec_factory=fanqie_novel_spec)
+    context.mark_daily_action('check_in', DailyActionStatus.UNCERTAIN)
+    outcome = FanqieNovelCheckInTask(spec, lambda _: True).run(context)
+    assert outcome.status is WorkflowStatus.RETRYABLE_FAILURE
+    assert context.daily_value('check_in') is None
+    assert session.taps == 0
+
+
+def test_background_task_title_does_not_hide_generic_popup_close():
+    context, session, spec = setup(lambda s: TASK + (
+        (label('close', description='关闭弹窗'),) if s.phase == 0 else ()
+    ))
+    assert NavigationController(spec).go_task_page(context)
+    assert session.taps == 1
+    assert session.backs == 0
+    assert session.observations == 2
+    assert session.screenshots == 0
+
+
+def test_standalone_task_page_does_not_tap_missing_bottom_tab_coordinate():
+    context, session, spec = setup(lambda s: TASK if s.phase == 0 else (
+        replace(label('home', '首页'), bounds=Rect(.02, .93, .22, .98)),
+    ))
+    original_press = session.press
+    def press(key):
+        result = original_press(key)
+        session.activity = ActivityInfo(spec.identity.package_name, 'HomeActivity')
+        return result
+    session.press = press
+    assert NavigationController(spec).go_home(context)
+    assert session.taps == 0
+    assert session.backs == 1
+
+
+def test_expected_video_signin_popup_is_preserved():
+    context, session, spec = setup(lambda s: TASK + (
+        label('close', description='关闭弹窗'),
+        label('signin', description='看视频1分钟签到'),
+    ))
+    assert NavigationController(spec).go_task_page(context)
+    assert session.taps == session.backs == 0
+    assert session.observations == 1
+
+
+def test_expected_signin_popup_does_not_require_background_title():
+    context, session, spec = setup(lambda s: (
+        label('close', description='关闭弹窗'), label('entry', description='看视频1分钟签到'),
+    ))
+    assert NavigationController(spec).go_task_page(context)
+    assert session.taps == session.backs == 0
+
+
+def test_unknown_native_modal_uses_one_back_then_reobserves():
+    context, session, spec = setup(lambda s: TASK + (
+        (label('dialog', class_name='android.app.Dialog'),) if s.phase == 0 else ()
+    ))
+    assert NavigationController(spec).go_task_page(context)
+    assert session.backs == 1
+    assert session.observations == 2
+
+
+def test_system_shortcut_prompt_is_cancelled_before_returning_to_app():
+    context, session, spec = setup(lambda s: TASK)
+    original_observe = session.observe
+    def observe(request):
+        if session.phase == 0:
+            session.activity = ActivityInfo('com.huawei.android.launcher', 'RequestPinAppWidgetActivity')
+            session.nodes = lambda _: (label('title', '添加到主屏幕'), label('cancel', '取消'))
+        else:
+            session.activity = ActivityInfo(spec.identity.package_name, 'KwaiRnActivity')
+            session.nodes = lambda _: TASK
+        return original_observe(request)
+    session.observe = observe
+    assert NavigationController(spec).go_task_page(context)
+    assert session.taps == 1
+    assert session.backs == 0
+
+
+def test_background_signin_does_not_preserve_an_unrelated_modal():
+    context, session, spec = setup(lambda s: TASK + (
+        label('entry', description='看视频1分钟签到'),
+    ) + ((label('overlay', class_name='android.app.Dialog'),) if s.phase == 0 else ()))
+    assert NavigationController(spec).go_task_page(context)
+    assert session.backs == 1
+
+
+def test_signin_inside_the_foreground_modal_is_preserved():
+    context, session, spec = setup(lambda s: TASK + (
+        label('overlay', class_name='android.app.Dialog'),
+        replace(label('entry', description='看视频1分钟签到'), parent_id='overlay'),
+    ))
+    assert NavigationController(spec).go_task_page(context)
+    assert session.backs == session.taps == 0
+
+
+def test_multiple_popup_layers_are_drained_before_accepting_background():
+    context, session, spec = setup(lambda s: TASK + (
+        (label('close', description='关闭弹窗'),) if s.phase < 3 else ()
+    ))
+    assert NavigationController(spec).go_task_page(context)
+    assert session.taps == 3
+    assert session.observations == 4
+
+
+def test_popup_limit_does_not_return_old_background_success():
+    context, session, spec = setup(
+        lambda s: TASK + (label('close', description='关闭弹窗'),), task_popup_limit=2,
+    )
+    result = NavigationController(spec)._dismiss_then_match_task_page(context, spec.navigation.task_page)
+    assert not result.matched
+    assert session.taps == 2
+
+
+def test_final_allowed_popup_close_can_succeed_after_fresh_acceptance():
+    context, session, spec = setup(lambda s: TASK + (
+        (label('close', description='关闭弹窗'),) if s.phase == 0 else ()
+    ), task_popup_limit=1)
+    assert NavigationController(spec).go_task_page(context)
+    assert session.taps == 1
+    assert session.observations == 2
+
+
+def test_signin_completion_layer_is_preserved_until_business_confirmation():
+    context, session, spec = setup(lambda s: TASK + (
+        label('close', description='关闭弹窗'), label('done', '明日签到可领'),
+    ))
+    assert NavigationController(spec).go_task_page(context)
+    assert session.taps == session.backs == 0
+
+
+def test_slow_task_contents_wait_without_back_or_unnecessary_screenshot():
+    context, session, spec = setup(lambda s: TASK[:1], page_ready_timeout_seconds=4)
+    started = context.timing.clock.now()
+    session.nodes = lambda s: TASK if (s.clock.now() - started).total_seconds() >= 3 else TASK[:1]
+    assert NavigationController(spec).go_task_page(context)
+    assert (context.timing.clock.now() - started).total_seconds() == 3
+    assert session.taps == session.backs == session.screenshots == 0
+
+
+def test_failed_final_page_check_is_not_overridden_by_previous_arrival():
+    context, session, spec = setup(lambda s: TASK[:1], page_ready_timeout_seconds=0)
+    # 已有任务页标题但实际内容没有就绪，外层不能凭旧标题写回成功。
+    assert not TaskPagePopupNavigator(NavigationController(spec), (), check_after_entry=True)(context)
+    assert session.taps == session.backs == 0
+
+
+@pytest.mark.parametrize('popup_present', [True, False])
+def test_popup_rules_use_one_navigation_and_verify_after_closing_a_layer(popup_present):
+    context, session, spec = setup(lambda s: (
+        TASK + ((label('modal', '遮挡活动'), label('close', '关闭活动'))
+        if popup_present and s.phase == 0 else ())
+    ))
+    navigation = NavigationController(spec)
+    popup = PopupDismissSpec(marker=text_target('遮挡', '遮挡活动'),
+                             close_target=text_target('取消活动', '关闭活动'))
+
+    with patch.object(NavigationController, '_go_task_page', autospec=True,
+                      side_effect=NavigationController._go_task_page) as enter:
+        assert TaskPagePopupNavigator(navigation, (popup,))(context)
+    assert enter.call_count == 1
+    assert session.taps == int(popup_present)
+    assert session.backs == 0
+
+
+def test_arrived_but_loading_task_page_is_not_reentered():
+    context, session, spec = setup(lambda s: (
+        (replace(label('home', '首页'), bounds=Rect(.0, .9, .2, 1)),)
+        if s.phase == 0 else TASK[:1]
+    ), page_ready_timeout_seconds=2)
+    # The entry leads to the right page, whose contents never finish loading.
+    navigation = NavigationController(spec)
+    with patch.object(NavigationController, 'go_home', return_value=True):
+        assert not navigation.go_task_page(context)
+    assert session.taps == 1
+    assert session.backs == 0
+    assert any(event.event_type == 'navigation.task_page.not_ready' for event in context.events.events)
+
+
+def test_kuaishou_wallet_header_alone_does_not_prove_contents_loaded():
+    context, session, spec = setup(lambda _: TASK[:1] + (label('wallet', '我的金币'),),
+                                    page_ready_timeout_seconds=2)
+    assert not NavigationController(spec).go_task_page(context)
+    assert session.taps == session.backs == 0
+
+
+def test_signin_waits_for_late_entry_and_result_without_duplicate_click():
+    context, session, spec = setup(lambda s: (), check_in_state_timeout_seconds=4)
+    started = context.timing.clock.now()
+
+    def nodes(s):
+        if s.phase == 0:
+            return (label('claim', '立即签到'),) if (s.clock.now() - started).total_seconds() >= 2 else ()
+        if (s.clock.now() - s.action_at).total_seconds() >= 2:
+            return (label('done', '签到成功'),)
+        return ()
+
+    session.nodes = nodes
+    checkin = replace(spec.check_in, stages=(replace(spec.check_in.stages[0], wait_seconds=0),),
+                      post_ad_target=None, close_target=None)
+    spec = replace(spec, check_in=checkin)
+    outcome = CheckInTask(spec, lambda _: True).run(context)
+    assert outcome.status.value == 'success'
+    assert session.taps == 1
+    assert context.daily_action_status('check_in') is DailyActionStatus.CONFIRMED
+    assert 4 <= (context.timing.clock.now() - started).total_seconds() < 5
+    evidence = context.daily_value('action:check_in')['details']
+    assert evidence['evidence'] == '签到成功'
+
+
+def test_unfinished_signin_blocks_success_from_background():
+    context, session, spec = setup(lambda s: (
+        label('calendar', '查看日历'), label('done', '明日签到可领'),
+        label('entry', description='看视频1分钟签到'), label('zero', '已连签0/14天'),
+    ))
+    observation = context.actions.observe_for(spec.check_in.not_done_targets, include_screenshot=False)
+    result = CheckInTask(spec, lambda _: True)._match_state(
+        context, spec.check_in, (), observation, committed=True,
+    )
+    assert result is None
+    assert context.daily_value('check_in') is None
+
+
+def test_cached_success_is_corrected_only_when_page_proves_unfinished():
+    context, session, spec = setup(lambda s: (label('claim', '立即签到'),), check_in_state_timeout_seconds=2)
+    context.mark_daily('check_in', True)
+    context.mark_daily_action('check_in', DailyActionStatus.CONFIRMED)
+    session.nodes = lambda s: (label('done', '签到成功'),) if s.phase else (label('claim', '立即签到'),)
+    spec = replace(spec, check_in=replace(spec.check_in, post_ad_target=None, close_target=None))
+    assert CheckInTask(spec, lambda _: True).run(context).status.value == 'success'
+    assert session.taps == 1
+    assert context.daily_value('action:check_in')['details']['evidence'] == '签到成功'
+
+
+def test_verified_completion_does_not_wait_for_a_disappeared_result_popup():
+    context, session, spec = setup(lambda s: TASK, check_in_state_timeout_seconds=25)
+    context.mark_daily('check_in', True)
+    context.mark_daily_action('check_in', DailyActionStatus.CONFIRMED,
+                              evidence_target_id='快手签到成功', evidence='明日签到可领')
+    started = session.clock.now()
+    assert CheckInTask(spec, lambda _: True).run(context).status.value == 'already_done'
+    assert session.clock.now() == started
+    assert session.taps == session.backs == 0
+
+
+def test_wait_for_any_uses_one_observation_and_no_wait_for_ready_candidates():
+    context, session, spec = setup(lambda s: (label('done', '签到成功'),))
+    started = session.clock.now()
+    result = context.actions.wait_for_any((*spec.check_in.not_done_targets, *spec.check_in.success_targets), timeout=25)
+    assert result[0].target_id == '快手签到成功'
+    assert session.observations == 1
+    assert session.screenshots == 0
+    assert session.clock.now() == started
+
+
+def test_ad_entry_waits_for_delayed_player_before_starting_reward_wait():
+    from hym.apps.specs import AdSpec
+    from hym.apps.app_specs.common import text_target
+    context, session, _ = setup(lambda _: (), page_ready_timeout_seconds=5)
+    started = session.clock.now()
+    session.nodes = lambda s: (
+        () if (s.clock.now() - started).total_seconds() < 3 else
+        (label('ad', '广告倒计时'),) if s.phase == 0 else (label('done', '任务中心'),)
+    )
+    ad = AdSpec(start_markers=(text_target('广告播放', '广告倒计时'),),
+                exit_targets=(text_target('已退出', '任务中心'),),
+                continue_targets=(), next_sequences=(), close_targets=(), final_close_targets=(),
+                exit_after_wait_with_back=True, completion_wait_seconds=1)
+    outcome = AdStateMachine().run(context, ad)
+    assert outcome.status is WorkflowStatus.PARTIAL
+    assert outcome.outputs['completion_verified'] is False
+    wait = next(e for e in context.events.events if e.event_type == 'ad.wait.started')
+    assert (wait.occurred_at - started).total_seconds() >= 3
+
+
+def test_wait_timeout_is_bounded_and_visual_fallback_is_throttled():
+    context, session, spec = setup(lambda s: ())
+    context.actions = ActionController(context, HybridLocator(
+        context.random, ocr_engine=SimpleNamespace(recognize=lambda *args: ()),
+    ))
+    started = session.clock.now()
+    assert context.actions.wait_for_any(spec.check_in.not_done_targets, timeout=5) is None
+    assert (session.clock.now() - started).total_seconds() == 5
+    # 在 0、3 秒补图，到期不再启动设备读取。
+    assert session.screenshots == 2  # 到期后不再追加一轮视觉采集。
+    assert sum(request.include_ui_tree for request in session.requests) == 5
+
+
+def test_known_interference_is_closed_even_when_signin_is_visible_behind_it():
+    context, session, spec = setup(lambda s: TASK + (label('entry', description='看视频1分钟签到'),) + (
+        (label('location', '开启位置服务'), label('later', '暂不开启')) if s.phase == 0 else ()
+    ))
+    # Use an explicit popup declaration to exercise priority independently of App wording.
+    from hym.apps.specs import PopupDismissSpec
+    from hym.apps.app_specs.common import text_target
+    popup = PopupDismissSpec(marker=text_target('位置干扰', '开启位置服务'),
+                             close_target=text_target('稍后关闭', '暂不开启'))
+    spec = replace(spec, navigation=replace(spec.navigation, task_intercepts=(popup,)))
+    assert NavigationController(spec).go_task_page(context)
+    assert session.taps == 1
+    assert session.backs == 0
+
+
+def test_video_signin_uses_remaining_countdown_instead_of_fixed_sleep():
+    context, session, spec = setup(lambda s: ())
+    started = session.clock.now()
+    feed = replace(label('feed'), resource_id='com.kuaishou.nebula:id/follow_avatar_view')
+
+    def nodes(s):
+        elapsed = (s.clock.now() - started).total_seconds()
+        timer = replace(label('timer', '00:00' if elapsed >= 70 else '00:45'),
+                        bounds=Rect(.80, .48, .96, .53))
+        return feed, timer
+
+    session.nodes = nodes
+    assert KuaishouCheckInTask(spec, lambda _: True)._watch_signin_video(context, spec.check_in)
+    assert (session.clock.now() - started).total_seconds() >= 70
+    assert context.daily_value('check_in') is None
+    assert session.screenshots == 0
+
+
+def test_interrupted_video_can_resume_without_replaying_claim_action():
+    context, session, spec = setup(lambda s: ())
+    context.mark_daily_action('check_in', DailyActionStatus.UNCERTAIN)
+    started = session.clock.now()
+    feed = replace(label('feed'), resource_id='com.kuaishou.nebula:id/follow_avatar_view')
+
+    def nodes(s):
+        if s.taps == 0:
+            return TASK + (label('entry', description='看视频1分钟签到'),)
+        if s.taps >= 2:
+            return TASK + (label('done', '签到成功'),)
+        if (s.clock.now() - started).total_seconds() >= 10:
+            return TASK + (label('claim', '立即签到'),
+                           replace(label('timer', '00:00'), bounds=Rect(.80, .48, .96, .53)))
+        return feed, replace(label('timer', '00:10'), bounds=Rect(.80, .48, .96, .53))
+
+    session.nodes = nodes
+    spec = replace(spec, check_in=replace(spec.check_in, post_ad_target=None, close_target=None))
+    outcome = KuaishouCheckInTask(spec, lambda _: True).run(context)
+    assert outcome.status.value == 'success'
+    assert session.taps == 2  # 恢复观看一次，然后首次真正提交签到。
+    assert context.daily_action_status('check_in') is DailyActionStatus.CONFIRMED
+
+
+def pending_signin_context(nodes):
+    context, session, spec = setup(nodes, spec_factory=fanqie_novel_spec)
+    spec = replace(spec, navigation=replace(spec.navigation, task_intercepts=()),
+                   check_in=replace(spec.check_in, close_target=None,
+                                    not_done_targets=(text_target('今日未签到反证', '今日签到可领'),)))
+    context.mark_daily_action('check_in', DailyActionStatus.UNCERTAIN)
+    return context, session, spec
+
+
+def test_pending_signin_can_submit_once_after_two_fresh_not_done_observations():
+    context, session, spec = pending_signin_context(lambda s: (
+        (label('done', '已签到'),) if s.taps else
+        (label('eligible', '今日签到可领'), label('submit', '看视频签到'))
+    ))
+    observed_before_tap = []
+    original_tap = session.tap
+    session.tap = lambda point, duration: (
+        observed_before_tap.append(session.observations) or original_tap(point, duration)
+    )
+    with patch.object(AdStateMachine, 'run', return_value=StepOutcome.success('广告已完成')):
+        outcome = CheckInTask(spec, lambda _: True).run(context)
+    assert outcome.status is WorkflowStatus.SUCCESS
+    assert session.taps == 1
+    assert observed_before_tap[0] >= 3  # 两次独立未签到观察，随后重新定位提交按钮。
+    assert context.daily_action_status('check_in') is DailyActionStatus.CONFIRMED
+
+
+@pytest.mark.parametrize('retry_succeeds', [True, False])
+def test_signin_can_use_its_only_correction_after_a_failed_submit_in_the_same_run(retry_succeeds):
+    def nodes(current):
+        if retry_succeeds and current.taps >= 2:
+            return (label('done', '今日已签到'),)
+        return (label('eligible', '今日可签到'), label('submit', '提交签到'))
+    context, session, spec = setup(nodes, spec_factory=fanqie_novel_spec,
+                                    check_in_state_timeout_seconds=0)
+    spec = replace(
+        spec, navigation=replace(spec.navigation, task_intercepts=()),
+        check_in=replace(
+            spec.check_in, close_target=None,
+            stages=(CheckInStageSpec('提交', (text_target('submit', '提交签到'),), wait_seconds=0),),
+            success_targets=(text_target('done', '今日已签到'),),
+            not_done_targets=(text_target('eligible', '今日可签到'),),
+        ),
+    )
+    task = CheckInTask(spec, lambda _: True)
+
+    outcome = task.run(context)
+
+    assert outcome.status is (WorkflowStatus.SUCCESS if retry_succeeds else WorkflowStatus.RETRYABLE_FAILURE)
+    assert session.taps == 2
+    assert context.daily_value('action:check_in')['correction_attempts'] == 1
+    assert len([e for e in context.events.events if e.event_type == 'reward.check_in.stage.matched']) == 2
+    task.run(context)
+    assert session.taps == 2
+
+
+def test_unconfirmed_pending_retry_cannot_loop_across_runs():
+    context, session, spec = pending_signin_context(lambda s: (
+        label('eligible', '今日签到可领'), label('submit', '看视频签到'),
+    ))
+    with patch.object(AdStateMachine, 'run', return_value=StepOutcome.success('广告已退出')):
+        task = CheckInTask(spec, lambda _: True)
+        assert task.run(context).status is WorkflowStatus.RETRYABLE_FAILURE
+        assert task.run(context).status is WorkflowStatus.RETRYABLE_FAILURE
+    assert session.taps == 1
+    assert context.daily_action_status('check_in') is DailyActionStatus.UNCERTAIN
+
+
+def test_pending_signin_completion_during_recheck_prevents_another_submit():
+    context, session, spec = pending_signin_context(lambda s: (
+        (label('eligible', '今日签到可领'),) if s.observations == 1 else
+        (label('done', '已签到'),)
+    ))
+    assert CheckInTask(spec, lambda _: True).run(context).status is WorkflowStatus.SUCCESS
+    assert session.taps == 0
+    assert context.daily_value('check_in_pending_retried') is None
+
+
+def test_lite_waits_for_delayed_video_instead_of_tapping_episode_selector():
+    context, session, spec = setup(lambda s: (), spec_factory=baidu_lite_spec,
+                                    page_ready_timeout_seconds=5)
+    started = session.clock.now()
+    session.nodes = lambda s: (
+        () if (s.clock.now() - started).total_seconds() < 3 else
+        (label('player', '全屏观看'),)
+    )
+    with patch.object(NavigationController, 'go_home', return_value=True):
+        assert BaiduLiteNavigationController(spec).go_home(context, select_tab=True)
+    assert session.taps == 0
+    assert (session.clock.now() - started).total_seconds() >= 3
+
+
+def test_lite_missing_video_and_bottom_tab_does_not_tap_blind_coordinates():
+    context, session, spec = setup(lambda s: (), spec_factory=baidu_lite_spec,
+                                    page_ready_timeout_seconds=1)
+    with patch.object(NavigationController, 'go_home', return_value=True):
+        assert not BaiduLiteNavigationController(spec).go_home(context, select_tab=True)
+    assert session.taps == 0
+
+
+def test_task_page_ad_row_cannot_start_reward_timer_for_priority_apps():
+    for factory, activity in (
+        (fanqie_novel_spec, 'ExcitingVideoActivity'),
+        (baidu_audio_spec, 'NadRewardVideoActivityV2'),
+        (baidu_lite_spec, 'NadRewardVideoActivityV2'),
+    ):
+        context, session, spec = setup(lambda s: (label('task-ad', '广告'),), spec_factory=factory)
+        assert context.actions.wait_for_any(spec.ad.start_markers, timeout=0) is None
+        session.activity = ActivityInfo(spec.identity.package_name, activity)
+        assert context.actions.wait_for_any(spec.ad.start_markers, timeout=0) is not None
+
+
+def test_lite_inline_ad_in_video_container_is_classified_without_interaction():
+    context, session, spec = setup(lambda s: (
+        replace(label('video-list'), resource_id='com.baidu.searchbox.lite:id/video_flow_cmp_list'),
+        label('promotion', '价格表公开，广告'),
+    ), spec_factory=baidu_lite_spec, content_count_min=1, content_count_max=1,
+       like_probability=1, follow_probability=1, comment_probability=1, works_probability=1)
+    with patch.object(NavigationController, 'go_home', return_value=True):
+        outcome = VideoContentTask(spec.identity, spec.video, NavigationController(spec)).run(context)
+    assert outcome.status is WorkflowStatus.SUCCESS
+    assert outcome.outputs['normal'] == 0
+    event = next(e for e in context.events.events if e.event_type == 'content.item.finished')
+    assert event.data['classification_kind'] == 'ad'
+    assert session.taps == 0
+
+
+def test_lite_ad_word_without_video_container_is_not_counted_as_content():
+    context, session, spec = setup(lambda s: (label('task-ad', '广告'),),
+                                    spec_factory=baidu_lite_spec,
+                                    content_count_min=1, content_count_max=1)
+    with patch.object(NavigationController, 'go_home', return_value=True):
+        outcome = VideoContentTask(spec.identity, spec.video, NavigationController(spec)).run(context)
+    assert outcome.status is WorkflowStatus.NO_PROGRESS
+
+
+def test_pending_retry_budget_does_not_skip_delayed_completion_confirmation():
+    context, session, spec = pending_signin_context(lambda s: ())
+    context.mark_daily('check_in_pending_retried', True)
+    started = session.clock.now()
+    session.nodes = lambda s: (
+        (label('eligible', '今日签到可领'),) if (s.clock.now() - started).total_seconds() < 3 else
+        (label('done', '已签到'),)
+    )
+    assert CheckInTask(spec, lambda _: True).run(context).status is WorkflowStatus.SUCCESS
+    assert session.taps == 0
+    assert (session.clock.now() - started).total_seconds() >= 3
+
+
+def test_exhausted_old_signin_stops_waiting_and_next_run_respects_confirmation_cooldown():
+    context, session, spec = pending_signin_context(lambda _: (label('not-done', '今日签到可领'),))
+    artifact = ArtifactRef('not-done', '页面结构', '/not-done.json', 'application/json')
+    context.diagnostics.capture = Mock(return_value=(artifact,))
+    context.mark_daily('check_in_pending_retried', True)
+    context.timing.clock.sleep(61)
+    started = context.timing.clock.now()
+    task = CheckInTask(spec, lambda _: True)
+    result = task.run(context)
+    assert result.status is WorkflowStatus.RETRYABLE_FAILURE
+    assert result.artifacts == (artifact,)
+    context.diagnostics.capture.assert_called_once()
+    snapshot = context.diagnostics.capture.call_args.kwargs['observation']
+    assert snapshot.ui_nodes[0].text == '今日签到可领'
+    assert (context.timing.clock.now() - started).total_seconds() < 5
+    assert session.taps == 0
+    record = context.daily_value('action:check_in')
+    assert record['correction_attempts'] == 1
+    assert record['status'] == 'uncertain'
+    assert record['details']['confirmation_retry_after'] > context.timing.clock.now().timestamp()
+    observed = session.observations
+    with patch.object(CheckInTask, '_run_states', side_effect=AssertionError('冷却期间不观察或提交')):
+        assert task.run(context).status is WorkflowStatus.RETRYABLE_FAILURE
+    assert session.observations == observed
+    context.diagnostics.capture.assert_called_once()
+
+
+def test_signin_confirmation_cooldown_allows_readonly_recheck_after_expiry():
+    context, session, spec = pending_signin_context(lambda _: (label('done', '已签到'),))
+    context.mark_daily_action('check_in', DailyActionStatus.UNCERTAIN,
+                              confirmation_retry_after=context.timing.clock.now().timestamp() + 10)
+    context.timing.clock.sleep(11)
+    result = CheckInTask(spec, lambda _: True).run(context)
+    assert result.status is WorkflowStatus.SUCCESS
+    assert session.taps == 0
+
+
+def test_fanqie_completed_ad_uses_visible_close_button_before_back():
+    context, session, spec = setup(lambda s: (), spec_factory=fanqie_novel_spec)
+    session.activity = ActivityInfo(spec.identity.package_name, 'ExcitingVideoActivity')
+    def nodes(current):
+        if current.phase == 0:
+            return label('ad-done', '领取成功'), label('ad-close', '关闭')
+        return (label('task', '福利中心'),)
+    session.nodes = nodes
+    original_tap = session.tap
+    def close_ad(point, duration):
+        result = original_tap(point, duration)
+        session.activity = ActivityInfo(spec.identity.package_name, 'MainActivity')
+        return result
+    session.tap = close_ad
+    outcome = AdStateMachine().run(context, spec.ad)
+    assert outcome.status is WorkflowStatus.SUCCESS
+    assert session.taps == 1
+    assert session.backs == 0

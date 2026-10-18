@@ -29,10 +29,13 @@
 - 明确广告仍快速划走；后续只有找到可靠的新广告信号，才补进广告标记组。
 
 页面与状态标记：
-- 首页：底部“首页” + 视频流标记（user_avatar/viewpager/顶部“推荐”任选），且不能出现任务页标记。
+- 首页：底部“首页” + 视频流标记（user_avatar/顶部“推荐”任选），且不能出现任务页标记。
 - 已确认处于视频流时不重复点击“首页”，避免在单视频和视频列表之间切换。
-- 任务入口：描述“福袋”，兼容图片、底栏结构和底部“赚钱”OCR；任务页：“每天都能领金币”/
-  “已签到N天”/标题“赚钱任务”/新版签到或看视频任务描述。
+- “检测到更新”弹窗点击“以后再说”，并排除为可操作首页，避免在遮罩下浏览。
+- 任务入口：已校准的赚钱底栏坐标，兼容图片和底部“赚钱”OCR；任务页：“金币收益”/
+  “现金收益”的文字或描述，以及新版“今日签到立即领…金币，做任务最高领…金币”描述，
+  兼容“已签到N天”/标题“赚钱任务”/新版签到或看视频任务 OCR。
+  列表下翻时先点“返回顶部”，再识别签到。
 - 视频广告：“当前直播间可用”/“广告”/“查看详情”/“立即下载”。
 - 普通视频：“全屏观看”或“拍同款”；长视频：“点击进入看全集”/“听抖音”/“合集”。
 - 激励广告入口只在右侧出现“去观看”时点击；播放页使用
@@ -58,6 +61,7 @@ from hym.apps.specs import (
     DurationRewardSpec,
     InteractionSpec,
     NavigationSpec,
+    PopupDismissSpec,
     VideoContentSpec,
     WithdrawalSpec,
 )
@@ -77,6 +81,7 @@ from hym.apps.targets import (
 from hym.core.control import TaskScope
 from hym.core.models import AppIdentity, Point, Rect, UiTreeSource, WorkflowStatus
 from hym.core.pages import ObservationProfile, PageSpec
+from hym.core.targets import LocatorKind, LocatorSpec
 from hym.runtime.context import AppContext
 from hym.runtime.navigation import NavigationController
 from hym.runtime.rewards import CheckInTask
@@ -91,7 +96,7 @@ def douyin_spec() -> AppSpec:
     # 首页、任务页和视频流标记；同一 target 内可继续追加新版 ID 或文案作为备选
     home_marker = target(
         "抖音首页标记",
-        id_locator("首页视频容器ID", prefix + "viewpager", priority=11),
+        text_locator("首页底栏文本", "首页", region=Rect(0.0, 0.90, 0.25, 1.0)),
         ocr_locator(
             "首页底部OCR",
             "首页",
@@ -103,6 +108,7 @@ def douyin_spec() -> AppSpec:
     )
     home_tab = target(
         "抖音首页标签",
+        text_locator("首页底栏文本", "首页", region=Rect(0.0, 0.90, 0.25, 1.0)),
         ocr_locator(
             "首页底部OCR",
             "首页",
@@ -128,6 +134,17 @@ def douyin_spec() -> AppSpec:
     )
     task_marker = target(
         "抖音任务页标记",
+        # 赚钱页和视频流共用 SplashActivity，底层 viewpager 仍在树上。
+        # 必须用界面文字排除，否则首页判断会停在赚钱页并把任务列表当成视频。
+        text_locator("金币收益文本", "金币收益", contains=True),
+        text_locator("现金收益文本", "现金收益", contains=True, priority=21),
+        query_locator("金币收益描述", options={"contains_desc": "金币收益"}),
+        query_locator("现金收益描述", options={"contains_desc": "现金收益"}),
+        regex_locator(
+            "任务列表签到奖励描述",
+            r"今日签到立即领\d+金币[，,]做任务最高领\d+金币",
+            region=Rect(0.0, 0.10, 0.85, 0.40),
+        ),
         ocr_locator(
             "赚钱任务标题OCR",
             "赚钱任务",
@@ -160,18 +177,18 @@ def douyin_spec() -> AppSpec:
     )
     feed_marker = target(
         "抖音内容标记",
-        activity_locator(
-            "视频流Activity",
-            r"SplashActivity$",
-            package_name=package_name,
-        ),
+        # 任务页、商品列表也共用 SplashActivity/viewpager，不能据此确认视频流。
         id_locator("用户头像ID", prefix + "user_avatar"),
-        id_locator("视频容器ID", prefix + "viewpager", priority=11),
         text_locator(
             "推荐顶部文本",
             "推荐",
             region=Rect(0.55, 0.04, 0.85, 0.16),
             priority=20,
+        ),
+        ocr_locator(
+            "推荐顶部OCR", "推荐", mode="exact",
+            # 慢设备截图中灰色选中标签的 Vision 置信度实测为 0.3。
+            region=Rect(0.55, 0.04, 0.85, 0.16), confidence=0.30,
         ),
         required=True,
     )
@@ -263,6 +280,26 @@ def douyin_spec() -> AppSpec:
         exit_prompt_close_targets=(persist_exit, ad_exit_prompt_close),
     )
 
+    update_prompt = target(
+        "抖音版本更新弹窗",
+        text_locator("检测到更新文本", "检测到更新"),
+        ocr_locator(
+            "检测到更新OCR", "检测到更新", mode="exact",
+            region=Rect(0.15, 0.40, 0.85, 0.53), confidence=0.4,
+        ),
+    )
+    dismiss_update = PopupDismissSpec(
+        marker=update_prompt,
+        close_target=target(
+            "抖音暂不更新",
+            text_locator("以后再说文本", "以后再说"),
+            ocr_locator(
+                "更新以后再说OCR", "以后再说", mode="exact",
+                region=Rect(0.20, 0.70, 0.80, 0.79), confidence=0.4,
+            ),
+        ),
+    )
+
     return AppSpec(
         identity=AppIdentity("douyin", package_name, "抖音极速版", "1.0.0"),
         display_name="抖音极速版",
@@ -271,15 +308,17 @@ def douyin_spec() -> AppSpec:
             home_tab,
             task_entry,
             task_marker,
+            launch_intercepts=(dismiss_update,),
+            home_intercepts=(dismiss_update,),
             reselect_home_tab=False,
             home_page=PageSpec(
                 "douyin.home",
                 package_name,
-                (home_marker,),
-                forbidden_markers=(task_marker,),
+                (home_marker, home_tab),
+                forbidden_markers=(task_marker, update_prompt),
                 activity_patterns=(r"SplashActivity$",),
-                # 视频流节点在播放时会频繁重建，底栏选中态才是稳定的首页信号。
-                minimum_markers=1,
+                # 详情页也保留 viewpager；必须同时看到首页底栏，才能点击赚钱坐标。
+                minimum_markers=2,
                 observation_profile=observation_profile,
             ),
             task_page=PageSpec(
@@ -295,6 +334,25 @@ def douyin_spec() -> AppSpec:
         # 中间阶段只负责导航，确认领取阶段才写入待确认检查点
         check_in=CheckInSpec(
             stages=(
+                CheckInStageSpec(
+                    "回到任务页顶部",
+                    (
+                        target(
+                            "抖音返回顶部",
+                            text_locator("返回顶部文本", "返回顶部"),
+                            desc_locator("返回顶部描述", "返回顶部"),
+                            ocr_locator(
+                                "返回顶部OCR",
+                                "返回顶部",
+                                mode="exact",
+                                region=Rect(0.65, 0.02, 1.0, 0.18),
+                                confidence=0.4,
+                            ),
+                        ),
+                    ),
+                    commit_action=False,
+                    wait_seconds=2.0,
+                ),
                 CheckInStageSpec(
                     "领取预约礼包",
                     (
@@ -367,18 +425,20 @@ def douyin_spec() -> AppSpec:
                                 region=Rect(0.70, 0.50, 0.98, 0.75),
                                 confidence=0.35,
                             ),
-                            text_locator(
-                                "天天金币去领取文本",
-                                "去领取",
-                                region=Rect(0.70, 0.52, 0.98, 0.72),
-                                priority=23,
+                            LocatorSpec(
+                                "天天金币签到行按钮", LocatorKind.ANCHOR_OFFSET,
+                                r"^(?:今日|明日)签到立即领\d+金币", region=Rect(0.05, 0.45, 0.72, 0.92),
+                                min_confidence=0.8, priority=90,
+                                options={"anchor_kind": LocatorKind.UI_REGEX.value,
+                                         "offset_x": 0.42, "offset_y": -0.02},
                             ),
-                            ocr_locator(
-                                "天天金币去领取OCR",
-                                "去领取",
-                                mode="exact",
-                                region=Rect(0.70, 0.52, 0.98, 0.72),
-                                confidence=0.35,
+                            LocatorSpec(
+                                "天天金币签到行按钮OCR", LocatorKind.ANCHOR_OFFSET,
+                                "天天领金币", region=Rect(0.12, 0.45, 0.41, 0.92),
+                                min_confidence=0.4, priority=91,
+                                options={"anchor_kind": LocatorKind.OCR_TEXT.value,
+                                         "anchor_options": {"mode": "exact"},
+                                         "offset_x": 0.57, "offset_y": 0.025},
                             ),
                         ),
                     ),
@@ -407,15 +467,28 @@ def douyin_spec() -> AppSpec:
                                 contains=True,
                                 priority=21,
                             ),
+                            regex_locator(
+                                "天天金币签到任务描述",
+                                r"(?:今日|明日)签到立即领\d+金币",
+                                region=Rect(0.05, 0.45, 0.70, 0.92),
+                            ),
+                            ocr_locator(
+                                "天天金币签到任务说明OCR",
+                                r"(?:今日|明日)签到立即领\d+金币",
+                                mode="regex",
+                                region=Rect(0.05, 0.45, 0.70, 0.92),
+                                confidence=0.6,
+                            ),
                             ocr_locator(
                                 "天天领金币OCR",
                                 "天天领金币",
-                                region=Rect(0.05, 0.48, 0.65, 0.72),
+                                region=Rect(0.12, 0.45, 0.41, 0.92),
                                 confidence=0.4,
                             ),
                         ),
                     ),
                     commit_action=False,
+                    reopen_for_confirmation=True,
                     wait_seconds=5.0,
                 ),
                 CheckInStageSpec(
@@ -467,6 +540,14 @@ def douyin_spec() -> AppSpec:
                         "钱包今日已领文本",
                         "今日已领",
                         region=Rect(0.58, 0.20, 0.98, 0.45),
+                    ),
+                    ocr_locator(
+                        "钱包今日已领局部OCR", "今日已领", mode="exact",
+                        region=Rect(0.68, 0.29, 0.91, 0.35), confidence=0.45, priority=78,
+                    ),
+                    ocr_locator(
+                        "钱包明日再领局部OCR", "明日再领", mode="exact",
+                        region=Rect(0.04, 0.28, 0.40, 0.37), confidence=0.45, priority=79,
                     ),
                     ocr_locator(
                         "钱包今日已领OCR",
@@ -677,46 +758,18 @@ def douyin_spec() -> AppSpec:
 
 @dataclass(frozen=True, slots=True)
 class DouyinTaskPageNavigator:
-    """视频流状态异常时重启并直接使用底栏入口恢复任务页。"""
+    """任务页恢复统一交给公共导航，不在 App 包装中叠加重启链。"""
 
     spec: AppSpec
     navigation: NavigationController
 
     def __call__(self, context: AppContext) -> bool:
-        if self.navigation.go_task_page(context):
-            return True
-        self.navigation.hard_restart_app(context)
-        task_page = self.spec.navigation.task_page
-        if task_page is not None and context.actions.match_page(task_page).matched:
-            return True
-        entry = self.spec.navigation.task_entry
-        if entry is None or not context.actions.tap_target(entry, timeout=2.0):
-            return False
-        context.wait_for_page(self.spec.navigation.page_wait_seconds)
-        return bool(task_page is not None and context.actions.match_page(task_page).matched)
+        return self.navigation.go_task_page(context)
 
 
 @dataclass(frozen=True, slots=True)
 class DouyinCheckInTask(CheckInTask):
-    """任务页首屏延迟或活动弹层遮挡时，稳定后重新核对签到。"""
-
-    def run(self, context: AppContext) -> StepOutcome:
-        outcome = CheckInTask.run(self, context)
-        if outcome.status is not WorkflowStatus.SKIPPED:
-            return outcome
-        spec = self.app_spec.check_in
-        if spec is None:
-            return outcome
-
-        context.timing.wait(3.0)
-        if not self.go_task_page(context):
-            return outcome
-        context.timing.wait(2.0)
-        return self._run_states(
-            context,
-            spec,
-            context.daily_action_status("check_in"),
-        )
+    """使用公共状态等待，不为同一次签到额外睡眠、导航和重放状态流。"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -727,7 +780,7 @@ class DouyinPendingWatchRewardTask:
 
     def run(self, context: AppContext) -> StepOutcome:
         if not self.go_task_page(context):
-            return StepOutcome.skipped("领取看视频奖励时无法进入任务页")
+            return StepOutcome.failure("领取看视频奖励时无法进入任务页")
         claim = target(
             "抖音新人看视频待领奖励",
             text_locator(
@@ -791,6 +844,10 @@ def create_plugin() -> ComposedAppPlugin:
         spec,
         navigation=navigation,
         tasks=tasks,
+        ready_steps=lambda _: (StepDefinition(
+            "领取已有看视频奖励", "领取已有达标看视频奖励", pending_watch_reward.run,
+            recovery=navigation.recover_home, task_scope=TaskScope.FULL_ONLY,
+        ),),
         extra_steps=lambda _: (
             StepDefinition(
                 "领取看视频奖励",

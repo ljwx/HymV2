@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from hym.runtime.navigation_budget import navigation_operation
+
 from dataclasses import dataclass
 
 from hym.apps.specs import PopupDismissSpec
 from hym.apps.targets import ocr_locator, target, text_locator
 from hym.core.models import UiTreeSource
-from hym.core.pages import PageSpec
 from hym.core.targets import TargetSpec
 from hym.runtime.context import AppContext
 from hym.runtime.navigation import NavigationController
@@ -50,46 +51,10 @@ class TaskPagePopupNavigator:
     navigation: NavigationController
     popups: tuple[PopupDismissSpec, ...]
     max_dismissals: int = 3
-    check_after_entry: bool = False
+    check_after_entry: bool = False  # 兼容旧声明；最终验收现统一由公共导航执行。
 
+    @navigation_operation
     def __call__(self, context: AppContext) -> bool:
-        reached = self.navigation.go_task_page(context)
-        if reached and not self.check_after_entry:
-            return True
-
-        spec = self.navigation.spec
-        task_page = spec.navigation.task_page or PageSpec(
-            f"{spec.identity.app_id}.task",
-            spec.identity.package_name,
-            (spec.navigation.task_marker,),
-        )
-        targets = tuple(
-            item
-            for popup in self.popups
-            for item in (popup.marker, popup.close_target)
-            if item is not None
-        )
-        for _ in range(self.max_dismissals):
-            observation = context.actions.observe_for(
-                targets,
-                include_screenshot=context.actions.needs_screenshot(targets),
-            )
-            if observation is None:
-                break
-            target_id = self.navigation.dismiss_popup_in(
-                context,
-                self.popups,
-                observation,
-            )
-            if target_id is None:
-                break
-            self.navigation.emit_popup_dismissed(context, target_id)
-            context.timing.operation_delay()
-            # Popup contents and the task page behind its translucent mask can
-            # both be visible to OCR. Keep draining known popup layers before
-            # accepting the underlying page marker.
-        if context.actions.match_page(task_page).matched:
-            return True
-        if reached:
-            return True
-        return self.navigation.go_task_page(context)
+        # 弹窗只声明规则；公共导航负责识别、关闭、等待和最终验收。
+        # 不在外层再跑一套关闭循环或重新申请整条恢复链。
+        return self.navigation.with_task_popups(self.popups, self.max_dismissals).go_task_page(context)

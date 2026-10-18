@@ -49,6 +49,16 @@ class LocatorSpec:
     def __post_init__(self) -> None:
         if not 0 <= self.min_confidence <= 1:
             raise ValueError("定位置信度必须位于 0 到 1 之间")
+        if self.kind is LocatorKind.UI_QUERY:
+            supported = {
+                "visible", "enabled", "class_name", "resource_id", "selected", "clickable",
+                "contains_text", "contains_desc", "position", "position_tolerance", "size",
+                "size_tolerance", "parent_class", "parent_resource_id", "ancestor_class",
+                "ancestor_resource_id", "pick", "mode",
+            }
+            unknown = set(self.options) - supported
+            if unknown:
+                raise ValueError(f"定位策略 {self.strategy_id} 含不支持的查询字段: {', '.join(sorted(unknown))}")
 
 
 @dataclass(frozen=True, slots=True)

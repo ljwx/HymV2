@@ -53,6 +53,10 @@ class SystemRandomSource:
         self._random.shuffle(items)
 
 
+class StateReadError(RuntimeError):
+    """状态无法可靠读取时停止提交，不将未知状态解释为未领取。"""
+
+
 class AtomicJsonStateStore:
     """通过同目录原子替换避免进程中断留下半个 JSON 文件。"""
 
@@ -71,13 +75,15 @@ class AtomicJsonStateStore:
             self._save(data)
 
     def _load(self) -> dict[str, dict[str, Any]]:
-        if not self.path.exists():
-            return {}
         try:
             value = json.loads(self.path.read_text(encoding="utf-8"))
-            return value if isinstance(value, dict) else {}
-        except (OSError, json.JSONDecodeError):
+        except FileNotFoundError:
             return {}
+        except (OSError, ValueError) as error:
+            raise StateReadError(f"状态文件读取失败，保留原文件并停止业务提交: {self.path}") from error
+        if not isinstance(value, dict) or any(not isinstance(namespace, dict) for namespace in value.values()):
+            raise StateReadError(f"状态文件结构异常，保留原文件并停止业务提交: {self.path}")
+        return value
 
     def _save(self, data: MappingLike) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)

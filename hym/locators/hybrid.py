@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections import OrderedDict
 from dataclasses import dataclass
 from time import perf_counter
 from typing import Any, Iterable, Mapping, Sequence
@@ -44,6 +45,7 @@ class HybridLocator:
         self._last_good: dict[tuple[str, str], str] = {}
         self._ocr_cache: dict[tuple[str, Rect | None], tuple[OcrText, ...]] = {}
         self._image_cache: dict[tuple[str, str, Rect | None], tuple[ImageMatch, ...]] = {}
+        self._cached_observations: OrderedDict[str, None] = OrderedDict()
 
     def supports(self, kind: LocatorKind) -> bool:
         if kind is LocatorKind.OCR_TEXT:
@@ -53,11 +55,12 @@ class HybridLocator:
         return True
 
     def resolve(self, target: TargetSpec, observation: Observation) -> ResolveResult:
+        self._retain_observation(observation.observation_id)
         attempts: list[ResolveAttempt] = []
         key = (observation.device_id, target.target_id)
         locators = sorted(
             target.locators,
-            key=lambda item: (item.strategy_id != self._last_good.get(key), item.priority),
+            key=lambda item: (_evidence_level(item.kind), item.strategy_id != self._last_good.get(key), item.priority),
         )
 
         for locator in locators:
@@ -109,6 +112,14 @@ class HybridLocator:
                     )
                 )
         return ResolveResult(ResolveStatus.NOT_FOUND, attempts=tuple(attempts), message="未定位到目标")
+
+    def _retain_observation(self, observation_id: str) -> None:
+        self._cached_observations[observation_id] = None
+        self._cached_observations.move_to_end(observation_id)
+        if len(self._cached_observations) > 4:
+            expired, _ = self._cached_observations.popitem(last=False)
+            self._ocr_cache = {key: value for key, value in self._ocr_cache.items() if key[0] != expired}
+            self._image_cache = {key: value for key, value in self._image_cache.items() if key[0] != expired}
 
     def _resolve_locator(self, locator: LocatorSpec, observation: Observation) -> list[_Candidate]:
         if locator.kind is LocatorKind.ACTIVITY:
@@ -370,6 +381,16 @@ def _pair(value: Any) -> tuple[float, float] | None:
         return float(value[0]), float(value[1])
     except (TypeError, ValueError):
         return None
+
+
+def _evidence_level(kind: LocatorKind) -> int:
+    if kind is LocatorKind.COORDINATE:
+        return 3
+    if kind is LocatorKind.ANCHOR_OFFSET:
+        return 2
+    if kind in {LocatorKind.OCR_TEXT, LocatorKind.IMAGE}:
+        return 1
+    return 0
 
 
 def _point_option(options: Mapping[str, Any]) -> Point | None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import asdict, replace
 
 from hym.core.events import to_jsonable
@@ -21,6 +22,15 @@ class DiagnosticsService:
         name: str,
         observation: Observation | None = None,
         metadata: dict | None = None,
+    ) -> tuple[ArtifactRef, ...]:
+        try:
+            return self._capture(name, observation, metadata)
+        except Exception:
+            logging.getLogger(__name__).warning("诊断采集失败，保留原业务结果: %s", name, exc_info=True)
+            return ()
+
+    def _capture(
+        self, name: str, observation: Observation | None, metadata: dict | None,
     ) -> tuple[ArtifactRef, ...]:
         if observation is None:
             result = self._session.observe(

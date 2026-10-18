@@ -47,6 +47,7 @@ from hym.core.control import TaskScope
 from hym.core.models import AppIdentity, Point, Rect, SystemKey, UiTreeSource, WorkflowStatus
 from hym.core.pages import ObservationProfile, PageSpec
 from hym.runtime.ads import AdStateMachine
+from hym.runtime.reward_policy import efficiency_enabled
 from hym.runtime.audio import AudioContentTask
 from hym.runtime.context import AppContext
 from hym.runtime.navigation import NavigationController
@@ -340,7 +341,7 @@ class FanqieAudioStopTask:
 
 @dataclass(frozen=True, slots=True)
 class FanqieAudioTaskPageNavigator:
-    """领取任务页主动弹出的单广告限时福利，再确认任务页。"""
+    """效率模式关闭营销遮挡，独立广告任务负责有预算的观看。"""
 
     spec: AppSpec
     base: TaskPagePopupNavigator
@@ -365,11 +366,11 @@ class FanqieAudioTaskPageNavigator:
                 confidence=0.45,
             ),
         )
-        if context.actions.tap_target(watch, timeout=2.0):
+        if not efficiency_enabled(context) and context.actions.tap_target(watch, timeout=2.0):
             context.timing.operation_delay()
             if self.spec.ad is not None:
                 outcome = AdStateMachine().run(context, self.spec.ad)
-                if outcome.status in {WorkflowStatus.SUCCESS, WorkflowStatus.PARTIAL}:
+                if outcome.status is WorkflowStatus.SUCCESS:
                     context.record_reward(
                         "fanqie_audio_limited_bonus",
                         "番茄畅听限时福利广告奖励已领取",

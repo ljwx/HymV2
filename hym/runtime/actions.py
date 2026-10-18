@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import timedelta
 import re
-from typing import Sequence
+from typing import Callable, Sequence, TypeVar
 
 from hym.core.events import EventLevel
 from hym.core.models import Observation, ObservationRequest, Point, SwipeGesture, SystemKey, UiTreeSource
@@ -22,6 +22,7 @@ _UI_KINDS = {
     LocatorKind.UI_REGEX,
     LocatorKind.UI_QUERY,
 }
+_WaitResult = TypeVar("_WaitResult")
 
 
 class ActionController:
@@ -32,41 +33,28 @@ class ActionController:
         self.locator = locator
 
     def resolve(self, target: TargetSpec, timeout: float = 2.0) -> ResolveResult:
-        deadline = self.context.timing.clock.now() + timedelta(seconds=max(0.0, timeout))
+        if timeout > 0:
+            timeout = max(timeout, float(self.context.option("locator_timeout_seconds", 0.0)))
         latest = ResolveResult(ResolveStatus.NOT_FOUND, message="尚未观察页面")
         primary, fallback = _locator_stages(target, self.locator)
-        tree_source = _tree_source((target,), self.context.observation_profile.ui_tree_source)
-        while True:
-            if primary is not None:
-                observation = self.observe(
-                    include_ui_tree=_needs_ui_tree((primary,)),
-                    include_screenshot=False,
-                    ui_tree_source=tree_source,
-                )
-                if observation is not None:
-                    latest = self.locator.resolve(primary, observation)
-                    self.context.record_locator_result(target.target_id, latest)
-                    if latest.found:
-                        self._log_resolution(target, latest)
-                        return latest
 
-            if fallback is not None:
-                observation = self.observe(
-                    include_ui_tree=_needs_ui_tree((fallback,)),
-                    include_screenshot=True,
-                    ui_tree_source=tree_source,
-                )
-                if observation is not None:
-                    fallback_result = self.locator.resolve(fallback, observation)
-                    latest = _combine_results(latest, fallback_result)
-                    self.context.record_locator_result(target.target_id, latest)
-                    if latest.found:
-                        self._log_resolution(target, latest)
-                        return latest
+        def evaluate(observation: Observation) -> ResolveResult | None:
+            nonlocal latest
+            # 原生优先；视觉轮才允许 OCR/图片及其后的坐标兜底。
+            candidates = (primary, fallback) if observation.screenshot is not None or observation.ocr_texts else (primary,)
+            for candidate in candidates:
+                if candidate is None:
+                    continue
+                result = self.locator.resolve(candidate, observation)
+                latest = _combine_results(latest, result)
+                self.context.record_locator_result(target.target_id, latest)
+                if latest.found:
+                    self._log_resolution(target, latest)
+                    return latest
+            return None
 
-            if self.context.timing.clock.now() >= deadline:
-                return latest
-            self.context.timing.clock.sleep(min(0.4, max(0.0, (deadline - self.context.timing.clock.now()).total_seconds())))
+        self.wait_until((target,), evaluate, timeout=timeout, poll_interval=0.4)
+        return latest
 
     def resolve_many(
         self,
@@ -102,6 +90,86 @@ class ActionController:
         if result.found:
             self._log_resolution(target, result)
         return result
+
+    def wait_until(
+        self,
+        targets: Sequence[TargetSpec],
+        evaluate: Callable[[Observation], _WaitResult | None],
+        *,
+        timeout: float,
+        poll_interval: float = 1.0,
+        visual_interval: float = 3.0,
+    ) -> _WaitResult | None:
+        previous_deadline = getattr(self, "_round_deadline", None)
+        try:
+            return self._wait_until(targets, evaluate, timeout=timeout, poll_interval=poll_interval,
+                                    visual_interval=visual_interval)
+        finally:
+            self._round_deadline = previous_deadline
+
+    def _wait_until(
+        self, targets, evaluate, *, timeout, poll_interval, visual_interval,
+    ):
+        """等待控件/业务状态出现，命中即返回；一轮共用观察，视觉降频兜底。
+
+        evaluate 只判断状态，不执行动作；None 表示继续等待。
+        超时为零也观察一次，慢设备不增加正常命中的等待。
+        """
+        clock = self.context.timing.clock
+        deadline = clock.now() + timedelta(seconds=max(0.0, timeout))
+        next_visual = clock.now()
+        visual_needed = self.needs_screenshot(targets)
+        parent_deadline = getattr(self, "_round_deadline", None)
+        first = True
+        while True:
+            if not first and clock.now() >= deadline:
+                return None
+            first = False
+            # 控件轮询时长决定是否再读；一次采集使用独立、有上限的 I/O 预算。
+            # 2 秒的控件等待不能取消慢设备正常耗时 3 秒的首次截图。
+            self._round_deadline = clock.now() + timedelta(seconds=max(
+                .1, float(self.context.option("observation_timeout_seconds", 12.0)),
+            ))
+            if parent_deadline is not None:
+                self._round_deadline = min(self._round_deadline, parent_deadline)
+            self.context.enforce_runtime_limit()
+            observation = self.observe_for(targets, include_screenshot=False)
+            if observation is not None:
+                result = evaluate(observation)
+                if result is not None:
+                    return result
+            if (visual_needed and (observation is None or observation.screenshot is None)
+                    and (clock.now() >= next_visual or clock.now() >= deadline)):
+                observation = self.with_screenshot(observation)
+                if observation is not None:
+                    result = evaluate(observation)
+                    if result is not None:
+                        return result
+                next_visual = clock.now() + timedelta(seconds=max(0.1, visual_interval))
+            remaining = (deadline - clock.now()).total_seconds()
+            if remaining <= 0:
+                return None
+            self.context.timing.sleep(min(max(0.1, poll_interval), remaining))
+
+    def wait_for_any(
+        self, targets: Sequence[TargetSpec], *, timeout: float,
+    ) -> tuple[TargetSpec, ResolveResult] | None:
+        """共享一份页面观察，等待任意一个目标出现。"""
+        def evaluate(observation: Observation):
+            for target in targets:
+                result = self.resolve_in(target, observation)
+                if result.found:
+                    return target, result
+            return None
+
+        return self.wait_until(targets, evaluate, timeout=timeout)
+
+    def with_screenshot(self, observation: Observation | None) -> Observation | None:
+        """同一判断轮补截图，不再重复读取界面树；页面已变时不复用旧节点。"""
+        visual = self.observe(include_ui_tree=False, include_screenshot=True)
+        if visual is not None and observation is not None and visual.activity == observation.activity:
+            return replace(visual, ui_nodes=observation.ui_nodes)
+        return visual
 
     def match_page(
         self,
@@ -140,13 +208,16 @@ class ActionController:
             return result
 
         visual = self.observe(
-            include_ui_tree=_needs_ui_tree(targets),
+            include_ui_tree=False,
             include_screenshot=True,
             ui_tree_source=profile.ui_tree_source,
             screenshot_max_size=profile.screenshot_max_size,
         )
         if visual is None:
             return result
+        if visual.activity == current.activity:
+            # 同一判断只补视觉，复用已读结构；不让 OCR 降级再次支付树读取成本。
+            visual = replace(visual, ui_nodes=current.ui_nodes)
         return self._match_page_in(page, visual)
 
     def _match_page_in(self, page: PageSpec, observation: Observation) -> PageMatchResult:
@@ -171,7 +242,7 @@ class ActionController:
         forbidden = tuple(
             target.target_id
             for target in page.forbidden_markers
-            if self.resolve_in(target, observation).found
+            if self._page_marker_found(target, observation)
         )
         if forbidden:
             return PageMatchResult(
@@ -182,7 +253,7 @@ class ActionController:
                 message="命中页面排除信号",
             )
         matched = tuple(
-            target.target_id for target in page.markers if self.resolve_in(target, observation).found
+            target.target_id for target in page.markers if self._page_marker_found(target, observation)
         )
         status = (
             PageMatchStatus.MATCHED
@@ -201,6 +272,11 @@ class ActionController:
             ),
         )
 
+    def _page_marker_found(self, target: TargetSpec, observation: Observation) -> bool:
+        # 坐标只是点击兜底。混合 target 也不能靠“坐标永远存在”证明页面身份。
+        locators = tuple(locator for locator in target.locators if locator.kind is not LocatorKind.COORDINATE)
+        return bool(locators) and self.resolve_in(replace(target, locators=locators), observation).found
+
     def needs_screenshot(self, targets: Sequence[TargetSpec]) -> bool:
         """仅在定位链确实启用了视觉能力时采集截图。"""
 
@@ -213,19 +289,12 @@ class ActionController:
     def tap_first(self, targets: Sequence[TargetSpec], *, timeout: float = 1.0) -> str | None:
         if not targets:
             return None
-        deadline = self.context.timing.clock.now() + timedelta(seconds=max(0.0, timeout))
-        while True:
-            resolved = self.resolve_many(
-                targets,
-                include_screenshot=self.needs_screenshot(targets),
-            )
-            if resolved is not None:
-                target, result = resolved
-                if result.target is not None and self.tap_resolved(result.target):
-                    return target.target_id
-            if self.context.timing.clock.now() >= deadline:
-                return None
-            self.context.timing.clock.sleep(0.3)
+        resolved = self.wait_for_any(targets, timeout=timeout)
+        if resolved is not None:
+            target, result = resolved
+            if result.target is not None and self.tap_resolved(result.target):
+                return target.target_id
+        return None
 
     def tap_resolved(self, target: ResolvedTarget) -> bool:
         self.context.enforce_action_limit("tap")
@@ -296,16 +365,29 @@ class ActionController:
         ui_tree_source: UiTreeSource = UiTreeSource.AUTO,
         screenshot_max_size: int | None = None,
     ) -> Observation | None:
+        self.context.navigation_budget.check()
         if ui_tree_source is UiTreeSource.AUTO:
             ui_tree_source = self.context.observation_profile.ui_tree_source
         if screenshot_max_size is None:
             screenshot_max_size = self.context.observation_profile.screenshot_max_size
+        started = self.context.timing.clock.now()
+        read_timeout = max(0.1, float(self.context.option("observation_timeout_seconds", 12.0)))
+        round_deadline = getattr(self, "_round_deadline", None)
+        if round_deadline is not None:
+            round_remaining = (round_deadline - started).total_seconds()
+            if round_remaining <= 0:
+                return None
+            read_timeout = min(read_timeout, round_remaining)
+        remaining = self.context.navigation_budget.remaining_seconds()
+        if remaining is not None:
+            read_timeout = min(read_timeout, remaining)
         result = self.context.session.observe(
             ObservationRequest(
                 include_ui_tree=include_ui_tree,
                 include_screenshot=include_screenshot,
                 screenshot_max_size=screenshot_max_size,
                 ui_tree_source=ui_tree_source,
+                timeout_seconds=read_timeout,
             )
         )
         if result.succeeded:
@@ -315,6 +397,20 @@ class ActionController:
                 signal = detect_app_risk(observation)
                 if signal is not None:
                     self.context.block_for_risk(signal)
+            elapsed = (self.context.timing.clock.now() - started).total_seconds()
+            if elapsed >= max(0.1, float(self.context.option("slow_observation_seconds", 3.0))):
+                self.context.emit(
+                    "observation.slow", "页面观察耗时较长",
+                    "本次设备观察较慢，保留通道和耗时以定位等待成本",
+                    level=EventLevel.WARNING, status="slow",
+                    data={"duration_seconds": round(elapsed, 3),
+                          "include_ui_tree": include_ui_tree, "include_screenshot": include_screenshot,
+                          "ui_tree_source": ui_tree_source.value,
+                          "activity": observation.activity.activity_name,
+                          "warnings": observation.metadata.get("warnings", ()),
+                          "phase_seconds": observation.metadata.get("phase_seconds", {})},
+                )
+            self.context.navigation_budget.check()
             return observation
         self.context.emit(
             "observation.failed",
@@ -322,9 +418,13 @@ class ActionController:
             f"页面观察失败: {result.message or '未知原因'}",
             level=EventLevel.WARNING,
             status=result.status.value,
+            data={"duration_seconds": round((self.context.timing.clock.now() - started).total_seconds(), 3),
+                  "phase_seconds": result.metadata.get("phase_seconds", {}),
+                  "timeout_seconds": result.metadata.get("timeout_seconds")},
         )
         if getattr(self.context.session, "connection_exhausted", False):
             raise DeviceConnectionLost(result.message or "设备连接不可用")
+        self.context.navigation_budget.check()
         return None
 
     def press(self, key: SystemKey) -> bool:
@@ -348,7 +448,6 @@ class ActionController:
         return action.succeeded
 
     def swipe_up(self) -> bool:
-        self.context.enforce_action_limit("swipe")
         settings = self.context.timing.settings
         x = self.context.random.uniform(settings.swipe_x_min, settings.swipe_x_max)
         gesture = SwipeGesture(
@@ -356,10 +455,9 @@ class ActionController:
             Point(x, self.context.random.uniform(settings.swipe_up_end_min, settings.swipe_up_end_max)),
             self.context.timing.swipe_duration(),
         )
-        return self.context.session.swipe(gesture).succeeded
+        return self.swipe(gesture)
 
     def swipe_down(self) -> bool:
-        self.context.enforce_action_limit("swipe")
         settings = self.context.timing.settings
         x = self.context.random.uniform(settings.swipe_x_min, settings.swipe_x_max)
         gesture = SwipeGesture(
@@ -367,6 +465,11 @@ class ActionController:
             Point(x, self.context.random.uniform(settings.swipe_up_start_min, settings.swipe_up_start_max)),
             self.context.timing.swipe_duration(),
         )
+        return self.swipe(gesture)
+
+    def swipe(self, gesture: SwipeGesture) -> bool:
+        """自定义方向也经过同一动作额度和设备输入通道。"""
+        self.context.enforce_action_limit("swipe")
         return self.context.session.swipe(gesture).succeeded
 
     def _touch_point(self, target: ResolvedTarget) -> Point:
@@ -414,11 +517,10 @@ def _locator_stages(target: TargetSpec, resolver: LocatorPort) -> tuple[TargetSp
         locators = tuple(locator for locator in target.locators if locator.kind not in _VISION_KINDS)
         return (replace(target, locators=locators) if locators else None), None
 
-    first_vision_priority = min(locator.priority for locator in supported_vision)
     primary_locators = tuple(
         locator
         for locator in target.locators
-        if locator.kind not in _VISION_KINDS and locator.priority < first_vision_priority
+        if locator.kind not in _VISION_KINDS and locator.kind is not LocatorKind.COORDINATE
     )
     fallback_locators = tuple(
         locator
@@ -426,8 +528,7 @@ def _locator_stages(target: TargetSpec, resolver: LocatorPort) -> tuple[TargetSp
         if (
             locator.kind in _VISION_KINDS
             and _locator_supported(resolver, locator.kind)
-            or locator.kind not in _VISION_KINDS
-            and locator.priority >= first_vision_priority
+            or locator.kind is LocatorKind.COORDINATE
         )
     )
     primary = replace(target, locators=primary_locators) if primary_locators else None

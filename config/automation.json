@@ -91,6 +91,7 @@
     "loop_interval_seconds": 10.0
   },
   "paths": {
+    "app_flows": "config/app-flows.json",
     "logs": "runtime/logs",
     "state": "runtime/state",
     "artifacts": "runtime/artifacts",
@@ -102,6 +103,15 @@
       "device_id": "NAB0220416035468",
       "connection": "NAB0220416035468",
       "model": "ANA-AN00",
+      "options": {
+        "reward_efficiency_enabled": true,
+        "content_time_budget_seconds": 180.0,
+        "optional_ad_time_budget_seconds": 90.0,
+        "optional_ad_max_seconds": 75.0
+      },
+      "metadata": {
+        "swipe_backend": "adb"
+      },
       "apps": [
         {
           "app_id": "kuaishou",
@@ -746,6 +756,8 @@
       "connection": "P7C0218124002089",
       "model": "BKL-AL20",
       "metadata": {
+        "swipe_backend": "adb",
+        "poco_tree_read_attempts": 0,
         "system_ui_tree_fallback_on_poco_failure": true,
         "poco_restart_settle_seconds": 2.0,
         "allow_partial_observation_on_ui_tree_failure": true,
@@ -755,7 +767,14 @@
       },
       "options": {
         "page_wait_seconds": 5.0,
-        "launch_wait_seconds": 8.0
+        "reward_efficiency_enabled": true,
+        "content_time_budget_seconds": 180.0,
+        "optional_ad_time_budget_seconds": 90.0,
+        "optional_ad_max_seconds": 75.0,
+        "launch_wait_seconds": 8.0,
+        "page_ready_timeout_seconds": 25.0,
+        "check_in_state_timeout_seconds": 25.0,
+        "locator_timeout_seconds": 8.0
       },
       "apps": [
         {
@@ -768,7 +787,6 @@
             "ad_task_count_min": 1,
             "ad_task_count_center": 1.0,
             "ad_task_count_max": 1,
-            "task_content_wait_seconds": 10.0,
             "allow_interruptions": false,
             "treat_unclassified_as_suspected_ad": false,
             "follow_probability": 0.002,

@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from hym.runtime.navigation_budget import navigation_operation
+
 from dataclasses import dataclass, replace
 
 from hym.apps.app_specs.common import TaskPagePopupNavigator, text_target
@@ -35,13 +37,14 @@ from hym.apps.targets import (
 )
 from hym.core.control import TaskScope
 from hym.core.events import EventLevel
-from hym.core.models import AppIdentity, Point, Rect, UiTreeSource, WorkflowStatus
+from hym.core.models import AppIdentity, Point, Rect, SystemKey, UiTreeSource, WorkflowStatus
 from hym.core.pages import ObservationProfile, PageSpec
 from hym.core.targets import TargetSpec
 from hym.runtime.ads import AdStateMachine
 from hym.runtime.context import AppContext
 from hym.runtime.navigation import NavigationController
 from hym.runtime.rewards import CheckInTask
+from hym.runtime.reward_policy import run_optional_ad
 from hym.runtime.workflow import StepDefinition, StepOutcome, WorkflowDefinition
 
 
@@ -110,67 +113,62 @@ class BaiduAudioTaskPageNavigator:
     coin_reward_ad_target: TargetSpec | None = None
     ad_spec: AdSpec | None = None
 
+    @navigation_operation
     def __call__(self, context: AppContext) -> bool:
-        navigation = self.base.navigation
-        spec = navigation.spec
-        task_page = spec.navigation.task_page or PageSpec(
-            f"{spec.identity.app_id}.task",
-            spec.identity.package_name,
-            (spec.navigation.task_marker,),
-        )
-
-        if not context.actions.match_page(task_page, visual_fallback=False).matched:
-            if not navigation.go_home(
-                context,
-                select_tab=spec.navigation.select_home_tab_before_task,
-            ):
-                return self.base(context)
-            if not context.actions.tap_target(spec.navigation.task_entry, timeout=2.0):
-                return self.base(context)
-            context.wait_for_page(spec.navigation.page_wait_seconds)
-
-        targets = tuple(
-            item
-            for popup in self.base.popups
-            for item in (popup.marker, popup.close_target)
-            if item is not None
-        )
-        if self.coin_reward_ad_target is not None:
-            targets = (*targets, self.coin_reward_ad_target)
-        for _ in range(self.base.max_dismissals):
-            observation = context.actions.observe_for(
-                targets,
-                include_screenshot=context.actions.needs_screenshot(targets),
-            )
-            if observation is None:
-                break
-            if self._claim_coin_reward_ad(context, observation):
-                return self.base(context)
-            target_id = navigation.dismiss_popup_in(context, self.base.popups, observation)
-            if target_id is None:
-                break
-            navigation.emit_popup_dismissed(context, target_id)
-            context.timing.operation_delay()
-
-        if context.actions.match_page(task_page).matched:
-            return True
+        self._restore_player_source(context)
         return self.base(context)
 
-    def _claim_coin_reward_ad(self, context: AppContext, observation) -> bool:
+    def _restore_player_source(self, context: AppContext) -> None:
+        navigation = self.base.navigation
+        spec = navigation.spec
+        progress = context.step_progress("baidu_audio.player_restore")
+        retry_after = context.step_progress("navigation.task").get("retry_after", 0)
+        if (spec.video is None or progress.get("restarted")
+                or context.timing.clock.now().timestamp() < retry_after):
+            return
+        protected = (spec.navigation.home_marker, spec.navigation.task_marker) + tuple(
+            p.marker for p in (*self.base.popups, *spec.navigation.home_intercepts) if p.marker is not None
+        ) + (() if spec.ad is None else spec.ad.start_markers)
+        observation = context.actions.observe_for((*protected, spec.video.feed_marker), include_screenshot=True)
+        if observation is None or observation.activity.package_name != spec.identity.package_name:
+            return
+        if any(context.actions.resolve_in(t, observation).found for t in protected):
+            return
+        if not context.actions.resolve_in(spec.video.feed_marker, observation).found:
+            return
+        # 只在明确的无底栏播放器中恢复来源页，奖励弹层和广告不进入重启分支。
+        if not context.actions.press(SystemKey.BACK):
+            return
+        if context.actions.wait_for_any(
+            (spec.navigation.home_marker, spec.navigation.task_marker), timeout=2.0,
+        ) is not None:
+            return
+        progress["restarted"] = True
+        context.emit(
+            "navigation.player.restart", "播放器返回恢复",
+            "播放器返回后仍未恢复底栏，本轮仅重启一次应用再进入任务页",
+            workflow_id="daily", status="recovering",
+        )
+        navigation.hard_restart_app(context)
+
+    def claim_coin_reward_ad(self, context: AppContext) -> StepOutcome:
         target = self.coin_reward_ad_target
         if target is None or self.ad_spec is None:
-            return False
-        resolved = context.actions.resolve_in(target, observation)
+            return StepOutcome.skipped("当前没有金币弹窗广告奖励")
+        if not self.base.navigation.go_task_page(context):
+            return StepOutcome.skipped("金币弹窗奖励入口暂不可用")
+        resolved = context.actions.resolve(target, timeout=1.0)
         if not resolved.found or resolved.target is None:
-            return False
+            return StepOutcome.skipped("当前没有金币弹窗广告奖励")
         if context.daily_value("coin_reward_ad_attempted") is not None:
-            return False
+            return StepOutcome.skipped("今天已经尝试过金币弹窗广告奖励")
 
-        if not context.actions.tap_resolved(resolved.target):
-            return False
-        context.mark_daily("coin_reward_ad_attempted", True)
-        context.timing.operation_delay()
-        outcome = AdStateMachine().run(context, self.ad_spec)
+        def activate():
+            context.mark_daily("coin_reward_ad_attempted", True)
+            return context.actions.tap_resolved(resolved.target)
+
+        outcome = run_optional_ad(context, self.ad_spec, "领取弹窗附加广告", activate,
+                                  evidence=resolved.target.evidence)
         if outcome.status is WorkflowStatus.SUCCESS:
             context.record_reward(
                 "baidu_audio_coin_reward_ad",
@@ -178,88 +176,130 @@ class BaiduAudioTaskPageNavigator:
                 workflow_id="daily",
                 step_id="领取弹窗附加广告",
             )
-        return True
+        if outcome.status is not WorkflowStatus.SUCCESS:
+            self.base(context)
+        return outcome
 
 
 @dataclass(frozen=True, slots=True)
 class BaiduAudioCheckInTask(CheckInTask):
-    """任务页连出奖励弹窗时，稳定后重新核对一次签到状态。"""
+    """签到行可能在任务列表下方；只在确认任务页后有限查找。"""
 
-    def run(self, context: AppContext) -> StepOutcome:
-        outcome = CheckInTask.run(self, context)
-        if outcome.status is not WorkflowStatus.SKIPPED:
-            return outcome
-        spec = self.app_spec.check_in
-        if spec is None:
-            return outcome
+    def _run_states(self, context, spec, checkpoint):
+        self._find_check_in_row(context, spec)
+        return CheckInTask._run_states(self, context, spec, checkpoint)
 
-        context.timing.wait(3.0)
-        if not self.go_task_page(context):
-            return outcome
-        context.timing.wait(2.0)
-        return self._run_states(
-            context,
-            spec,
-            context.daily_action_status("check_in"),
+    @navigation_operation
+    def _find_check_in_row(self, context, spec):
+        popups = self.app_spec.navigation.task_intercepts
+        targets = tuple(t for p in popups for t in (p.marker, p.close_target) if t is not None) + (
+            self.app_spec.navigation.task_marker,
+        ) + tuple(spec.success_targets) + tuple(spec.not_done_targets) + tuple(
+            target for stage in spec.stages for target in (*stage.state_markers, *stage.action_targets)
         )
+        max_swipes = min(3, max(0, int(context.option("check_in_search_swipes", 2))))
+        for index in range(max_swipes + 1):
+            observation = context.actions.observe_for(targets, include_screenshot=True)
+            if observation is None or observation.activity.package_name != self.app_spec.identity.package_name:
+                return False
+            # 使用同一套阶段门控，不能把普通领取按钮或“提醒签到”当成入口。
+            if self._match_state(context, spec, spec.stages, observation, committed=False) is not None:
+                return True
+            if index == 0 and not context.actions.resolve_in(
+                self.app_spec.navigation.task_marker, observation,
+            ).found:
+                return False
+            if index == max_swipes or not context.actions.swipe_up():
+                return False
+            context.emit(
+                "reward.check_in.search.scrolled", "查找签到任务行",
+                "当前屏未见签到状态，滚动任务列表继续查找",
+                workflow_id="daily", step_id="每日签到", status="searching",
+                data={"swipes": index + 1, "max_swipes": max_swipes},
+            )
+            context.timing.operation_delay()
+        return False
 
 
 def baidu_audio_spec() -> AppSpec:
     package_name = "com.baidu.searchbox.tomas"
     profile = ObservationProfile(UiTreeSource.APPLICATION)
-    privacy_consent = PopupDismissSpec(
+    leave_prompt = PopupDismissSpec(
         marker=target(
-            "百度畅听版首次隐私协议",
-            text_locator("畅听欢迎使用文本", "欢迎使用百度畅听版", contains=True),
-            text_locator("畅听隐私政策文本", "隐私政策", contains=True, priority=21),
+            "百度畅听版离开挽留弹窗",
+            text_locator("畅听确定离开文本", "确定要离开吗"),
+            ocr_locator("畅听确定离开OCR", "确定要离开吗", region=Rect(0.15, 0.32, 0.85, 0.43), confidence=0.3),
         ),
         close_target=target(
-            "百度畅听版同意隐私协议",
-            text_locator("畅听隐私协议同意文本", "同意"),
+            "百度畅听版取消离开挽留",
+            text_locator("畅听挽留残忍离开文本", "残忍离开"),
+            ocr_locator("畅听挽留残忍离开OCR", "残忍离开", region=Rect(0.25, 0.58, 0.75, 0.72), confidence=0.4),
+        ),
+    )
+    boost_prompt = PopupDismissSpec(
+        marker=target(
+            "百度畅听版翻倍特权弹窗",
+            text_locator("畅听翻倍特权标题", "送你一个翻倍特权", contains=True),
+            ocr_locator("畅听翻倍特权标题OCR", "送你一个翻倍特权",
+                        region=Rect(0.18, 0.25, 0.82, 0.37), confidence=0.3),
+        ),
+        close_target=target(
+            "百度畅听版关闭翻倍特权",
+            desc_locator("畅听翻倍特权关闭描述", "关闭"),
+            ocr_locator("畅听翻倍特权关闭OCR", r"[×Xx✕✖]", mode="regex",
+                        region=Rect(0.77, 0.24, 0.87, 0.30), confidence=0.3),
+        ),
+    )
+    challenge_prompt = PopupDismissSpec(
+        marker=target(
+            "百度畅听版连续打卡挑战弹窗",
+            text_locator("畅听打卡挑战标题", "打卡白拿20元", contains=True),
             ocr_locator(
-                "畅听隐私协议同意OCR",
-                "同意",
-                mode="exact",
-                region=Rect(0.16, 0.70, 0.84, 0.90),
-                confidence=0.45,
+                "畅听打卡挑战标题OCR", r"打卡白拿\s*20\s*元|连续签到\s*30\s*天",
+                mode="regex", region=Rect(0.10, 0.14, 0.90, 0.28), confidence=0.4,
             ),
+        ),
+        close_target=target(
+            "百度畅听版关闭连续打卡挑战",
+            replace(desc_locator("畅听打卡挑战关闭描述", "关闭"), region=Rect(0.82, 0.10, 0.96, 0.17)),
+            ocr_locator("畅听打卡挑战关闭OCR", r"[×Xx✕✖]", mode="regex",
+                        region=Rect(0.82, 0.10, 0.96, 0.17), confidence=0.3),
+            # 仅在挑战标题命中后使用现场右上角关闭点，不把活动的“开启挑战”当每日签到。
+            coordinate_locator("畅听打卡挑战关闭坐标", Point(0.89, 0.135)),
         ),
     )
     bottom_bar = target(
         "百度畅听版主页面底栏",
-        activity_locator(
-            "畅听主页面Activity",
-            r"MainActivity$",
-            package_name=package_name,
-        ),
         text_locator("畅听百度底栏文本", "百度", region=Rect(0.0, 0.90, 0.20, 1.0)),
         text_locator("畅听我的底栏文本", "我的", region=Rect(0.78, 0.90, 1.0, 1.0), priority=21),
+        ocr_locator("畅听主页面底栏OCR", r"百度|短剧|领现金|我的", mode="regex",
+                    region=Rect(0.0, 0.90, 1.0, 1.0), confidence=0.4),
         required=True,
     )
     home_tab = target(
         "百度畅听版短剧入口",
         text_locator("畅听短剧底栏文本", "短剧", region=Rect(0.15, 0.90, 0.42, 1.0)),
+        ocr_locator("畅听短剧底栏OCR", "短剧", mode="exact", region=Rect(0.15, 0.90, 0.42, 1.0), confidence=0.4),
         coordinate_locator("畅听短剧底栏坐标", Point(0.30, 0.96)),
         required=True,
     )
     feed_marker = target(
         "百度畅听版短剧流标记",
-        activity_locator(
-            "畅听短剧播放Activity",
-            r"CollectionFlowActivity$",
-            package_name=package_name,
-        ),
+        regex_locator("畅听短剧集数文字", r"第\s*\d+\s*集.*[共全]\s*\d+\s*集"),
+        ocr_locator("畅听短剧集数OCR", r"第\s*\d+\s*集.*[共全]\s*\d+\s*集",
+                    mode="regex", region=Rect(0.0, 0.82, 0.78, 0.94), confidence=0.4),
         text_locator("畅听全屏观看文本", "全屏观看", contains=True),
         text_locator("畅听下一集文本", "下一集", contains=True, priority=21),
         text_locator("畅听选集文本", "选集", contains=True, priority=22),
         ocr_locator("畅听全屏观看OCR", "全屏观看", confidence=0.45, priority=80),
+        ocr_locator("畅听选集下一集OCR", r"选集|下一集", mode="regex", region=Rect(0.0, 0.80, 0.85, 0.94), confidence=0.4),
         required=True,
     )
     task_entry = target(
         "百度畅听版领现金入口",
         text_locator("畅听领现金底栏文本", "领现金", region=Rect(0.37, 0.90, 0.63, 1.0)),
         text_locator("畅听任务底栏文本", "任务", region=Rect(0.37, 0.90, 0.63, 1.0), priority=21),
-        coordinate_locator("畅听短剧金币挂件坐标", Point(0.105, 0.185), priority=190),
+        ocr_locator("畅听领现金底栏OCR", "领现金", mode="exact", region=Rect(0.37, 0.90, 0.63, 1.0), confidence=0.4),
         coordinate_locator("畅听领现金底栏坐标", Point(0.50, 0.96)),
         required=True,
     )
@@ -271,6 +311,12 @@ def baidu_audio_spec() -> AppSpec:
         ocr_locator("畅听金币收益OCR", "金币收益", confidence=0.45, priority=80),
         ocr_locator("畅听精选福利OCR", "精选福利", confidence=0.45, priority=81),
         ocr_locator("畅听明日签到OCR", "明日签到", confidence=0.45, priority=82),
+        # 列表滚动后，收益卡变成顶部悬浮栏；仍在同一任务页，无需返回重进。
+        ocr_locator(
+            "畅听悬浮现金栏OCR", r"^现金\s*[:：]\s*\d+(?:\.\d+)?$",
+            mode="regex", region=Rect(0.32, 0.059, 0.57, 0.086),
+            confidence=0.45, priority=83,
+        ),
         required=True,
     )
     ad_close = target(
@@ -303,7 +349,6 @@ def baidu_audio_spec() -> AppSpec:
                     confidence=0.45,
                 ),
             ),
-            text_target("百度畅听版激励广告", "广告", contains=True),
         ),
         completion_markers=(
             text_target("百度畅听版广告到账", "领取成功", contains=True),
@@ -377,7 +422,9 @@ def baidu_audio_spec() -> AppSpec:
             task_marker=task_marker,
             reselect_home_tab=True,
             select_home_tab_before_task=False,
-            launch_intercepts=(privacy_consent,),
+            # 首次协议留给人工；营销挽留只能点取消，不点领取或同意。
+            home_intercepts=(leave_prompt, boost_prompt, challenge_prompt),
+            task_intercepts=(leave_prompt, boost_prompt, challenge_prompt),
             home_page=PageSpec(
                 "baidu_audio.main",
                 package_name,
@@ -402,7 +449,11 @@ def baidu_audio_spec() -> AppSpec:
                             text_locator(
                                 "畅听去签到文本",
                                 "去签到",
-                                region=Rect(0.68, 0.60, 0.98, 0.86),
+                                region=Rect(0.68, 0.10, 0.98, 0.90),
+                            ),
+                            ocr_locator(
+                                "畅听去签到完整OCR", "去签到", mode="exact",
+                                region=Rect(0.65, 0.10, 0.98, 0.90), confidence=0.45,
                             ),
                             ocr_locator(
                                 "畅听去签到左侧OCR",
@@ -420,7 +471,7 @@ def baidu_audio_spec() -> AppSpec:
                             ocr_locator(
                                 "畅听今日签到OCR",
                                 "今日签到",
-                                region=Rect(0.03, 0.68, 0.50, 0.87),
+                                region=Rect(0.03, 0.10, 0.55, 0.90),
                                 confidence=0.45,
                             ),
                         ),
@@ -443,14 +494,15 @@ def baidu_audio_spec() -> AppSpec:
                             ocr_locator("畅听恭喜获得OCR", "恭喜获得", confidence=0.45, priority=80),
                         ),
                     ),
+                    # 这里只关闭结果/金币弹窗，没有执行每日签到提交。
+                    commit_action=False,
                 ),
             ),
             success_targets=(
                 target(
                     "百度畅听版签到结果弹窗",
-                    text_locator("畅听连续看视频奖励文本", "连续看视频奖励", contains=True),
-                    regex_locator("畅听明日金币已备好", r"明日\d+金币已备好", priority=30),
-                    ocr_locator("畅听连续看视频奖励OCR", "连续看视频奖励", confidence=0.45, priority=80),
+                    text_locator("畅听签到成功文本", "签到成功", contains=True),
+                    ocr_locator("畅听签到成功OCR", "签到成功", confidence=0.45, priority=80),
                     required=True,
                 ),
                 target(
@@ -459,14 +511,14 @@ def baidu_audio_spec() -> AppSpec:
                         "畅听明日签到任务标题文本",
                         "明日签到",
                         contains=True,
-                        region=Rect(0.03, 0.60, 0.55, 0.86),
+                        region=Rect(0.03, 0.10, 0.55, 0.90),
                         priority=20,
                     ),
                     text_locator(
                         "畅听明日签到完成文本",
                         "明日签到",
                         contains=True,
-                        region=Rect(0.65, 0.60, 0.98, 0.88),
+                        region=Rect(0.65, 0.10, 0.98, 0.90),
                     ),
                     text_locator(
                         "畅听已领取文本",
@@ -478,14 +530,14 @@ def baidu_audio_spec() -> AppSpec:
                     ocr_locator(
                         "畅听明日签到任务标题OCR",
                         "明日签到",
-                        region=Rect(0.03, 0.60, 0.55, 0.86),
+                        region=Rect(0.03, 0.10, 0.55, 0.90),
                         confidence=0.45,
                         priority=79,
                     ),
                     ocr_locator(
                         "畅听明日签到完成OCR",
                         "明日签到",
-                        region=Rect(0.65, 0.60, 0.98, 0.88),
+                        region=Rect(0.65, 0.10, 0.98, 0.90),
                         confidence=0.45,
                         priority=80,
                     ),
@@ -509,7 +561,11 @@ def baidu_audio_spec() -> AppSpec:
             ),
             close_target=target(
                 "百度畅听版签到结果关闭",
-                coordinate_locator("畅听签到结果关闭坐标", Point(0.50, 0.737)),
+                text_locator("畅听签到开心收下文本", "开心收下"),
+                ocr_locator(
+                    "畅听签到开心收下OCR", "开心收下", mode="exact",
+                    region=Rect(0.15, 0.55, 0.85, 0.85), confidence=0.45,
+                ),
             ),
         ),
         balance=BalanceSpec(
@@ -625,6 +681,12 @@ def baidu_audio_spec() -> AppSpec:
         ),
         content=VideoContentSpec(
             feed_marker=feed_marker,
+            item_identity_targets=(target(
+                "百度畅听版当前短剧集数",
+                regex_locator("畅听当前集数文字", r"第\s*\d+\s*集.*[共全]\s*\d+\s*集"),
+                ocr_locator("畅听当前集数OCR", r"第\s*\d+\s*集.*[共全]\s*\d+\s*集",
+                            mode="regex", region=Rect(0.0, 0.82, 0.78, 0.94), confidence=0.4),
+            ),),
             ad_markers=(
                 target(
                     "百度畅听版短剧广告标记",
@@ -769,5 +831,9 @@ def create_plugin() -> ComposedAppPlugin:
         spec,
         navigation=navigation,
         tasks=tasks,
+        extra_steps=lambda _: (StepDefinition(
+            "领取弹窗附加广告", "领取弹窗附加广告", task_page.claim_coin_reward_ad,
+            recovery=navigation.recover_home, task_scope=TaskScope.FULL_ONLY,
+        ),),
     )
     return ComposedAppPlugin(spec, BaiduAudioWorkflowBuilder(plugin.workflow))

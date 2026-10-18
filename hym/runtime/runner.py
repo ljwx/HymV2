@@ -10,6 +10,7 @@ from hym.adapters.airtest_poco import AirtestPocoDeviceFactory
 from hym.adapters.control import HttpRemoteControlClient
 from hym.adapters.local import AtomicJsonStateStore, LocalArtifactStore, SystemClock, SystemRandomSource
 from hym.apps.registry import AppPlugin, AppRegistry, create_configured_registry
+from hym.apps.flow_preview import validate_app_flows
 from hym.core.config import (
     AppRunSettings,
     DeviceRunSettings,
@@ -129,6 +130,7 @@ class DeviceWorker:
         locator: LocatorPort | None = None,
         remote_control: RemoteControlPort | None = None,
     ) -> None:
+        validate_app_flows((device,), registry)
         self.settings = settings
         self.device_settings = device
         self.registry = registry
@@ -474,16 +476,26 @@ class DeviceWorker:
         successful_app_count = 0
         already_done_app_count = 0
         skipped_app_count = 0
+        partial_app_count = 0
         failed_app_count = 0
         step_success_count = 0
         step_already_done_count = 0
         step_skipped_count = 0
+        step_partial_count = 0
         step_failed_count = 0
         safety = getattr(self.settings, "safety", SafetySettings())
         for app_settings in self.device_settings.apps:
             if not app_settings.enabled:
                 continue
             if app_ids is not None and app_settings.app_id not in app_ids:
+                continue
+            if app_settings.flow_steps is not None and not any(step.enabled for step in app_settings.flow_steps):
+                self._emit_worker_event(
+                    trace_id, "app.flow.disabled", "应用流程已停用",
+                    f"{app_settings.app_id} 没有启用的业务步骤，跳过本轮",
+                    status="skipped", app_id=app_settings.app_id,
+                )
+                skipped_app_count += 1
                 continue
             namespace = f"{self.session.descriptor.device_id}:{app_settings.app_id}"
             risk_block = self.state.get(namespace, "runtime:risk_block", None)
@@ -703,11 +715,15 @@ class DeviceWorker:
                 step_skipped_count += sum(
                     step.status is WorkflowStatus.SKIPPED for step in workflow_result.steps
                 )
+                step_partial_count += sum(
+                    step.status is WorkflowStatus.PARTIAL for step in workflow_result.steps
+                )
                 step_failed_count += sum(
                     step.status not in {
                         WorkflowStatus.SUCCESS,
                         WorkflowStatus.ALREADY_DONE,
                         WorkflowStatus.SKIPPED,
+                        WorkflowStatus.PARTIAL,
                     }
                     for step in workflow_result.steps
                 )
@@ -735,8 +751,12 @@ class DeviceWorker:
                                 WorkflowStatus.SUCCESS,
                                 WorkflowStatus.ALREADY_DONE,
                                 WorkflowStatus.SKIPPED,
+                                WorkflowStatus.PARTIAL,
                             }
                             for step in workflow_result.steps
+                        ),
+                        "step_partial": sum(
+                            step.status is WorkflowStatus.PARTIAL for step in workflow_result.steps
                         ),
                     },
                 )
@@ -748,6 +768,9 @@ class DeviceWorker:
                     already_done_app_count += 1
                 elif workflow_result.status is WorkflowStatus.SKIPPED:
                     skipped_app_count += 1
+                    issue_count += 1
+                elif workflow_result.status is WorkflowStatus.PARTIAL:
+                    partial_app_count += 1
                     issue_count += 1
                 else:
                     failed_app_count += 1
@@ -792,7 +815,7 @@ class DeviceWorker:
         cycle_level = EventLevel.INFO
         if issue_count:
             completed = successful_app_count + already_done_app_count
-            cycle_status = "partial" if completed or skipped_app_count else "failed"
+            cycle_status = "partial" if completed or skipped_app_count or partial_app_count else "failed"
             cycle_level = EventLevel.WARNING if cycle_status == "partial" else EventLevel.ERROR
         completed = successful_app_count + already_done_app_count
         self._emit_worker_event(
@@ -801,9 +824,9 @@ class DeviceWorker:
             "执行轮次结束",
             (
                 f"本轮结束：成功 {successful_app_count}、已完成 {already_done_app_count}、"
-                f"跳过 {skipped_app_count}、失败 {failed_app_count}；"
+                f"跳过 {skipped_app_count}、部分完成 {partial_app_count}、失败 {failed_app_count}；"
                 f"步骤成功 {step_success_count}、已完成 {step_already_done_count}、"
-                f"跳过 {step_skipped_count}、失败 {step_failed_count}"
+                f"跳过 {step_skipped_count}、部分完成 {step_partial_count}、失败 {step_failed_count}"
             ),
             level=cycle_level,
             status=cycle_status,
@@ -813,10 +836,12 @@ class DeviceWorker:
                 "app_already_done": already_done_app_count,
                 "app_completed": completed,
                 "app_skipped": skipped_app_count,
+                "app_partial": partial_app_count,
                 "app_failed": failed_app_count,
                 "step_succeeded": step_success_count,
                 "step_already_done": step_already_done_count,
                 "step_skipped": step_skipped_count,
+                "step_partial": step_partial_count,
                 "step_failed": step_failed_count,
                 "issue_count": issue_count,
             },

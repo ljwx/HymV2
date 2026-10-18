@@ -59,7 +59,8 @@ def run_supervised(
                     continue
                 slot.process.join(timeout=0.2)
                 slot.exit_code = slot.process.exitcode
-                if once and slot.exit_code == 0:
+                # 单轮进程可能已提交奖励后才失败；没有可证明安全的重放点就不重启整轮。
+                if once:
                     slot.finished = True
                 elif slot.restarts < settings.processes.restart_limit:
                     slot.restarts += 1

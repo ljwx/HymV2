@@ -8,6 +8,8 @@ from time import monotonic, sleep
 from typing import Any
 from xml.etree import ElementTree
 
+from hym.adapters.observation_io import ReadDeadline, ObservationReadTimeout, bounded_poco_read
+
 from hym.core.models import (
     ActionResult,
     ActionStatus,
@@ -42,6 +44,7 @@ _MEDIA_PLAYBACK_STATE = re.compile(r"state=PlaybackState\s*\{state=(\d+)")
 _POCO_TREE_RETRY_COOLDOWN_SECONDS = 60.0
 _POCO_TREE_READ_ATTEMPTS = 3
 _POCO_TREE_RETRY_DELAY_SECONDS = 0.15
+_SCREENSHOT_RETRY_COOLDOWN_SECONDS = 60.0
 
 
 def _read_media_volume(device: Any) -> tuple[int, int, int]:
@@ -58,27 +61,72 @@ def _read_media_volume(device: Any) -> tuple[int, int, int]:
     return int(level_match.group(1)), minimum, maximum
 
 
-def _decode_png_frame(raw: bytes) -> ImageFrame:
+def _decode_png_frame(raw: bytes, max_size: int | None = None) -> ImageFrame:
     import cv2
     import numpy as np
 
     image = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
     if image is None:
         raise RuntimeError("ADB 截图解码失败")
+    if max_size is not None and max_size > 0 and max(image.shape[:2]) > max_size:
+        scale = max_size / max(image.shape[:2])
+        image = cv2.resize(image, (max(1, round(image.shape[1] * scale)),
+                                   max(1, round(image.shape[0] * scale))), interpolation=cv2.INTER_AREA)
     return _to_image_frame(image)
 
 
 def create_legacy_device_manager(descriptor: DeviceDescriptor):
     """按需加载旧设备实现，导入模块时不会连接手机。"""
 
-    from device.DeviceInfo import DeviceInfo
-    from device.DeviceManager import DeviceManager
-
     # Airtest 默认输出每条 ADB 命令，文本输入时可能泄露内容且日志噪声很大。
     logging.getLogger("airtest").setLevel(logging.WARNING)
     logging.getLogger("poco").setLevel(logging.WARNING)
     serial = descriptor.connection or descriptor.device_id
-    return DeviceManager(DeviceInfo(serial))
+    if descriptor.metadata.get("poco_tree_read_attempts") == 0:
+        from airtest.core.android import Android
+
+        for logger_name in tuple(logging.Logger.manager.loggerDict):
+            if logger_name.startswith(("airtest.", "poco.")):
+                logging.getLogger(logger_name).setLevel(logging.WARNING)
+        # 不创建随后又停用的 Poco；它的保活线程可能继续重启 TestActivity。
+        return _AirtestOnlyManager(Android(serialno=serial, cap_method="ADBCAP"))
+    from device.DeviceInfo import DeviceInfo
+    from device.DeviceManager import DeviceManager
+
+    manager = DeviceManager(DeviceInfo(serial))
+    # 旧模块导入时会给子 logger 重新设置 DEBUG，构造后再收敛一次。
+    for logger_name in tuple(logging.Logger.manager.loggerDict):
+        if logger_name.startswith(("airtest.", "poco.")):
+            logging.getLogger(logger_name).setLevel(logging.WARNING)
+    return manager
+
+
+class _AirtestOnlyManager:
+    """已停用应用树的设备只保留输入、系统观察所需能力。"""
+
+    device_ready = True
+    poco = None
+
+    def __init__(self, device: Any) -> None:
+        self.dev = device
+
+    def get_screen_size(self):
+        return self.dev.get_current_resolution()
+
+    def start_app(self, package_name: str) -> None:
+        self.dev.start_app(package_name)
+
+    def stop_app(self, package_name: str) -> None:
+        self.dev.stop_app(package_name)
+
+    def get_top_activity(self):
+        component = self.dev.get_top_activity_name() or ""
+        package, _, activity = component.partition("/")
+        return package, activity
+
+    def swipe_up_unlock(self) -> None:
+        width, height = self.get_screen_size()
+        self.dev.shell(f"input swipe {width // 2} {round(height * .8)} {width // 2} {round(height * .2)} 300")
 
 
 class AirtestPocoDeviceFactory:
@@ -106,6 +154,9 @@ class AirtestPocoDeviceAdapter:
         self._screen_off_timeout: str | None = None
         self._poco_tree_unavailable_until = 0.0
         self._poco_disabled = False
+        self._airtest_screenshot_unavailable_until = 0.0
+        self._slow_tree_activity = None
+        self._slow_tree_until = 0.0
 
     @property
     def descriptor(self) -> DeviceDescriptor:
@@ -117,6 +168,8 @@ class AirtestPocoDeviceAdapter:
             if self._manager is None:
                 self._prepare_poco_restart()
                 self._manager = self._manager_factory(self.descriptor)
+            if isinstance(self._manager, _AirtestOnlyManager):
+                self._poco_disabled = True
             if not getattr(self._manager, "device_ready", False):
                 return ActionResult.failure(
                     "connect",
@@ -125,9 +178,22 @@ class AirtestPocoDeviceAdapter:
                     retryable=True,
                     status=ActionStatus.UNAVAILABLE,
                 )
+            self._stop_poco_background_restart()
             self._enable_keep_awake(self._manager)
             return ActionResult.success("connect", started_at=started)
         except Exception as error:
+            # 初始化中途失败也要释放已经建立的线程、转发及输入通道。
+            manager = self._manager
+            if manager is not None:
+                for cleanup in (
+                    self._stop_poco,
+                    lambda: self._disconnect_airtest(manager),
+                    lambda: self._cleanup_airtest_helpers(manager),
+                ):
+                    try:
+                        cleanup()
+                    except Exception:
+                        pass  # 保留导致连接失败的原始异常。
             self._manager = None
             return ActionResult.failure("connect", str(error), started_at=started, retryable=True)
 
@@ -195,6 +261,18 @@ class AirtestPocoDeviceAdapter:
         if callable(stop_running):
             stop_running()
 
+    def _stop_poco_background_restart(self) -> None:
+        # Poco 的保活线程会自行拉起 TestActivity，破坏设备内串行操作。
+        # 只停止并等待该线程，保留当前 RPC 服务；故障恢复统一交给会话层。
+        poco = getattr(self._manager, "poco", None)
+        thread = getattr(poco, "_keep_running_thread", None)
+        if thread is None:
+            return
+        thread.stop()
+        thread.join(timeout=3.0)
+        if thread.is_alive():
+            raise RuntimeError("Poco 后台重启尚未停止，暂不开始业务操作")
+
     @staticmethod
     def _cleanup_airtest_helpers(manager: Any) -> None:
         shell = getattr(getattr(manager, "dev", None), "shell", None)
@@ -254,7 +332,7 @@ class AirtestPocoDeviceAdapter:
             return HealthReport(HealthState.DISCONNECTED, message="设备未连接")
         try:
             activity = self._read_activity()
-            self._manager.get_screen_size()
+            self._input_size(self._manager)
             shell = getattr(self._manager.dev, "shell", None)
             if callable(shell):
                 response = shell("echo hym_health")
@@ -282,7 +360,7 @@ class AirtestPocoDeviceAdapter:
 
     def tap(self, point: Point, duration_seconds: float = 0.1) -> ActionResult:
         def execute(manager) -> None:
-            width, height = manager.get_screen_size()
+            width, height = self._input_size(manager)
             position = (round(point.x * width), round(point.y * height))
             manager.dev.touch(position, duration=duration_seconds)
 
@@ -290,12 +368,23 @@ class AirtestPocoDeviceAdapter:
 
     def swipe(self, gesture: SwipeGesture) -> ActionResult:
         def execute(manager) -> None:
-            width, height = manager.get_screen_size()
+            width, height = self._input_size(manager)
             start = (round(gesture.start.x * width), round(gesture.start.y * height))
             end = (round(gesture.end.x * width), round(gesture.end.y * height))
-            manager.dev.swipe(start, end, duration=gesture.duration_seconds)
+            if self.descriptor.metadata.get("swipe_backend") == "adb":
+                # 部分旧系统接受触摸通道命令却不翻页；设备级选择系统输入，业务层无需特判。
+                duration_ms = max(1, round(gesture.duration_seconds * 1000))
+                manager.dev.shell(f"input swipe {start[0]} {start[1]} {end[0]} {end[1]} {duration_ms}")
+            else:
+                manager.dev.swipe(start, end, duration=gesture.duration_seconds)
 
         return self._run_action("swipe", execute)
+
+    @staticmethod
+    def _input_size(manager) -> tuple[int, int]:
+        # 使用输入后端当前的逻辑尺寸，避免 Poco 缓存尺寸在改分辨率或旋转后失效。
+        resolution = getattr(manager.dev, "get_current_resolution", None)
+        return resolution() if callable(resolution) else manager.get_screen_size()
 
     def press(self, key: SystemKey) -> ActionResult:
         key_events = {
@@ -369,11 +458,11 @@ class AirtestPocoDeviceAdapter:
         shell = getattr(manager.dev, "shell", None)
         if not callable(shell):
             return
-        width, height = manager.get_screen_size()
         for _ in range(2):
             window_state = str(shell("dumpsys window windows"))
             if "Emui:ProximityWnd" not in window_state:
                 return
+            width, height = AirtestPocoDeviceAdapter._input_size(manager)
             shell(
                 "input swipe "
                 f"{round(width * 0.50)} {round(height * 0.88)} "
@@ -385,8 +474,22 @@ class AirtestPocoDeviceAdapter:
         if self._manager is None:
             return ObservationResult(ActionStatus.UNAVAILABLE, message="设备未连接", retryable=True)
 
+        previous_deadline = getattr(self, "_observation_deadline", None)
+        self._observation_deadline = (ReadDeadline(request.timeout_seconds)
+                                      if request.timeout_seconds is not None else None)
+        phase_seconds = {}
+        active_phase = "activity"
+        phase_started = monotonic()
         try:
+            phase_started = monotonic()
             activity = self._read_activity()
+            phase_seconds = {"activity": round(monotonic() - phase_started, 4)}
+            activity_key = (activity.package_name, activity.activity_name)
+            slow_tree_cooling = (
+                request.ui_tree_source is not UiTreeSource.SYSTEM
+                and activity_key == self._slow_tree_activity
+                and monotonic() < self._slow_tree_until
+            )
             ui_nodes: tuple[UiNode, ...] = ()
             screenshot: ImageFrame | None = None
             warnings: list[str] = []
@@ -408,7 +511,7 @@ class AirtestPocoDeviceAdapter:
                         and application_fallback_enabled
                     )
                 )
-                allow_partial_tree = bool(
+                allow_partial_tree = self._observation_deadline is not None or slow_tree_cooling or bool(
                     self.descriptor.metadata.get(
                         "allow_partial_observation_on_ui_tree_failure",
                         False,
@@ -420,9 +523,14 @@ class AirtestPocoDeviceAdapter:
                         False,
                     )
                 )
+                phase_started = monotonic()
+                active_phase = "ui_tree"
                 try:
                     if request.ui_tree_source is UiTreeSource.SYSTEM:
                         ui_nodes = tuple(self._dump_accessibility_tree())
+                    elif slow_tree_cooling:
+                        ui_tree_available = False
+                        warnings.append("应用 UI 树慢响应冷却，使用截图降级观察")
                     elif (
                         can_fallback_to_system
                         and (
@@ -439,8 +547,21 @@ class AirtestPocoDeviceAdapter:
                             warnings.append("应用 UI 树暂不可用，使用系统 UI 树")
                     else:
                         ui_nodes = tuple(self._dump_application_tree())
+                        tree_seconds = monotonic() - phase_started
+                        slow_limit = float(self.descriptor.metadata.get("poco_tree_slow_seconds", 5.0))
+                        if slow_limit > 0 and tree_seconds >= slow_limit:
+                            self._slow_tree_activity = activity_key
+                            self._slow_tree_until = monotonic() + max(0.0, float(
+                                self.descriptor.metadata.get("poco_tree_slow_cooldown_seconds", 60.0)
+                            ))
+                            warnings.append(f"应用 UI 树读取耗时 {tree_seconds:.2f} 秒，暂缓重复读取")
                 except Exception as error:
-                    if not can_fallback_to_system:
+                    if isinstance(error, ObservationReadTimeout):
+                        ui_tree_available = False
+                        self._slow_tree_activity = activity_key
+                        self._slow_tree_until = monotonic() + _POCO_TREE_RETRY_COOLDOWN_SECONDS
+                        warnings.append(f"应用 UI 树读取止损，使用截图降级观察: {error}")
+                    elif not can_fallback_to_system:
                         if not allow_partial_tree:
                             return ObservationResult(
                                 ActionStatus.FAILED,
@@ -477,6 +598,7 @@ class AirtestPocoDeviceAdapter:
                                 "UI 树及系统树不可用，使用截图降级观察: "
                                 f"{error}; {fallback_error}"
                             )
+                phase_seconds["ui_tree"] = round(monotonic() - phase_started, 4)
                 if not ui_nodes:
                     if not allow_partial_tree:
                         return ObservationResult(
@@ -491,18 +613,27 @@ class AirtestPocoDeviceAdapter:
             if request.include_screenshot or (
                 request.include_ui_tree
                 and not ui_tree_available
-                and bool(
+                and (self._observation_deadline is not None or slow_tree_cooling or bool(
                     self.descriptor.metadata.get(
                         "allow_partial_observation_on_ui_tree_failure",
                         False,
                     )
-                )
+                ))
             ):
+                phase_started = monotonic()
+                active_phase = "screenshot"
                 try:
                     screenshot = self._capture_screenshot(request.screenshot_max_size)
                 except Exception as error:
                     warnings.append(f"截图失败: {error}")
+                phase_seconds["screenshot"] = round(monotonic() - phase_started, 4)
 
+            if self._observation_deadline is not None:
+                self._observation_deadline.remaining()
+                if (request.include_ui_tree or request.include_screenshot) and not ui_nodes and screenshot is None:
+                    return ObservationResult(
+                        ActionStatus.UNAVAILABLE, message="本次观察没有取得可用 UI 树或截图", retryable=False,
+                    )
             observation = Observation(
                 device_id=self.descriptor.device_id,
                 activity=activity,
@@ -512,27 +643,58 @@ class AirtestPocoDeviceAdapter:
                     "warnings": warnings,
                     "ui_tree_source": actual_tree_source.value if request.include_ui_tree else request.ui_tree_source.value,
                     "ui_tree_available": ui_tree_available,
+                    "phase_seconds": phase_seconds,
                 },
             )
             return ObservationResult(ActionStatus.SUCCESS, observation=observation)
+        except (ObservationReadTimeout, subprocess.TimeoutExpired) as error:
+            phase_seconds[active_phase] = round(monotonic() - phase_started, 4)
+            return ObservationResult(
+                ActionStatus.TIMEOUT, message=f"设备观察读取超时: {error}", retryable=False,
+                metadata={"phase_seconds": phase_seconds, "timeout_seconds": request.timeout_seconds},
+            )
         except Exception as error:
             return ObservationResult(ActionStatus.FAILED, message=str(error), retryable=True)
+        finally:
+            self._observation_deadline = previous_deadline
 
     def _capture_screenshot(self, max_size: int | None) -> ImageFrame:
-        if not bool(self.descriptor.metadata.get("screenshot_via_adb_subprocess", False)):
-            return _to_image_frame(self._manager.dev.snapshot(max_size=max_size))
+        primary_error = None
+        deadline = getattr(self, "_observation_deadline", None)
+        if (deadline is None and not bool(self.descriptor.metadata.get("screenshot_via_adb_subprocess", False))
+                and monotonic() >= self._airtest_screenshot_unavailable_until):
+            try:
+                frame = _to_image_frame(self._manager.dev.snapshot(max_size=max_size))
+                if frame is None:
+                    raise RuntimeError("Airtest 未返回有效截图")
+                self._airtest_screenshot_unavailable_until = 0.0
+                return frame
+            except Exception as error:
+                primary_error = error
+                self._airtest_screenshot_unavailable_until = monotonic() + _SCREENSHOT_RETRY_COOLDOWN_SECONDS
+                logging.getLogger(__name__).warning(
+                    "Airtest 截图失败，回退独立 ADB 截图: %s", error,
+                )
         serial = self.descriptor.connection or self.descriptor.device_id
         timeout = max(
             1.0,
             float(self.descriptor.metadata.get("screenshot_timeout_seconds", 10.0)),
         )
-        completed = subprocess.run(
-            ["adb", "-s", serial, "exec-out", "screencap", "-p"],
-            check=True,
-            capture_output=True,
-            timeout=timeout,
-        )
-        return _decode_png_frame(completed.stdout)
+        if deadline is not None:
+            timeout = deadline.remaining(timeout)
+        try:
+            completed = subprocess.run(
+                ["adb", "-s", serial, "exec-out", "screencap", "-p"],
+                check=True,
+                capture_output=True,
+                timeout=timeout,
+            )
+            return (_decode_png_frame(completed.stdout) if max_size is None
+                    else _decode_png_frame(completed.stdout, max_size=max_size))
+        except Exception as error:
+            if primary_error is not None:
+                raise RuntimeError(f"Airtest 截图失败: {primary_error}; 独立 ADB 截图失败: {error}") from error
+            raise
 
     def _run_action(self, operation: str, callback: Callable[[Any], None]) -> ActionResult:
         started = utc_now()
@@ -551,6 +713,13 @@ class AirtestPocoDeviceAdapter:
             return ActionResult.failure(operation, str(error), started_at=started, retryable=True)
 
     def _read_activity(self) -> ActivityInfo:
+        if getattr(self, "_observation_deadline", None) is not None:
+            raw = self._bounded_adb_shell("dumpsys activity activities", 3.0)
+            parsed = _parse_resumed_activity(raw)
+            if parsed is not None:
+                self._last_activity = parsed
+                return parsed
+            return ActivityInfo()
         shell = getattr(self._manager.dev, "shell", None)
         if callable(shell):
             try:
@@ -571,13 +740,21 @@ class AirtestPocoDeviceAdapter:
         return current
 
     def _dump_accessibility_tree(self) -> list[UiNode]:
+        if getattr(self, "_observation_deadline", None) is not None:
+            raw = self._bounded_adb_shell(
+                f"uiautomator dump {_UI_DUMP_PATH} >/dev/null && cat {_UI_DUMP_PATH}", 8.0,
+            )
+            nodes = _flatten_accessibility_hierarchy(raw, self._input_size(self._manager))
+            if not nodes:
+                raise RuntimeError("原生 UI 树为空")
+            return nodes
         shell = getattr(self._manager.dev, "shell", None)
         if not callable(shell):
             raise RuntimeError("当前设备不支持原生 UI 树")
         command = f"uiautomator dump {_UI_DUMP_PATH} >/dev/null && cat {_UI_DUMP_PATH}"
         try:
             raw = shell(command)
-            nodes = _flatten_accessibility_hierarchy(raw, self._manager.get_screen_size())
+            nodes = _flatten_accessibility_hierarchy(raw, self._input_size(self._manager))
             if nodes:
                 return nodes
             raise RuntimeError("原生 UI 树为空")
@@ -594,7 +771,7 @@ class AirtestPocoDeviceAdapter:
                 )
                 nodes = _flatten_accessibility_hierarchy(
                     completed.stdout,
-                    self._manager.get_screen_size(),
+                    self._input_size(self._manager),
                 )
                 if nodes:
                     return nodes
@@ -606,19 +783,48 @@ class AirtestPocoDeviceAdapter:
 
     def _dump_application_tree(self) -> list[UiNode]:
         last_error: Exception | None = None
-        for attempt in range(_POCO_TREE_READ_ATTEMPTS):
+        attempts = max(0, min(_POCO_TREE_READ_ATTEMPTS, int(
+            self.descriptor.metadata.get("poco_tree_read_attempts", _POCO_TREE_READ_ATTEMPTS)
+        )))
+        if attempts == 0:
+            # 已实测该设备的应用树通道不可用时，直接走其声明的降级能力。
+            raise RuntimeError("设备配置停用应用 UI 树")
+        observation_deadline = getattr(self, "_observation_deadline", None)
+        tree_deadline = None if observation_deadline is None else ReadDeadline(
+            observation_deadline.remaining(max(0.1, float(
+                self.descriptor.metadata.get("poco_tree_timeout_seconds", 8.0)
+            )))
+        )
+        for attempt in range(attempts):
             try:
-                nodes = _flatten_hierarchy(self._manager.poco.dump())
+                if tree_deadline is None:
+                    raw = self._manager.poco.dump()
+                else:
+                    tree_deadline.remaining()
+                    with bounded_poco_read(self._manager.poco, tree_deadline):
+                        raw = self._manager.poco.dump()
+                    tree_deadline.remaining()
+                nodes = _flatten_hierarchy(raw)
                 if nodes:
                     return nodes
                 raise RuntimeError("应用 UI 树为空")
+            except ObservationReadTimeout:
+                raise
             except Exception as error:
                 last_error = error
-                if attempt + 1 < _POCO_TREE_READ_ATTEMPTS:
-                    sleep(_POCO_TREE_RETRY_DELAY_SECONDS)
+                if attempt + 1 < attempts:
+                    sleep(_POCO_TREE_RETRY_DELAY_SECONDS if tree_deadline is None
+                          else min(_POCO_TREE_RETRY_DELAY_SECONDS, tree_deadline.remaining()))
         raise RuntimeError(
-            f"应用 UI 树连续 {_POCO_TREE_READ_ATTEMPTS} 次获取失败: {last_error}"
+            f"应用 UI 树连续 {attempts} 次获取失败: {last_error}"
         ) from last_error
+
+    def _bounded_adb_shell(self, command, timeout):
+        deadline = self._observation_deadline
+        return subprocess.run(
+            ["adb", "-s", self.descriptor.connection or self.descriptor.device_id, "shell", command],
+            check=True, capture_output=True, text=True, timeout=deadline.remaining(timeout),
+        ).stdout
 
 
 def _parse_resumed_activity(raw: Any) -> ActivityInfo | None:

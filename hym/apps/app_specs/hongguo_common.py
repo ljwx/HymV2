@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import re
 
@@ -10,6 +10,8 @@ from hym.apps.specs import (
     AppSpec,
     BalanceAssetSpec,
     BalanceSpec,
+    CheckInSpec,
+    CheckInStageSpec,
     InteractionSpec,
     NavigationSpec,
     PopupDismissSpec,
@@ -29,6 +31,7 @@ from hym.core.models import AppIdentity, Point, Rect, SystemKey, UiTreeSource, W
 from hym.core.pages import ObservationProfile, PageSpec
 from hym.runtime.context import AppContext, DailyActionStatus
 from hym.runtime.navigation import NavigationController
+from hym.runtime.rewards import CheckInTask
 from hym.runtime.workflow import StepDefinition, StepOutcome
 
 
@@ -45,6 +48,7 @@ class HongguoVariant:
 
 def build_hongguo_spec(variant: HongguoVariant) -> AppSpec:
     name = variant.display_name
+    check_in = _check_in_spec(name)
     profile = ObservationProfile(UiTreeSource.APPLICATION)
     referral_popup = PopupDismissSpec(
         marker=target(
@@ -157,6 +161,7 @@ def build_hongguo_spec(variant: HongguoVariant) -> AppSpec:
             home_tab=home_tab,
             task_entry=task_entry,
             task_marker=task_marker,
+            task_preserve=(*check_in.success_targets, *(goal for stage in check_in.stages for goal in stage.action_targets)),
             reselect_home_tab=True,
             select_home_tab_before_task=False,
             launch_intercepts=(referral_popup,),
@@ -176,7 +181,7 @@ def build_hongguo_spec(variant: HongguoVariant) -> AppSpec:
                 observation_profile=profile,
             ),
         ),
-        check_in=None,
+        check_in=check_in,
         balance=BalanceSpec(
             assets=(
                 BalanceAssetSpec(
@@ -442,141 +447,45 @@ class HongguoDailyCoinRewardTask:
 
 @dataclass(frozen=True, slots=True)
 class HongguoCheckInTask:
+    """保留原组装接口，动作状态和结果确认使用公共签到任务。"""
+
     spec: AppSpec
     task_page: TaskPagePopupNavigator
 
     def run(self, context: AppContext) -> StepOutcome:
-        if context.daily_value("check_in") is not None:
-            return StepOutcome(WorkflowStatus.ALREADY_DONE, "今天已经完成签到")
-        if context.daily_action_status("check_in") is DailyActionStatus.CONFIRMED:
-            context.mark_daily("check_in", True)
-            return StepOutcome(WorkflowStatus.ALREADY_DONE, "签到检查点显示今天已经完成")
-        if not self.task_page(context):
-            return StepOutcome.skipped(f"无法进入{self.spec.display_name}赚钱页签到")
+        return CheckInTask(self.spec, self.task_page).run(context)
 
-        action = target(
-            f"{self.spec.display_name}立即签到金币",
-            text_locator(f"{self.spec.display_name}立即签到文本", "立即签到", contains=True),
-            ocr_locator(
-                f"{self.spec.display_name}立即签到OCR",
-                r"立即签到(?:\s*\+?\s*[1-9]\d*\s*金币)?",
-                mode="regex",
-                region=Rect(0.12, 0.42, 0.88, 0.78),
-                confidence=0.4,
-            ),
-        )
-        already_done = target(
-            f"{self.spec.display_name}明日签到可领",
-            text_locator(f"{self.spec.display_name}明日签到可领文本", "明日签到可领", contains=True),
-            text_locator(f"{self.spec.display_name}明天签到可领文本", "明天签到可领", contains=True, priority=21),
-            text_locator(f"{self.spec.display_name}已签到文本", "已签到", contains=True, priority=22),
-            ocr_locator(
-                f"{self.spec.display_name}明日签到可领OCR",
-                r"明[日天]签到可领|已签到",
-                mode="regex",
-                region=Rect(0.12, 0.18, 0.88, 0.72),
-                confidence=0.4,
-                priority=80,
-            ),
-        )
-        resolved_match = context.actions.resolve_many((action,), include_screenshot=True)
-        resolved = resolved_match[1] if resolved_match is not None else None
-        if resolved is None or not resolved.found or resolved.target is None:
-            context.timing.wait(1.8)
-            resolved_match = context.actions.resolve_many((action,), include_screenshot=True)
-            resolved = resolved_match[1] if resolved_match is not None else None
-        if resolved is None or not resolved.found or resolved.target is None:
-            if context.actions.resolve_many((already_done,), include_screenshot=True) is not None:
-                context.mark_daily_action(
-                    "check_in",
-                    DailyActionStatus.CONFIRMED,
-                    workflow_id="daily",
-                    step_id="每日签到",
-                    evidence_target_id=already_done.target_id,
-                )
-                context.mark_daily("check_in", True)
-                return StepOutcome(WorkflowStatus.ALREADY_DONE, "页面显示今天已经签到")
-            entry = target(
-                f"{self.spec.display_name}签到任务入口",
-                text_locator(
-                    f"{self.spec.display_name}每日签到文本",
-                    "每日签到",
-                    contains=True,
-                    region=Rect(0.02, 0.16, 0.70, 0.62),
-                ),
-                text_locator(
-                    f"{self.spec.display_name}签到领金币入口",
-                    "签到领金币",
-                    contains=True,
-                    region=Rect(0.02, 0.16, 0.70, 0.62),
-                    priority=21,
-                ),
-                ocr_locator(
-                    f"{self.spec.display_name}签到任务入口OCR",
-                    r"每日签到|签到领金币|去签到",
-                    mode="regex",
-                    region=Rect(0.02, 0.16, 0.72, 0.65),
-                    confidence=0.4,
-                    priority=80,
-                ),
-            )
-            if context.actions.tap_target(entry, timeout=1.5):
-                context.timing.operation_delay()
-                resolved_match = context.actions.resolve_many((action,), include_screenshot=True)
-                resolved = resolved_match[1] if resolved_match is not None else None
-            if resolved is None or not resolved.found or resolved.target is None:
-                return StepOutcome.skipped("当前没有可领取的签到弹窗")
-        amount = _number(resolved.target.evidence)
-        context.mark_daily_action(
-            "check_in",
-            DailyActionStatus.PENDING_CONFIRMATION,
-            workflow_id="daily",
-            step_id="每日签到",
-            target_id=action.target_id,
-        )
-        if not context.actions.tap_resolved(resolved.target):
-            context.mark_daily_action(
-                "check_in",
-                DailyActionStatus.UNCERTAIN,
-                workflow_id="daily",
-                step_id="每日签到",
-                reason="签到按钮点击失败",
-            )
-            return StepOutcome.failure("签到按钮点击失败")
-        context.timing.operation_delay()
-        action_gone = not context.actions.exists(action, timeout=1.0)
-        task_visible = context.actions.exists(self.spec.navigation.task_marker, timeout=1.5)
-        if not action_gone or not task_visible:
-            context.mark_daily_action(
-                "check_in",
-                DailyActionStatus.UNCERTAIN,
-                workflow_id="daily",
-                step_id="每日签到",
-                reason="签到后没有返回赚钱页",
-            )
-            return StepOutcome.failure("签到已点击，但没有确认到账")
-        context.mark_daily_action(
-            "check_in",
-            DailyActionStatus.CONFIRMED,
-            workflow_id="daily",
-            step_id="每日签到",
-            evidence_target_id=self.spec.navigation.task_marker.target_id,
-        )
-        context.mark_daily("check_in", True)
-        reward_data = {}
-        if amount is not None:
-            reward_data = {"amount_minor": int(amount), "scale": 0, "unit": "金币"}
-        context.record_reward(
-            f"{self.spec.identity.app_id}_check_in",
-            f"{self.spec.display_name}签到金币已领取",
-            workflow_id="daily",
-            step_id="每日签到",
-            **reward_data,
-        )
-        return StepOutcome.success(
-            "签到金币领取完成",
-            gained_coin=int(amount) if amount is not None else None,
-        )
+
+def _check_in_spec(name: str) -> CheckInSpec:
+    """红果只声明入口和凭据，提交、待确认及恢复使用公共签到任务。"""
+    action = target(
+        f"{name}立即签到金币",
+        text_locator(f"{name}立即签到文本", "立即签到", contains=True),
+        ocr_locator(f"{name}立即签到OCR", r"立即签到(?:\s*\+?\s*[1-9]\d*\s*金币)?",
+                    mode="regex", region=Rect(.12, .42, .88, .78), confidence=.4),
+    )
+    entry = target(
+        f"{name}签到任务入口",
+        text_locator(f"{name}每日签到文本", "每日签到", contains=True, region=Rect(.02, .16, .70, .62)),
+        text_locator(f"{name}签到领金币入口", "签到领金币", contains=True,
+                     region=Rect(.02, .16, .70, .62), priority=21),
+        ocr_locator(f"{name}签到任务入口OCR", r"每日签到|签到领金币|去签到",
+                    mode="regex", region=Rect(.02, .16, .72, .65), confidence=.4),
+    )
+    done = target(
+        f"{name}明日签到可领",
+        text_locator(f"{name}明日签到可领文本", "明日签到可领", contains=True),
+        text_locator(f"{name}明天签到可领文本", "明天签到可领", contains=True, priority=21),
+        text_locator(f"{name}已签到文本", "已签到", contains=True, priority=22),
+        ocr_locator(f"{name}明日签到可领OCR", r"明[日天]签到可领|已签到",
+                    mode="regex", region=Rect(.12, .18, .88, .72), confidence=.4),
+    )
+    return CheckInSpec(
+        # 真正提交优先于打开面板，避免背景的入口抢走当前弹层。
+        stages=(CheckInStageSpec("领取签到金币", (action,)),
+                CheckInStageSpec("打开签到面板", (entry,), commit_action=False, reopen_for_confirmation=True)),
+        success_targets=(done,),
+    )
 
 
 def _number(value: str | None) -> Decimal | None:
@@ -603,7 +512,6 @@ def create_hongguo_plugin(spec: AppSpec) -> ComposedAppPlugin:
         navigation=navigation,
         task_page_navigator=task_page,
     )
-    tasks = replace(tasks, check_in=HongguoCheckInTask(spec, task_page).run)
     daily_coin = HongguoDailyCoinRewardTask(spec, task_page)
     pending = HongguoPendingRewardTask(spec, task_page)
     return create_daily_plugin(
