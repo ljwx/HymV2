@@ -392,7 +392,16 @@ class VideoContentTask:
                     artifacts=artifacts,
                 )
                 if unrecognized_streak >= recover_after:
+                    if progress.get("unrecognized_recovery_pending"):
+                        context.emit(
+                            "content.recovery.no_progress", "内容恢复无进展",
+                            "恢复首页后仍连续识别不到内容，停止本轮浏览，继续其他任务",
+                            level=EventLevel.WARNING, workflow_id="daily", step_id="浏览内容",
+                            status="no_progress",
+                        )
+                        break
                     self.navigation.recover_home(context)
+                    progress["unrecognized_recovery_pending"] = True
                     unrecognized_streak = 0
                 continue
 
@@ -451,6 +460,7 @@ class VideoContentTask:
                 (context.timing.clock.now() - item_started).total_seconds(),
             )
             viewed += 1
+            progress.pop("unrecognized_recovery_pending", None)
             if classification.kind in {VideoContentKind.NORMAL, VideoContentKind.LONG}:
                 normal_count += 1
             if watch_plan.allow_interactions:

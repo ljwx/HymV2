@@ -35,6 +35,7 @@ def summarize(root: Path):
                 "navigation.popup.dismissed", "navigation.page.back_recovery",
                 "navigation.app.relaunching", "navigation.activity.stuck",
                 "content.swipe.failed", "content.swipe.unchanged", "content.swipe.no_progress",
+                "content.recovery.no_progress",
                 "reward.effort.content.stopped", "reward.effort.ad.skipped",
             })
             navigation_statuses = Counter(event.get("data", {}).get("navigation_status", "unknown")

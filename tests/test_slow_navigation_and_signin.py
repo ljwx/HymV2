@@ -12,7 +12,7 @@ from hym.apps.app_specs.hema_theater import HemaCheckInPageNavigator, HemaCheckI
 from hym.apps.app_specs.douyin import douyin_spec
 from hym.apps.app_specs.baidu_audio import BaiduAudioCheckInTask, BaiduAudioTaskPageNavigator, baidu_audio_spec
 from hym.apps.app_specs.baidu_lite import BaiduLiteNavigationController, baidu_lite_spec
-from hym.apps.specs import AdSpec, CheckInStageSpec, PopupDismissSpec
+from hym.apps.specs import AdSpec, CheckInStageSpec, InteractionSpec, PopupDismissSpec
 from hym.apps.targets import ocr_locator, target, text_locator
 from hym.core.config import AppRunSettings, BehaviorSettings
 from hym.core.events import InMemoryEventSink
@@ -933,7 +933,7 @@ def test_video_keeps_one_pre_recovery_frame_without_extra_reads(diagnostic_failu
                                    content_count_min=4, content_count_max=4,
                                    video_content_ready_timeout_seconds=0)
     video = replace(spec.video, feed_marker=text_target('播放控件', '播放中'),
-                    item_identity_targets=(), ad_markers=(), long_markers=(), normal_markers=(), interaction=None)
+                    item_identity_targets=(), ad_markers=(), long_markers=(), normal_markers=(), interaction=InteractionSpec())
     spec = replace(spec, content=video, navigation=replace(spec.navigation, home_intercepts=()))
     sequence = []
     def capture(*args, **kwargs):
@@ -949,8 +949,28 @@ def test_video_keeps_one_pre_recovery_frame_without_extra_reads(diagnostic_failu
     assert result.status is WorkflowStatus.NO_PROGRESS
     assert session.observations == 8
     assert context.diagnostics.capture.call_count == 1
-    assert sequence == [('capture', 2), ('recover', 2), ('recover', 4)]
+    assert sequence == [('capture', 2), ('recover', 2)]
+    assert sum(e.event_type == 'content.recovery.no_progress' for e in context.events.events) == 1
     assert sum(e.event_type == 'content.diagnostic.failed' for e in context.events.events) == int(diagnostic_failure)
+
+
+def test_successful_video_progress_allows_a_later_independent_recovery():
+    context, session, spec = setup(lambda s: (label('playing', '播放中'),) if s.phase == 3 else (),
+                                   spec_factory=douyin_spec, content_count_min=7, content_count_max=7,
+                                   video_content_ready_timeout_seconds=0)
+    marker = text_target('播放控件', '播放中')
+    video = replace(spec.video, feed_marker=marker, item_identity_targets=(),
+                    ad_markers=(), long_markers=(), normal_markers=(marker,), interaction=InteractionSpec())
+    spec = replace(spec, content=video, navigation=replace(
+        spec.navigation, home_intercepts=(), task_marker=None, task_entry=None,
+    ))
+    with patch.object(NavigationController, 'go_home', return_value=True), patch.object(
+        NavigationController, 'recover_home', return_value=None,
+    ) as recover:
+        result = VideoContentTask(spec.identity, video, NavigationController(spec)).run(context)
+    assert result.status is WorkflowStatus.PARTIAL
+    assert result.outputs['viewed'] == 1
+    assert recover.call_count == 2
 
 
 def test_video_waits_for_delayed_feed_controls_after_swipe():
