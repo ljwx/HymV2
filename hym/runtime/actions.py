@@ -392,6 +392,7 @@ class ActionController:
         )
         if result.succeeded:
             observation = result.observation
+            self.context.navigation_budget.record_observation(observation)
             if self.context.safety.enabled and self.context.safety.risk_detection_enabled:
                 # 常规流程只复用已经取得的 UI/OCR 文本，不为风控检测新增全屏 OCR。
                 signal = detect_app_risk(observation)

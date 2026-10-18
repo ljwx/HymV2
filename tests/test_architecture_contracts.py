@@ -93,6 +93,33 @@ def test_slow_device_locator_floor_cannot_extend_navigation_budget():
     context.session.tap.assert_not_called()
 
 
+@pytest.mark.parametrize('diagnostic_failure', [False, True])
+def test_navigation_timeout_saves_the_last_observation_without_another_device_read(diagnostic_failure):
+    context = make_context()
+    context.settings = replace(context.settings, options={"navigation_timeout_seconds": 2})
+    observation = Observation("device", ActivityInfo("com.test"))
+    context.session = Mock(descriptor=DeviceDescriptor("device"), connection_exhausted=False)
+    context.session.observe.return_value = ObservationResult(ActionStatus.SUCCESS, observation)
+    context.actions = ActionController(context, HybridLocator(context.random))
+    if diagnostic_failure:
+        context.diagnostics.capture.side_effect = OSError('证据写入失败')
+
+    def stuck(self, current, **kwargs):
+        current.actions.observe(include_ui_tree=True, include_screenshot=False)
+        current.timing.sleep(3)
+
+    with patch.object(NavigationController, "_go_task_page", stuck):
+        assert NavigationController(douyin_spec()).go_task_page(context) is False
+    assert context.session.observe.call_count == 1
+    context.diagnostics.capture.assert_called_once()
+    assert context.diagnostics.capture.call_args.kwargs['observation'] is observation
+    assert sum(e.event_type == 'navigation.budget.exhausted' for e in context.events.events) == 1
+    event = next(e for e in context.events.events if e.event_type == 'navigation.budget.exhausted')
+    assert event.data.get('diagnostic_error') == ('证据写入失败' if diagnostic_failure else None)
+    with context.navigation_budget.scope('下一次导航', 2):
+        assert context.navigation_budget.last_observation is None
+
+
 def test_late_observation_cannot_cause_input_after_navigation_expiry():
     context = make_context()
     context.session = Mock(descriptor=DeviceDescriptor("device"), connection_exhausted=False)

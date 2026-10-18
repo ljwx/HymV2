@@ -927,6 +927,32 @@ def test_douyin_dimmed_feed_label_is_recognized_only_in_header():
     assert not context.actions.resolve_in(spec.video.feed_marker, replace(current, ocr_texts=(body,))).found
 
 
+@pytest.mark.parametrize('diagnostic_failure', [False, True])
+def test_video_keeps_one_pre_recovery_frame_without_extra_reads(diagnostic_failure):
+    context, session, spec = setup(lambda _: (), spec_factory=douyin_spec,
+                                   content_count_min=4, content_count_max=4,
+                                   video_content_ready_timeout_seconds=0)
+    video = replace(spec.video, feed_marker=text_target('播放控件', '播放中'),
+                    item_identity_targets=(), ad_markers=(), long_markers=(), normal_markers=(), interaction=None)
+    spec = replace(spec, content=video, navigation=replace(spec.navigation, home_intercepts=()))
+    sequence = []
+    def capture(*args, **kwargs):
+        sequence.append(('capture', session.phase))
+        if diagnostic_failure:
+            raise OSError('写图失败')
+        return ()
+    context.diagnostics.capture = Mock(side_effect=capture)
+    with patch.object(NavigationController, 'go_home', return_value=True), patch.object(
+        NavigationController, 'recover_home', side_effect=lambda _: sequence.append(('recover', session.phase)),
+    ):
+        result = VideoContentTask(spec.identity, video, NavigationController(spec)).run(context)
+    assert result.status is WorkflowStatus.NO_PROGRESS
+    assert session.observations == 8
+    assert context.diagnostics.capture.call_count == 1
+    assert sequence == [('capture', 2), ('recover', 2), ('recover', 4)]
+    assert sum(e.event_type == 'content.diagnostic.failed' for e in context.events.events) == int(diagnostic_failure)
+
+
 def test_video_waits_for_delayed_feed_controls_after_swipe():
     from hym.apps.app_specs.common import text_target
     context, session, spec = setup(lambda _: (), spec_factory=douyin_spec,

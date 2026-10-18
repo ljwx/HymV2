@@ -1,9 +1,11 @@
 import unittest
+from dataclasses import replace
 from datetime import date, datetime, timezone
 from types import SimpleNamespace
 
 from hym.apps.app_specs import kuaishou_spec, qutoutiao_spec
 from hym.apps.app_specs.toutiao_lite import ToutiaoNovelBonusTask
+from hym.apps.targets import target, text_locator
 from hym.core.models import ActivityInfo, ImageFrame, Observation, OcrText, Rect, WorkflowStatus
 from hym.locators.hybrid import HybridLocator
 from hym.runtime.context import DailyActionStatus
@@ -85,6 +87,41 @@ def context(actions):
 
 
 class RewardTaskTest(unittest.TestCase):
+    def test_unrecognized_balance_page_is_no_progress_and_keeps_no_completion_record(self):
+        spec = qutoutiao_spec()
+        spec = replace(spec, balance=replace(
+            spec.balance, enter_target=None,
+            page_marker=target('快手收益页', text_locator('标题', '收益')),
+        ))
+        daily, events = {}, []
+        current = context(StubActions(page_exists=False))
+        current.daily_value = lambda key: daily.get(key)
+        current.mark_daily = lambda key, value: daily.__setitem__(key, {'value': value})
+        current.emit = lambda *args, **kwargs: events.append((args, kwargs))
+        outcome = BalanceTask(spec, lambda _: True).run(current)
+        self.assertEqual(WorkflowStatus.NO_PROGRESS, outcome.status)
+        self.assertEqual('unconfirmed', outcome.outputs['collection_state'])
+        self.assertEqual('page_not_recognized', outcome.outputs['reason_code'])
+        self.assertNotIn('balance', daily)
+        self.assertEqual('no_progress', events[-1][1]['status'])
+
+    def test_missing_withdrawal_ocr_is_no_progress_without_a_snapshot(self):
+        state, daily = StubState(), {}
+        current = StubContext(
+            state=state, namespace='device:kuaishou',
+            daily_value=lambda key: daily.get(key),
+            mark_daily=lambda key, value: daily.__setitem__(key, {'value': value}),
+            option=lambda key, default: default,
+            random=SimpleNamespace(random=lambda: 0.0), ocr=None,
+            emit=lambda *args, **kwargs: None,
+        )
+        navigation_calls = []
+        outcome = WithdrawalTask(kuaishou_spec(), lambda _: navigation_calls.append(True)).run(current)
+        self.assertEqual(WorkflowStatus.NO_PROGRESS, outcome.status)
+        self.assertEqual('ocr_unavailable', outcome.outputs['reason_code'])
+        self.assertIsNone(state.get(current.namespace, 'withdrawal:last'))
+        self.assertEqual([], navigation_calls)
+
     def test_returning_to_video_is_not_check_in_completion(self):
         spec = kuaishou_spec()
         locator = HybridLocator(DeterministicRandom())

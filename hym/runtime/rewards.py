@@ -41,17 +41,21 @@ def _confirmation_grace_elapsed(context: AppContext) -> bool:
     return elapsed >= max(0.0, float(context.option("check_in_confirmation_grace_seconds", 60)))
 
 
-def _optional_reward_unavailable(context: AppContext, step_id: str, message: str) -> StepOutcome:
+def _collection_unconfirmed(
+    context: AppContext, step_id: str, message: str, *, reason_code: str,
+    event_type: str = "reward.optional.unavailable",
+) -> StepOutcome:
+    outputs = {"collection_state": "unconfirmed", "reason_code": reason_code}
     context.emit(
-        "reward.optional.unavailable",
-        "奖励任务暂不可用",
+        event_type,
+        "信息采集未确认",
         message,
         level=EventLevel.WARNING,
         workflow_id="daily",
         step_id=step_id,
-        status="skipped",
+        status="no_progress", data=outputs,
     )
-    return StepOutcome.skipped(message)
+    return StepOutcome(WorkflowStatus.NO_PROGRESS, message, outputs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -486,7 +490,8 @@ class BalanceTask:
             context.mark_daily("balance_observation_attempted", attempt_count + 1)
         if spec.enter_target is not None:
             if not context.actions.tap_target(spec.enter_target, timeout=2.0):
-                return _optional_reward_unavailable(context, "记录余额", "没有找到余额页面入口")
+                return _collection_unconfirmed(context, "记录余额", "没有找到余额页面入口",
+                                               reason_code="entry_not_found")
             if spec.enter_wait_seconds is None:
                 context.wait_for_page()
             else:
@@ -495,10 +500,11 @@ class BalanceTask:
             spec.page_marker,
             timeout=3.0,
         ):
-            return _optional_reward_unavailable(
+            return _collection_unconfirmed(
                 context,
                 "记录余额",
                 "进入余额页面后没有找到页面标记",
+                reason_code="page_not_recognized",
             )
 
         if spec.assets:
@@ -507,7 +513,8 @@ class BalanceTask:
         assert spec.balance_target is not None
         result = context.actions.resolve(spec.balance_target, timeout=3.0)
         if not result.found or result.target is None:
-            return _optional_reward_unavailable(context, "记录余额", "没有识别到余额区域")
+            return _collection_unconfirmed(context, "记录余额", "没有识别到余额区域",
+                                           reason_code="fields_not_recognized")
         artifacts = ()
         value = result.target.evidence or ""
         if spec.screenshot_only or re.search(r"\d", value) is None:
@@ -564,7 +571,8 @@ class BalanceTask:
             include_screenshot=True,
         )
         if observation is None or observation.screenshot is None:
-            return _optional_reward_unavailable(context, "记录余额", "余额页面截图失败")
+            return _collection_unconfirmed(context, "记录余额", "余额页面截图失败",
+                                           reason_code="screenshot_unavailable")
 
         values: list[dict[str, object]] = []
         missing: list[str] = []
@@ -585,10 +593,11 @@ class BalanceTask:
                 }
             )
         if missing:
-            return _optional_reward_unavailable(
+            return _collection_unconfirmed(
                 context,
                 "记录余额",
                 f"没有识别到余额字段: {'、'.join(missing)}",
+                reason_code="fields_not_recognized",
             )
 
         data = {
@@ -695,7 +704,8 @@ class WithdrawalTask:
         if attempts >= max_attempts:
             return StepOutcome.skipped("今日提现信息采集次数已达上限，尚无有效快照")
         if context.ocr is None:
-            return self._unavailable(context, "提现信息需要 OCR，但当前没有可用 OCR 引擎")
+            return self._unavailable(context, "提现信息需要 OCR，但当前没有可用 OCR 引擎",
+                                     reason_code="ocr_unavailable")
         context.mark_daily("withdrawal_observation_attempted", attempts + 1)
         navigation = navigate_task_page(context, self.go_task_page)
         if not navigation:
@@ -705,7 +715,8 @@ class WithdrawalTask:
         for entry in spec.entry_sequence:
             if not context.actions.tap_target(entry, timeout=2.0):
                 self._close(context, opened)
-                return self._unavailable(context, f"没有找到提现页面入口: {entry.target_id}")
+                return self._unavailable(context, f"没有找到提现页面入口: {entry.target_id}",
+                                         reason_code="entry_not_found")
             opened += 1
             context.wait_for_page(
                 context.sample_seconds(
@@ -724,12 +735,12 @@ class WithdrawalTask:
         observation = context.actions.observe(include_ui_tree=False, include_screenshot=True)
         if observation is None or observation.screenshot is None:
             self._close(context, spec.close_back_count)
-            return self._unavailable(context, "提现页面截图失败")
+            return self._unavailable(context, "提现页面截图失败", reason_code="screenshot_unavailable")
         try:
             texts = context.ocr.recognize(observation.screenshot)
         except Exception as error:
             self._close(context, spec.close_back_count)
-            return self._unavailable(context, f"提现页面 OCR 失败: {error}")
+            return self._unavailable(context, f"提现页面 OCR 失败: {error}", reason_code="ocr_failed")
 
         amount_pattern = spec.available_amount_pattern or _default_available_amount_pattern(
             spec.unit
@@ -757,7 +768,7 @@ class WithdrawalTask:
             minimum = min(item["amount_minor"] for item in tiers)
         if available is None:
             self._close(context, spec.close_back_count)
-            return self._unavailable(context, "没有识别到可提现余额")
+            return self._unavailable(context, "没有识别到可提现余额", reason_code="fields_not_recognized")
 
         eligible = minimum is not None and available >= minimum
         data = {
@@ -793,17 +804,11 @@ class WithdrawalTask:
         return StepOutcome.success("提现信息更新完成", **data)
 
     @staticmethod
-    def _unavailable(context: AppContext, message: str) -> StepOutcome:
-        context.emit(
-            "reward.withdrawal.unavailable",
-            "提现信息暂不可用",
-            message,
-            level=EventLevel.WARNING,
-            workflow_id="daily",
-            step_id="更新提现信息",
-            status="skipped",
+    def _unavailable(context: AppContext, message: str, *, reason_code: str) -> StepOutcome:
+        return _collection_unconfirmed(
+            context, "更新提现信息", message, reason_code=reason_code,
+            event_type="reward.withdrawal.unavailable",
         )
-        return StepOutcome.skipped(message)
 
     @staticmethod
     def _is_fresh(context: AppContext, spec: WithdrawalSpec) -> bool:

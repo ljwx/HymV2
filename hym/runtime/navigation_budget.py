@@ -19,6 +19,7 @@ class NavigationBudget:
         self.clock = clock
         self.deadline = None
         self.operation = None
+        self.last_observation = None
 
     @contextmanager
     def scope(self, operation: str, timeout: float):
@@ -26,6 +27,7 @@ class NavigationBudget:
         if owner:
             self.operation = operation
             self.deadline = self.clock.now() + timedelta(seconds=max(0.0, timeout))
+            self.last_observation = None
         try:
             self.check()
             yield
@@ -37,6 +39,11 @@ class NavigationBudget:
     def check(self):
         if self.deadline is not None and self.clock.now() >= self.deadline:
             raise NavigationDeadlineExceeded(f"{self.operation}导航总预算已用完")
+
+    def record_observation(self, observation):
+        if self.deadline is not None:
+            # 只保留当前恢复链的一份现场；失败留证不再向设备补读。
+            self.last_observation = observation
 
     def remaining_seconds(self):
         self.check()
@@ -76,10 +83,26 @@ def navigation_operation(handler):
             context.step_progress("navigation.task")["retry_after"] = (
                 context.timing.clock.now().timestamp() + cooldown
             )
+            artifacts = ()
+            diagnostic_error = None
+            diagnostics = getattr(context, "diagnostics", None)
+            if budget.last_observation is not None and diagnostics is not None:
+                try:
+                    artifacts = diagnostics.capture(
+                        f"{context.app.app_id}-导航超时", observation=budget.last_observation,
+                        metadata={"operation": handler.__qualname__, "timeout_seconds": timeout,
+                                  "observation_id": budget.last_observation.observation_id},
+                    )
+                except Exception as error:
+                    # 诊断故障不能覆盖原导航结果，也不能触发新的设备观察。
+                    artifacts = ()
+                    diagnostic_error = str(error)
             context.emit(
                 "navigation.budget.exhausted", "导航时间止损", "导航总预算用完，停止本次页面恢复",
                 level=EventLevel.WARNING, workflow_id="daily", status="failed",
-                data={"operation": handler.__qualname__, "timeout_seconds": timeout},
+                data={"operation": handler.__qualname__, "timeout_seconds": timeout,
+                      **({"diagnostic_error": diagnostic_error} if diagnostic_error is not None else {})},
+                artifacts=artifacts,
             )
             return False
     return run

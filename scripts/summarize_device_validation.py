@@ -45,6 +45,7 @@ def summarize(root: Path):
                 "signin": next((step for step in steps if step["step_id"] == "每日签到"), None),
                 "content": dict(Counter(event["event_type"] for event in selected
                                         if event["event_type"] in {"content.item.finished", "content.item.skipped"})),
+                "content_progress": next((step["data"] for step in steps if step["step_id"] == "浏览内容"), {}),
                 "steps": steps,
                 "architecture": {"events": dict(architecture_events),
                                  "navigation_statuses": dict(navigation_statuses)},
@@ -69,15 +70,19 @@ def main():
                "statuses": dict(Counter(row["app_status"] for row in rows)), "runs": rows}
     if args.output:
         args.output.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-    print("| 设备 | 轮次 | App | 流程 | 签到 | 内容完成/跳过 | 失败步骤 | 秒 |")
+    print("| 设备 | 轮次 | App | 流程 | 签到 | 内容进度 | 失败步骤 | 秒 |")
     print("| --- | --- | --- | --- | --- | --- | --- | --- |")
     for row in rows:
         content, signin = row["content"], row["signin"]
+        progress = row["content_progress"]
+        content_summary = (f'阅读 {progress["pages"]}/{progress.get("requested_pages", "?")} 页'
+                           if "pages" in progress else
+                           f'{content.get("content.item.finished", 0)}/{content.get("content.item.skipped", 0)}')
         failures = ", ".join(step["step_id"] for step in row["steps"]
                              if step["status"] in {"retryable_failure", "fatal", "no_progress"}) or "—"
         print(f'| {row["device"][:3]} | {row["round"]} | {row["app"]} | {row["app_status"]} | '
               f'{signin["status"] if signin else "未执行"} | '
-              f'{content.get("content.item.finished", 0)}/{content.get("content.item.skipped", 0)} | '
+              f'{content_summary} | '
               f'{failures} | {row["duration_seconds"]} |')
     print(json.dumps({"counts": dict(counts), "statuses": payload["statuses"]}, ensure_ascii=False))
     return 0 if (all(counts.get(device) == count for device, count in expected.items())

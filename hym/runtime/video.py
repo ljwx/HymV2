@@ -361,6 +361,22 @@ class VideoContentTask:
                         continue
             if not feed_found:
                 unrecognized_streak += 1
+                artifacts = ()
+                if (observation is not None and unrecognized_streak >= recover_after
+                        and not progress.get("unrecognized_diagnostic_captured")):
+                    # 一轮只留一份恢复前现场，不为诊断补读设备或反复写同类截图。
+                    progress["unrecognized_diagnostic_captured"] = True
+                    try:
+                        artifacts = context.diagnostics.capture(
+                            f"{self.app.app_id}-内容页未识别", observation=observation,
+                            metadata={"index": index, "reason": "连续未识别内容，准备恢复首页"},
+                        )
+                    except Exception as error:
+                        context.emit(
+                            "content.diagnostic.failed", "内容现场保存失败", str(error),
+                            level=EventLevel.WARNING, workflow_id="daily", step_id="浏览内容",
+                            status="failed",
+                        )
                 context.emit(
                     "content.item.skipped",
                     "内容跳过",
@@ -369,7 +385,11 @@ class VideoContentTask:
                     workflow_id="daily",
                     step_id="浏览内容",
                     status="skipped",
-                    data={"index": index},
+                    data={"index": index,
+                          "observation_id": observation.observation_id if observation else None,
+                          "activity": observation.activity.activity_name if observation else None,
+                          "has_screenshot": observation is not None and observation.screenshot is not None},
+                    artifacts=artifacts,
                 )
                 if unrecognized_streak >= recover_after:
                     self.navigation.recover_home(context)
