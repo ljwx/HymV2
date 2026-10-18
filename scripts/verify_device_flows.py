@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT))
 from hym.adapters.local import AtomicJsonStateStore
 from hym.apps.registry import create_configured_registry
 from hym.core.config import load_runtime_settings
+from hym.core.app_flow import FlowStepSettings
 from hym.core.control import TaskScope
 from hym.runtime.runner import DeviceWorker
 
@@ -33,6 +34,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--app", action="append", default=[])
+    parser.add_argument("--step", action="append", default=[], help="仅复验指定业务步骤，不修改流程文件；必须选择单个 App")
     parser.add_argument("--scope", choices=("full", "check_in", "balance", "ad_reward", "main"), default="full")
     parser.add_argument("--one", help=argparse.SUPPRESS)
     parser.add_argument("--run-limit", type=int, help=argparse.SUPPRESS)
@@ -45,9 +47,13 @@ def main():
                  and (not args.app or a.app_id in args.app))
     if not apps:
         parser.error("没有匹配到已启用奖励 App")
+    if args.step and not args.one and len(apps) != 1:
+        parser.error("指定业务步骤时必须通过 --app 选择单个 App")
     if args.one:
         app = next(a for a in apps if a.app_id == args.one)
         app = replace(app, options={**app.options, "daily_run_limit": args.run_limit})
+        if args.step:
+            app = replace(app, flow_steps=tuple(FlowStepSettings(step) for step in args.step))
         settings = replace(
             settings,
             safety=replace(settings.safety, daily_run_limit=args.run_limit),
@@ -76,6 +82,7 @@ def main():
             receipt = {
                 "device": args.device, "round": round_number, "app": app.app_id,
                 "scope": args.scope,
+                "steps": args.step or None,
                 "started_at": datetime.now().astimezone().isoformat(),
                 "log": str(log), "run_limit": limits[app.app_id],
                 "content_budget_seconds": app.options.get("content_time_budget_seconds", 180),
@@ -89,6 +96,7 @@ def main():
                     "--device", args.device, "--output", str(args.output),
                     "--one", app.app_id, "--run-limit", str(limits[app.app_id]),
                     "--scope", args.scope,
+                    *(argument for step in args.step for argument in ("--step", step)),
                 ], cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT)
             receipt.update(exit_code=result.returncode, duration_seconds=round(time.monotonic() - started, 2),
                            finished_at=datetime.now().astimezone().isoformat())

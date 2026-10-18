@@ -54,7 +54,7 @@ from hym.apps.targets import (
 )
 from hym.core.models import AppIdentity, Observation, Point, Rect, SwipeGesture, UiTreeSource, WorkflowStatus
 from hym.core.pages import ObservationProfile, PageSpec
-from hym.core.targets import TargetSpec
+from hym.core.targets import LocatorKind, TargetSpec
 from hym.runtime.context import AppContext, DailyActionStatus
 from hym.runtime.navigation import NavigationController
 from hym.runtime.rewards import CheckInTask
@@ -173,6 +173,57 @@ class HemaCheckInPageNavigator:
             context.timing.operation_delay()
         # 页面已到达，缺少业务状态仍交公共状态机保留真实失败。
         return True
+
+
+@dataclass(frozen=True, slots=True)
+class HemaNavigationController(NavigationController):
+    """全屏剧集的页面返回与底栏首页分开处理。"""
+
+    @navigation_operation
+    def go_home(self, context: AppContext, *, select_tab: bool = False) -> bool:
+        fullscreen = target(
+            "河马全屏剧集播放器", activity_locator(
+                "全屏剧集Activity", r"NewPlayDetailActivity$",
+                package_name=self.spec.identity.package_name,
+            ),
+        )
+        back = target(
+            "河马全屏播放器返回", coordinate_locator("全屏左上角返回", Point(.06, .058)),
+        )
+        header = target(
+            "河马全屏剧集页头",
+            regex_locator("剧集页头文本", r"^第\s*\d+\s*集$", region=Rect(.02, .03, .38, .12)),
+            ocr_locator("剧集页头OCR", r"^第\s*\d+\s*集$", mode="regex",
+                        region=Rect(.08, .03, .38, .12), confidence=.45),
+        )
+        home_tab = replace(self.spec.navigation.home_tab, locators=tuple(
+            locator for locator in self.spec.navigation.home_tab.locators
+            if locator.kind is not LocatorKind.COORDINATE
+        ))
+        blockers = (*self.spec.navigation.task_preserve,
+                    *(popup.marker for popup in self.spec.navigation.home_intercepts if popup.marker is not None),
+                    *(self.spec.ad.start_markers if self.spec.ad is not None else ()))
+        activity = context.actions.observe(include_ui_tree=False, include_screenshot=False)
+        observation = None
+        if activity is not None and context.actions.resolve_in(fullscreen, activity).found:
+            def player_ready(current):
+                if (not context.actions.resolve_in(fullscreen, current).found
+                        or context.actions.resolve_in(home_tab, current).found
+                        or any(context.actions.resolve_in(marker, current).found for marker in blockers)):
+                    return None
+                return current if context.actions.resolve_in(header, current).found else None
+            observation = context.actions.wait_until((header, home_tab, *blockers), player_ready, timeout=0)
+        if observation is not None:
+            resolved = context.actions.resolve_in(back, observation)
+            if resolved.target is None or not context.actions.tap_resolved(resolved.target):
+                return False
+            context.emit(
+                "navigation.player.back", "返回剧集来源页", "已识别全屏剧集，点击播放器顶部返回",
+                workflow_id="daily", status="recovering",
+                data={"observation_id": observation.observation_id},
+            )
+            context.timing.operation_delay()
+        return NavigationController.go_home(self, context, select_tab=select_tab)
 
 
 @dataclass(frozen=True, slots=True)
@@ -614,7 +665,7 @@ def hema_theater_spec() -> AppSpec:
 
 def create_plugin() -> ComposedAppPlugin:
     spec = hema_theater_spec()
-    navigation = NavigationController(spec)
+    navigation = HemaNavigationController(spec)
     video = spec.video
     if video is None:
         raise ValueError("河马剧场缺少短剧内容规格")

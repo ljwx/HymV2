@@ -8,7 +8,7 @@ import pytest
 from hym.apps.app_specs.common import TaskPagePopupNavigator, text_target
 from hym.apps.app_specs.kuaishou import KuaishouCheckInTask, kuaishou_spec
 from hym.apps.app_specs.fanqie_novel import FanqieNovelCheckInTask, fanqie_novel_spec, _jump_game_popup, _sign_in_panel
-from hym.apps.app_specs.hema_theater import HemaCheckInPageNavigator, HemaCheckInTask, hema_theater_spec
+from hym.apps.app_specs.hema_theater import HemaCheckInPageNavigator, HemaCheckInTask, HemaNavigationController, hema_theater_spec
 from hym.apps.app_specs.douyin import douyin_spec
 from hym.apps.app_specs.baidu_audio import BaiduAudioCheckInTask, BaiduAudioTaskPageNavigator, baidu_audio_spec
 from hym.apps.app_specs.baidu_lite import BaiduLiteNavigationController, baidu_lite_spec
@@ -942,6 +942,22 @@ def test_douyin_merged_header_ocr_uses_a_precise_crop_without_another_device_rea
     assert session.observations == 0
 
 
+def test_baidu_lite_task_tab_precedes_legacy_coin_coordinate_and_body_text():
+    context, session, spec = setup(lambda _: (), spec_factory=baidu_lite_spec)
+    observation = Observation(session.descriptor.device_id, session.activity,
+                              ocr_texts=(OcrText('任务', Rect(.47, .98, .53, .995), 1, 'test'),))
+    result = context.actions.resolve_in(spec.navigation.task_entry, observation)
+    assert result.found
+    assert result.target.strategy_id == '任务底栏OCR'
+    assert result.target.point.y > .98
+    floating_coin = replace(label('floating', description='金币'), bounds=Rect(.85, .14, .98, .22))
+    result = context.actions.resolve_in(spec.navigation.task_entry, replace(observation, ui_nodes=(floating_coin,)))
+    assert result.target.strategy_id == '任务底栏OCR'
+    body = replace(observation, ocr_texts=(OcrText('任务', Rect(.47, .5, .53, .52), 1, 'test'),))
+    result = context.actions.resolve_in(spec.navigation.task_entry, body)
+    assert result.target.strategy_id == '底栏中央金币入口坐标'
+
+
 @pytest.mark.parametrize('diagnostic_failure', [False, True])
 def test_video_keeps_one_pre_recovery_frame_without_extra_reads(diagnostic_failure):
     context, session, spec = setup(lambda _: (), spec_factory=douyin_spec,
@@ -986,6 +1002,39 @@ def test_successful_video_progress_allows_a_later_independent_recovery():
     assert result.status is WorkflowStatus.PARTIAL
     assert result.outputs['viewed'] == 1
     assert recover.call_count == 2
+
+
+@pytest.mark.parametrize('scene,expected_taps', [('player', 1), ('home', 0), ('overlay', 0), ('unknown', 0)])
+def test_hema_screen_back_is_gated_by_fullscreen_episode_without_overlays(scene, expected_taps):
+    context, session, spec = setup(lambda _: (), spec_factory=hema_theater_spec)
+    session.activity = ActivityInfo(spec.identity.package_name, 'NewPlayDetailActivity' if scene != 'home' else 'MainActivity')
+    header = replace(label('episode', '第3集'), bounds=Rect(.10, .045, .21, .075))
+    overlay_marker = text_target('待处理领奖弹层', '领取弹层')
+    spec = replace(spec, navigation=replace(spec.navigation, task_preserve=(overlay_marker,)))
+    session.nodes = lambda _: ((header,) if scene == 'player' else
+                               (header, label('overlay', '领取弹层')) if scene == 'overlay' else ())
+    with patch.object(NavigationController, 'go_home', return_value=True):
+        assert HemaNavigationController(spec).go_home(context)
+    assert session.taps == expected_taps
+
+
+def test_hema_episode_ocr_excludes_back_arrow_before_using_player_return():
+    context, session, spec = setup(lambda _: (), spec_factory=hema_theater_spec)
+    session.activity = ActivityInfo(spec.identity.package_name, 'NewPlayDetailActivity')
+    frame = ImageFrame(1, 1, b'\0\0\0', 'BGR')
+    episode = OcrText('第3集', Rect(.09, .047, .21, .071), 1, 'test')
+    def recognize(image, region):
+        return (episode,) if region == Rect(.08, .03, .38, .12) else ()
+    context.actions.locator = HybridLocator(context.random, ocr_engine=SimpleNamespace(recognize=recognize))
+    def visual_once(targets, predicate, **kwargs):
+        observation = Observation(session.descriptor.device_id, session.activity, screenshot=frame)
+        return predicate(observation)
+    with patch.object(context.actions, 'wait_until', side_effect=visual_once), patch.object(
+        NavigationController, 'go_home', return_value=True,
+    ):
+        assert HemaNavigationController(spec).go_home(context)
+    assert session.taps == 1
+    assert any(e.event_type == 'navigation.player.back' for e in context.events.events)
 
 
 def test_video_waits_for_delayed_feed_controls_after_swipe():

@@ -115,9 +115,14 @@ def baidu_lite_spec() -> AppSpec:
     )
     task_entry = target(
         "百度极速版任务入口",
-        desc_locator("金币挂件描述", "金币"),
-        # 当前版本从底栏中央金币按钮进入任务页；旧版若恢复描述仍优先使用描述定位。
-        coordinate_locator("底栏中央金币入口坐标", Point(0.50, 0.96)),
+        text_locator("任务底栏文本", "任务", region=Rect(0.40, 0.94, 0.60, 1.0)),
+        ocr_locator(
+            "任务底栏OCR", "任务", mode="exact",
+            region=Rect(0.40, 0.94, 0.60, 1.0), confidence=0.45,
+        ),
+        replace(desc_locator("金币挂件描述", "金币", priority=90), region=Rect(0.40, 0.90, 0.60, 1.0)),
+        # 新版底栏为“任务”，旧版金币入口仍保留最后兜底。
+        coordinate_locator("底栏中央金币入口坐标", Point(0.50, 0.98)),
         required=True,
     )
     task_marker = target(
