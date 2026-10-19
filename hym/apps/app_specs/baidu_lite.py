@@ -59,7 +59,32 @@ from hym.runtime.reward_policy import run_optional_ad
 from hym.runtime.context import AppContext
 from hym.runtime.navigation import NavigationController
 from hym.runtime.rewards import CheckInTask
+from hym.runtime.video import VideoContentTask
 from hym.runtime.workflow import StepDefinition, StepOutcome
+
+
+def _signin_panel() -> PopupDismissSpec:
+    """签到导航保留此面板；浏览时关闭，避免背景视频被误计为新内容。"""
+    return PopupDismissSpec(
+        marker=target(
+            "百度极速版今日签到面板",
+            text_locator("签到面板领取今日奖励文本", "领取今日奖励"),
+            ocr_locator(
+                "签到面板领取今日奖励OCR", "领取今日奖励", mode="exact",
+                region=Rect(0.15, 0.62, 0.85, 0.78), confidence=0.45,
+            ),
+        ),
+        close_target=target(
+            "百度极速版浏览前关闭签到面板",
+            replace(desc_locator("签到面板关闭描述", "关闭"), region=Rect(.75, .20, .95, .35)),
+            ocr_locator(
+                "签到面板右上关闭OCR", r"[×Xx✕✖]", mode="regex",
+                region=Rect(.76, .22, .92, .32), confidence=.3,
+            ),
+            # 真机白色叉号未被 Vision 输出；仅在上方完整签到按钮已确认时使用。
+            coordinate_locator("签到面板右上关闭坐标", Point(.852, .275), priority=210),
+        ),
+    )
 
 
 def baidu_lite_spec() -> AppSpec:
@@ -256,6 +281,7 @@ def baidu_lite_spec() -> AppSpec:
             # 该弹窗也会在浏览途中出现，不能只在进入视频页时检查一次。
             home_intercepts=(tutorial, continuous_watch_popup, update_popup),
             task_intercepts=(update_popup,),
+            task_preserve=(_signin_panel().marker,),
             reselect_home_tab=True,
             select_home_tab_before_task=False,
             task_recovery_back_attempts=4,
@@ -725,6 +751,12 @@ class BaiduLiteNavigationController(NavigationController):
 def create_plugin() -> ComposedAppPlugin:
     spec = baidu_lite_spec()
     navigation = BaiduLiteNavigationController(spec, spec.navigation.home_intercepts)
+    # 使用同一导航实现，只有浏览任务额外关闭签到面板；签到流程仍保留并领取。
+    content_popups = (*spec.navigation.home_intercepts, _signin_panel())
+    content_navigation = replace(
+        navigation, spec=replace(spec, navigation=replace(spec.navigation, home_intercepts=content_popups)),
+        video_popups=content_popups,
+    )
     automatic_reward = PopupDismissSpec(
         marker=text_target("百度极速版自动奖励弹窗", "恭喜获得", contains=True),
         close_target=target(
@@ -807,6 +839,7 @@ def create_plugin() -> ComposedAppPlugin:
         spec,
         navigation=navigation,
         task_page_navigator=task_page,
+        content_handler=VideoContentTask(spec.identity, spec.video, content_navigation).run,
     )
     tasks = replace(
         tasks,

@@ -1770,6 +1770,29 @@ def test_lite_update_dialog_handler_does_not_close_a_signin_panel():
     assert session.taps == 0
 
 
+def test_lite_late_signin_panel_is_closed_only_by_content_navigation_and_is_not_counted():
+    from hym.apps.app_specs.baidu_lite import create_plugin
+    context, session, spec = setup(lambda s: (
+        replace(label('feed'), resource_id='com.baidu.searchbox.lite:id/video_flow_cmp_list'),
+        label('claim', '领取今日奖励'),
+        replace(label('close', description='关闭'), bounds=Rect(.83, .26, .87, .29)),
+    ), spec_factory=baidu_lite_spec, content_count_min=1, content_count_max=1)
+    plugin = create_plugin()
+    content = plugin.workflow.tasks.content.__self__.handler.__self__
+    observation = context.actions.observe(include_ui_tree=True, include_screenshot=False)
+    normal_navigation = plugin.workflow.navigation
+    assert normal_navigation.dismiss_popup_in(
+        context, normal_navigation.spec.navigation.home_intercepts, observation,
+    ) is None
+    assert context.actions.resolve_in(spec.navigation.task_preserve[0], observation).found
+    with patch.object(BaiduLiteNavigationController, 'go_home', return_value=True):
+        outcome = content.run(context)
+    assert session.taps == 1
+    assert outcome.status is WorkflowStatus.NO_PROGRESS
+    assert context.action_records.read('check_in')['submission_attempts'] == 0
+    assert not any(e.event_type == 'content.item.finished' for e in context.events.events)
+
+
 def test_lite_waits_for_delayed_video_instead_of_tapping_episode_selector():
     context, session, spec = setup(lambda s: (), spec_factory=baidu_lite_spec,
                                     page_ready_timeout_seconds=5)
