@@ -1808,6 +1808,19 @@ def test_audio_signin_claim_requires_its_specific_panel_header():
     ) is None
 
 
+@pytest.mark.parametrize('text', ['已领取', '明日'])
+def test_audio_generic_claim_or_calendar_text_does_not_prove_daily_signin(text):
+    context, session, spec = setup(lambda _: (), spec_factory=baidu_audio_spec)
+    bounds = Rect(.75, .78, .88, .82)
+    observation = Observation(context.device_id, session.activity,
+                              ui_nodes=(replace(label('other-reward', text), bounds=bounds),),
+                              ocr_texts=(OcrText(text, bounds, 1, 'vision'),))
+    assert CheckInTask(spec, lambda _: True)._match_state(
+        context, spec.check_in, spec.check_in.stages, observation, committed=False,
+    ) is None
+    assert context.daily_action_status('check_in') is DailyActionStatus.NOT_STARTED
+
+
 def test_audio_unclaimed_signin_amount_is_not_a_received_reward_popup():
     from hym.apps.app_specs.baidu_audio import create_plugin
     context, session, spec = setup(lambda s: (label('title', '今日签到+1088金币'),),
