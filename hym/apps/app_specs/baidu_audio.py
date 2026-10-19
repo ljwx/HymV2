@@ -517,7 +517,6 @@ def baidu_audio_spec() -> AppSpec:
                         target(
                             "百度畅听版签到奖励弹窗",
                             text_locator("畅听恭喜获得文本", "恭喜获得", contains=True),
-                            regex_locator("畅听签到金币结果", r"\+\d+金币", priority=30),
                             ocr_locator("畅听恭喜获得OCR", "恭喜获得", confidence=0.45, priority=80),
                         ),
                     ),
@@ -790,7 +789,6 @@ def create_plugin() -> ComposedAppPlugin:
         marker=target(
             "百度畅听版金币到账弹窗",
             text_locator("畅听恭喜获得金币文本", "恭喜获得", contains=True),
-            regex_locator("畅听金币到账数额", r"\+\d+金币", priority=30),
             ocr_locator("畅听金币到账OCR", "恭喜获得", confidence=0.45, priority=80),
         ),
         close_target=target(

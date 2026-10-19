@@ -1304,7 +1304,7 @@ def test_audio_signin_finish_closes_only_an_actual_reward_panel(reward_panel):
 
 def test_closing_baidu_audio_coin_popup_does_not_commit_daily_signin():
     context, session, spec = setup(lambda current: (
-        (label('coins', '+100金币'),) if current.phase == 0 else ()
+        (label('received', '恭喜获得'), label('coins', '+100金币')) if current.phase == 0 else ()
     ), spec_factory=baidu_audio_spec, check_in_state_timeout_seconds=0)
 
     outcome = CheckInTask(spec, lambda _: True).run(context)
@@ -1775,6 +1775,7 @@ def test_pending_signin_completion_during_recheck_prevents_another_submit():
 
 @pytest.mark.parametrize('old_panel_record', [False, True])
 def test_audio_preserves_signin_modal_and_submits_its_direct_claim(old_panel_record):
+    from hym.apps.app_specs.baidu_audio import create_plugin
     context, session, spec = setup(lambda s: (
         (label('done', '明日签到'),) if s.taps else (
             label('header', '今日签到+1088金币'),
@@ -1787,7 +1788,8 @@ def test_audio_preserves_signin_modal_and_submits_its_direct_claim(old_panel_rec
         context.mark_daily_action('check_in', DailyActionStatus.UNCERTAIN,
                                   confirmation_retry_after=context.timing.clock.now().timestamp() + 1800)
 
-    result = BaiduAudioCheckInTask(spec, NavigationController(spec).go_task_page).run(context)
+    # 使用插件真实组合的导航，包括金币到账弹窗规则，不能只测裸导航。
+    result = create_plugin().workflow.tasks.check_in(context)
 
     assert result.status is WorkflowStatus.SUCCESS
     assert session.taps == 1 and session.backs == 0
@@ -1804,6 +1806,20 @@ def test_audio_signin_claim_requires_its_specific_panel_header():
     assert CheckInTask(spec, lambda _: True)._match_state(
         context, spec.check_in, spec.check_in.stages, observation, committed=False,
     ) is None
+
+
+def test_audio_unclaimed_signin_amount_is_not_a_received_reward_popup():
+    from hym.apps.app_specs.baidu_audio import create_plugin
+    context, session, spec = setup(lambda s: (label('title', '今日签到+1088金币'),),
+                                    spec_factory=baidu_audio_spec)
+    task = create_plugin().workflow.tasks.check_in.__self__
+    observation = context.actions.observe(include_ui_tree=True, include_screenshot=False)
+    assert NavigationController.find_popup_close_in(
+        context, task.go_task_page.base.popups, observation,
+    ) is None
+    state = task._match_state(context, spec.check_in, spec.check_in.stages, observation, committed=False)
+    assert state is None  # 只有金额标题，不能领取、关闭结果或标记完成。
+    assert session.taps == 0
 
 
 def test_lite_delayed_update_dialog_is_closed_before_navigating_to_tasks():
