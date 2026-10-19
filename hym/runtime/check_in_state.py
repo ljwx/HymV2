@@ -25,6 +25,8 @@ class CheckInExecution:
     executed: set[str] = field(default_factory=set)
     not_done_observations: set[str] = field(default_factory=set)
     passive_observations: dict[str, set[str]] = field(default_factory=dict)
+    last_stage_id: str | None = None
+    intercept_retries: set[str] = field(default_factory=set)
 
     @property
     def committed(self) -> bool:
@@ -83,4 +85,14 @@ class CheckInExecution:
 
     def stage_executed(self, stage):
         self.executed.add(stage.stage_id)
+        self.last_stage_id = stage.stage_id
         self.passive_observations.clear()
+
+    def intercept_dismissed(self):
+        """干扰可能截走打开面板的点击；仅给可重开的导航阶段一次恢复机会。"""
+        stage_id, self.last_stage_id = self.last_stage_id, None
+        stage = next((stage for stage in self.stages if stage.stage_id == stage_id), None)
+        if (stage is not None and not stage.commit_action and stage.reopen_for_confirmation
+                and stage_id not in self.intercept_retries):
+            self.intercept_retries.add(stage_id)
+            self.executed.discard(stage_id)

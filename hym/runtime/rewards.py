@@ -235,6 +235,7 @@ class CheckInTask:
             if kind == "intercept":
                 if resolved.target is None or not context.actions.tap_resolved(resolved.target):
                     return StepOutcome.failure("签到前干扰弹窗关闭失败")
+                execution.intercept_dismissed()
                 context.emit(
                     "navigation.popup.dismissed", "弹窗处理完成", f"已处理弹窗: {target.target_id}",
                     workflow_id="daily", step_id="每日签到", status="success",

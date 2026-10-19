@@ -1898,6 +1898,30 @@ def test_lite_chest_choice_obstruction_is_closed_before_background_signin_is_cli
     assert context.action_records.read('check_in')['submission_attempts'] == 1
 
 
+@pytest.mark.parametrize('interference_repeats', [False, True])
+def test_lite_intercepted_panel_open_can_retry_once_without_replaying_claim(interference_repeats):
+    def nodes(s):
+        if s.taps == 1 or interference_repeats and s.taps == 3:
+            return (
+                label('choice', '请选择宝箱奖励'),
+                replace(label('close', description='关闭'), bounds=Rect(.86, .21, .90, .24)),
+            )
+        if s.taps >= 4 and not interference_repeats:
+            return (label('done', '今日已签到'),)
+        if s.taps == 3:
+            return (label('actual-claim', '领取今日奖励'),)
+        return (label('open', '去签到'),)
+    context, session, spec = setup(nodes, spec_factory=baidu_lite_spec,
+                                    check_in_state_timeout_seconds=0)
+
+    result = CheckInTask(spec, lambda _: True).run(context)
+
+    assert session.taps == 4
+    assert (result.status is WorkflowStatus.SUCCESS) is not interference_repeats
+    assert context.action_records.read('check_in')['submission_attempts'] == int(not interference_repeats)
+    assert context.action_records.read('check_in')['correction_attempts'] == 0
+
+
 def test_lite_late_signin_panel_is_closed_only_by_content_navigation_and_is_not_counted():
     from hym.apps.app_specs.baidu_lite import create_plugin
     context, session, spec = setup(lambda s: (
