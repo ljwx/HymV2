@@ -709,6 +709,21 @@ class BaiduLiteNavigationController(NavigationController):
 
     @navigation_operation
     def go_home(self, context: AppContext, *, select_tab: bool = False) -> bool:
+        collection = target(
+            "百度极速版全屏剧集来源页",
+            activity_locator("全屏剧集Activity", r"CollectionFlowActivity$",
+                             package_name=self.spec.identity.package_name),
+        )
+        current = context.actions.observe(include_ui_tree=False, include_screenshot=False)
+        if current is not None and context.actions.resolve_in(collection, current).found:
+            if not context.actions.press(SystemKey.BACK):
+                return False
+            context.emit(
+                "navigation.player.back", "返回剧集来源页", "离开全屏剧集后恢复主页面底栏",
+                workflow_id="daily", status="recovering",
+                data={"observation_id": current.observation_id},
+            )
+            context.timing.operation_delay()
         reached = NavigationController.go_home(self, context, select_tab=select_tab)
         if not reached or not select_tab:
             return reached
@@ -862,7 +877,13 @@ def create_plugin() -> ComposedAppPlugin:
     )
     tasks = replace(
         tasks,
-        check_in=CheckInTask(spec, BaiduCheckInNavigator(spec, task_page)).run,
+        # 弹窗可在导航结束后才出现，签到状态循环也使用相同干扰规则。
+        check_in=CheckInTask(
+            replace(spec, navigation=replace(
+                spec.navigation, task_intercepts=(*spec.navigation.task_intercepts, *task_page.popups),
+            )),
+            BaiduCheckInNavigator(spec, task_page),
+        ).run,
     )
     return create_daily_plugin(
         spec,

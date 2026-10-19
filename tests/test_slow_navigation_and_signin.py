@@ -1106,6 +1106,47 @@ def test_baidu_lite_task_tab_precedes_legacy_coin_coordinate_and_body_text():
     assert result.target.strategy_id == '底栏中央金币入口坐标'
 
 
+def test_lite_returns_from_fullscreen_collection_before_waiting_for_main_page():
+    context, session, spec = setup(lambda s: (
+        (replace(label('main', '百度'), bounds=Rect(.02, .94, .18, .98)),) if s.backs else
+        (label('player', '全屏观看'), label('selector', '选集·更新至29集'))
+    ), spec_factory=baidu_lite_spec)
+    session.activity = ActivityInfo(spec.identity.package_name, 'CollectionFlowActivity')
+    original = session.press
+    def press(key):
+        result = original(key)
+        session.activity = ActivityInfo(spec.identity.package_name, 'MainActivity')
+        return result
+    with patch.object(session, 'press', side_effect=press):
+        assert BaiduLiteNavigationController(spec).go_home(context)
+    assert session.taps == 0
+    assert session.backs == 1
+    assert context.timing.clock.now().timestamp() - FakeClock().now().timestamp() < 10
+
+
+def test_lite_task_navigation_preserves_signin_panel_over_collection_player():
+    context, session, spec = setup(lambda _: (label('signin', '领取今日奖励'),), spec_factory=baidu_lite_spec)
+    session.activity = ActivityInfo(spec.identity.package_name, 'CollectionFlowActivity')
+    assert BaiduLiteNavigationController(spec).go_task_page(context)
+    assert session.taps == session.backs == 0
+
+
+def test_lite_late_reward_popup_resumes_signin_with_plugin_intercepts():
+    from hym.apps.app_specs.baidu_lite import create_plugin
+    context, session, spec = setup(lambda s: (
+        (label('entry', '去签到'),) if s.phase in (0, 2) else
+        (label('reward', '恭喜获得'), label('amount', '+151金币'), label('entry', '去签到')) if s.phase == 1 else
+        (label('submit', '领取今日奖励'),) if s.phase == 3 else
+        (label('done', '今日已签到'),)
+    ), spec_factory=baidu_lite_spec, check_in_state_timeout_seconds=0)
+    task = replace(create_plugin().workflow.tasks.check_in.__self__, go_task_page=lambda _: True)
+    result = task.run(context)
+    assert result.status is WorkflowStatus.SUCCESS
+    assert session.taps == 4
+    assert context.action_records.read('check_in')['submission_attempts'] == 1
+    assert context.action_records.read('check_in')['correction_attempts'] == 0
+
+
 @pytest.mark.parametrize('diagnostic_failure', [False, True])
 def test_video_keeps_one_pre_recovery_frame_without_extra_reads(diagnostic_failure):
     context, session, spec = setup(lambda _: (), spec_factory=douyin_spec,

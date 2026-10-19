@@ -696,6 +696,7 @@ class NavigationEfficiencyTest(unittest.TestCase):
         popup = navigation.video_popups[0]
         actions = StubActions(
             [
+                set(),  # 只读 Activity，提前识别全屏剧集来源页。
                 {
                     plugin.spec.navigation.home_marker.target_id,
                     plugin.spec.navigation.home_tab.target_id,
@@ -703,8 +704,8 @@ class NavigationEfficiencyTest(unittest.TestCase):
                 {popup.marker.target_id, popup.close_target.target_id},
                 {plugin.spec.video.feed_marker.target_id},
             ],
-            packages=[plugin.spec.identity.package_name] * 3,
-            activities=["MainActivity", "VideoTabActivity", "MainActivity"],
+            packages=[plugin.spec.identity.package_name] * 4,
+            activities=["MainActivity", "MainActivity", "VideoTabActivity", "MainActivity"],
         )
 
         self.assertTrue(navigation.go_home(_context(actions), select_tab=True))
@@ -719,6 +720,7 @@ class NavigationEfficiencyTest(unittest.TestCase):
         plugin = create_baidu_lite_plugin()
         navigation = plugin.workflow.navigation
         actions = SimpleNamespace(
+            observe=Mock(return_value=None),
             observe_for=Mock(return_value=None),
             needs_screenshot=Mock(return_value=False),
             wait_until=Mock(side_effect=(None, object())),
