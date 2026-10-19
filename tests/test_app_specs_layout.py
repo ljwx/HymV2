@@ -258,7 +258,11 @@ class AppSpecLayoutTest(unittest.TestCase):
 
     def test_baidu_audio_keeps_first_launch_consent_manual(self):
         spec = baidu_audio_spec()
-        self.assertEqual((), spec.navigation.launch_intercepts)
+        self.assertEqual(
+            {"关闭"},
+            {locator.query for popup in spec.navigation.launch_intercepts
+             for locator in popup.close_target.locators},
+        )
         self.assertIn(r"CollectionFlowActivity$", spec.navigation.home_page.activity_patterns)
         self.assertNotIn(
             "畅听主页面Activity",

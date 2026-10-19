@@ -193,6 +193,20 @@ class BaiduAudioCheckInTask(CheckInTask):
 def baidu_audio_spec() -> AppSpec:
     package_name = "com.baidu.searchbox.tomas"
     profile = ObservationProfile(UiTreeSource.APPLICATION)
+    update_popup = PopupDismissSpec(
+        marker=target(
+            "百度畅听版版本更新弹窗",
+            activity_locator(
+                "畅听版本更新Activity", r"com\.baidu\.searchbox\.update\.UpdateDialogActivity$",
+                package_name=package_name,
+            ),
+        ),
+        close_target=target(
+            "百度畅听版取消版本更新",
+            desc_locator("畅听版本更新关闭描述", "关闭"),
+            text_locator("畅听版本更新关闭文本", "关闭"),
+        ),
+    )
     leave_prompt = PopupDismissSpec(
         marker=target(
             "百度畅听版离开挽留弹窗",
@@ -400,8 +414,9 @@ def baidu_audio_spec() -> AppSpec:
             reselect_home_tab=True,
             select_home_tab_before_task=False,
             # 首次协议留给人工；营销挽留只能点取消，不点领取或同意。
-            home_intercepts=(leave_prompt, boost_prompt, challenge_prompt),
-            task_intercepts=(leave_prompt, boost_prompt, challenge_prompt),
+            launch_intercepts=(update_popup,),
+            home_intercepts=(update_popup, leave_prompt, boost_prompt, challenge_prompt),
+            task_intercepts=(update_popup, leave_prompt, boost_prompt, challenge_prompt),
             task_preserve=(signin_panel,),
             home_page=PageSpec(
                 "baidu_audio.main",

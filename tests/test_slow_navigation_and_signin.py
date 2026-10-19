@@ -1915,7 +1915,8 @@ def test_audio_unclaimed_signin_amount_is_not_a_received_reward_popup():
     assert session.taps == 0
 
 
-def test_lite_delayed_update_dialog_is_closed_before_navigating_to_tasks():
+@pytest.mark.parametrize('spec_factory', (baidu_lite_spec, baidu_audio_spec))
+def test_baidu_delayed_update_dialog_is_closed_before_navigating_to_tasks(spec_factory):
     def nodes(s):
         if s.taps == 0:
             return (replace(label('close', description='关闭'), bounds=Rect(.447, .746, .553, .795)),)
@@ -1925,7 +1926,7 @@ def test_lite_delayed_update_dialog_is_closed_before_navigating_to_tasks():
                 replace(label('tasks', '任务'), bounds=Rect(.45, .95, .55, .99)),
             )
         return (label('task-title', '金币收益'),)
-    context, session, spec = setup(nodes, spec_factory=baidu_lite_spec,
+    context, session, spec = setup(nodes, spec_factory=spec_factory,
                                     page_ready_timeout_seconds=0)
     session.activity = ActivityInfo(spec.identity.package_name, 'com.baidu.searchbox.update.UpdateDialogActivity')
     original_tap = session.tap
@@ -1939,14 +1940,15 @@ def test_lite_delayed_update_dialog_is_closed_before_navigating_to_tasks():
     assert session.taps == 2
     assert session.backs == 0
     assert any(e.event_type == 'navigation.popup.dismissed'
-               and e.data.get('target_id') == '百度极速版取消版本更新' for e in context.events.events)
+               and e.data.get('target_id') == f'{spec.display_name}取消版本更新' for e in context.events.events)
 
 
-def test_lite_update_dialog_handler_does_not_close_a_signin_panel():
+@pytest.mark.parametrize('spec_factory', (baidu_lite_spec, baidu_audio_spec))
+def test_baidu_update_dialog_handler_does_not_close_a_signin_panel(spec_factory):
     context, session, spec = setup(lambda _: (label('close', description='关闭'),),
-                                    spec_factory=baidu_lite_spec)
+                                    spec_factory=spec_factory)
     popup = next(p for p in spec.navigation.home_intercepts
-                 if p.marker.target_id == '百度极速版版本更新弹窗')
+                 if p.marker.target_id == f'{spec.display_name}版本更新弹窗')
     observation = context.actions.observe(include_ui_tree=True, include_screenshot=False)
     assert NavigationController(spec).dismiss_popup_in(context, (popup,), observation) is None
     assert session.taps == 0
