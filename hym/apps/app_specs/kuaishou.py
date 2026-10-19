@@ -433,6 +433,15 @@ def kuaishou_spec() -> AppSpec:
                             "快手立即签到",
                             text_locator("签到按钮文本", "立即签到"),
                             ocr_locator(
+                                "签到弹窗完整按钮OCR",
+                                "立即签到",
+                                mode="exact",
+                                # 居中按钮跨过屏幕中线，左右半屏会分别截成“立即”和“签到”。
+                                region=Rect(0.20, 0.55, 0.80, 0.85),
+                                confidence=0.65,
+                                priority=79,
+                            ),
+                            ocr_locator(
                                 "签到按钮OCR",
                                 "立即签到",
                                 mode="exact",

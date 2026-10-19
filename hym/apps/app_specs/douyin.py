@@ -120,7 +120,7 @@ def douyin_spec() -> AppSpec:
     )
     task_entry = target(
         "抖音任务入口",
-        coordinate_locator("赚钱底栏坐标", Point(0.50, 0.94), priority=19),
+        text_locator("赚钱底栏文本", "赚钱", region=Rect(0.38, 0.90, 0.62, 1.0), priority=10),
         ocr_locator(
             "赚钱入口OCR",
             "赚钱",
@@ -130,6 +130,7 @@ def douyin_spec() -> AppSpec:
             priority=20,
         ),
         image_locator("任务标签图片", "douyin/main_task_tab.png"),
+        coordinate_locator("赚钱底栏坐标", Point(0.50, 0.965), priority=90),
         required=True,
     )
     task_marker = target(
@@ -388,6 +389,35 @@ def douyin_spec() -> AppSpec:
                     wait_seconds=3.0,
                 ),
                 CheckInStageSpec(
+                    "提交新人签到",
+                    (
+                        target(
+                            "抖音新人签到弹窗提交",
+                            regex_locator(
+                                "新人立即签到文本", r"^立即签到\s*\+\s*\d+金币$",
+                                region=Rect(0.18, 0.55, 0.82, 0.75),
+                            ),
+                            ocr_locator(
+                                "新人立即签到完整按钮OCR", r"^立即签到\s*\+\s*\d+金币$",
+                                mode="regex", region=Rect(0.18, 0.55, 0.82, 0.75),
+                                confidence=0.65,
+                            ),
+                        ),
+                    ),
+                    state_markers=(
+                        target(
+                            "抖音新人签到领取弹窗",
+                            regex_locator("新人签到弹窗标题文本", r"新人签到.*领大额金币"),
+                            ocr_locator(
+                                "新人签到弹窗标题OCR", r"新人签到\s*领大额金币",
+                                mode="regex", region=Rect(0.18, 0.25, 0.82, 0.36),
+                                confidence=0.30,
+                            ),
+                        ),
+                    ),
+                    wait_seconds=2.0,
+                ),
+                CheckInStageSpec(
                     "领取新人签到金币",
                     (
                         target(
@@ -414,7 +444,9 @@ def douyin_spec() -> AppSpec:
                             ),
                         ),
                     ),
-                    # 到账提示停留很短，先在 2 秒时观察；页面导航仍使用设备级等待。
+                    # 保留阶段 ID 以识别旧检查点；“去签到”只打开领取弹窗。
+                    commit_action=False,
+                    reopen_for_confirmation=True,
                     wait_seconds=2.0,
                 ),
                 CheckInStageSpec(

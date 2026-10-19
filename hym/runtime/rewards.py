@@ -82,20 +82,6 @@ class CheckInTask:
         if spec is None:
             return StepOutcome(WorkflowStatus.SKIPPED, "当前应用没有签到流程",
                                {"reward_state": "not_applicable"})
-        recorded = context.daily_value("action:check_in")
-        retry_after = recorded.get("details", {}).get("confirmation_retry_after", 0) if isinstance(recorded, dict) else 0
-        if (checkpoint is DailyActionStatus.UNCERTAIN and isinstance(retry_after, (int, float))
-                and context.timing.clock.now().timestamp() < retry_after):
-            return StepOutcome(
-                WorkflowStatus.RETRYABLE_FAILURE, "签到结果尚未确认，确认冷却期间继续其他任务",
-                {"reward_state": "unconfirmed", "confirmation_retry_after": retry_after},
-            )
-        navigation = navigate_task_page(context, self.go_task_page)
-        if not navigation:
-            return StepOutcome.navigation_failed(
-                "签到时无法进入任务页", navigation, reward_state="unconfirmed",
-            )
-
         if checkpoint in {DailyActionStatus.PENDING_CONFIRMATION, DailyActionStatus.UNCERTAIN}:
             recorded = context.daily_value("action:check_in")
             details = recorded.get("details", {}) if isinstance(recorded, dict) else {}
@@ -109,6 +95,21 @@ class CheckInTask:
                     "check_in", stage_id=details["stage_id"], target_id=details["target_id"],
                 )
                 checkpoint = DailyActionStatus.NOT_STARTED
+
+        # 先迁移仅打开面板的旧记录；它并未提交，不应被提交确认冷却挡住。
+        recorded = context.daily_value("action:check_in")
+        retry_after = recorded.get("details", {}).get("confirmation_retry_after", 0) if isinstance(recorded, dict) else 0
+        if (checkpoint is DailyActionStatus.UNCERTAIN and isinstance(retry_after, (int, float))
+                and context.timing.clock.now().timestamp() < retry_after):
+            return StepOutcome(
+                WorkflowStatus.RETRYABLE_FAILURE, "签到结果尚未确认，确认冷却期间继续其他任务",
+                {"reward_state": "unconfirmed", "confirmation_retry_after": retry_after},
+            )
+        navigation = navigate_task_page(context, self.go_task_page)
+        if not navigation:
+            return StepOutcome.navigation_failed(
+                "签到时无法进入任务页", navigation, reward_state="unconfirmed",
+            )
 
         if revalidate and (cached or checkpoint is DailyActionStatus.CONFIRMED):
             contrary = context.actions.wait_until(

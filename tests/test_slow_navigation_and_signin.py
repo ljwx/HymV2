@@ -143,7 +143,8 @@ def test_signin_submission_is_not_clicked_when_journal_write_fails():
     assert session.taps == 0
 
 
-def test_old_panel_open_checkpoint_does_not_consume_a_real_submission():
+@pytest.mark.parametrize('cooling_down', [False, True])
+def test_old_panel_open_checkpoint_does_not_consume_a_real_submission(cooling_down):
     context, session, spec = setup(lambda current: (
         (label('submit', '提交签到'),) if not current.taps else (label('done', '今日已签到'),)
     ), spec_factory=fanqie_novel_spec, check_in_state_timeout_seconds=0)
@@ -155,11 +156,48 @@ def test_old_panel_open_checkpoint_does_not_consume_a_real_submission():
     ))
     context.mark_daily_action('check_in', DailyActionStatus.PENDING_CONFIRMATION,
                               stage_id='打开面板', target_id='open')
+    if cooling_down:
+        context.mark_daily_action('check_in', DailyActionStatus.UNCERTAIN,
+                                  confirmation_retry_after=context.timing.clock.now().timestamp() + 1800)
     result = CheckInTask(spec, lambda _: True).run(context)
     assert result.status is WorkflowStatus.SUCCESS
     assert session.taps == 1
     assert context.action_records.read('check_in')['submission_attempts'] == 1
     assert context.action_records.read('check_in')['correction_attempts'] == 0
+
+
+@pytest.mark.parametrize('previous_stage', [None, '领取新人签到金币', '提交新人签到'])
+def test_douyin_newcomer_modal_submits_only_the_actual_claim_and_migrates_old_panel_record(previous_stage):
+    context, session, spec = setup(lambda _: (), spec_factory=douyin_spec,
+                                    check_in_state_timeout_seconds=0)
+    spec = replace(spec, check_in=replace(spec.check_in, close_with_back=False))
+    session.nodes = lambda s: (
+        (replace(label('done', '今日已领'), bounds=Rect(.72, .31, .87, .33)),) if s.taps else (
+            replace(label('title', '新人签到 领大额金币'), bounds=Rect(.28, .27, .80, .30)),
+            replace(label('claim', '立即签到+5900金币'), bounds=Rect(.31, .65, .69, .68)),
+        )
+    )
+    if previous_stage is not None:
+        context.mark_daily_action(
+            'check_in', DailyActionStatus.PENDING_CONFIRMATION, stage_id=previous_stage,
+            target_id='抖音新人签到直接领取' if previous_stage == '领取新人签到金币' else '抖音新人签到弹窗提交',
+        )
+        context.mark_daily_action('check_in', DailyActionStatus.UNCERTAIN,
+                                  confirmation_retry_after=context.timing.clock.now().timestamp() + 1800)
+
+    result = CheckInTask(spec, lambda _: True).run(context)
+
+    actual_submission_pending = previous_stage == '提交新人签到'
+    assert result.status is (WorkflowStatus.RETRYABLE_FAILURE if actual_submission_pending else WorkflowStatus.SUCCESS)
+    assert session.taps == (0 if actual_submission_pending else 1)
+    assert context.action_records.read('check_in')['submission_attempts'] == 1
+    assert context.action_records.read('check_in')['correction_attempts'] == 0
+    if actual_submission_pending:
+        assert session.observations == 0
+    else:
+        assert context.daily_action_status('check_in') is DailyActionStatus.CONFIRMED
+        CheckInTask(spec, lambda _: True).run(context)
+        assert session.taps == 1
 
 
 def test_contradictory_completion_cache_cannot_allow_a_third_submission():
@@ -918,6 +956,19 @@ def test_douyin_shared_activity_and_viewpager_are_not_proof_of_video_feed():
     assert not context.actions.resolve_in(spec.navigation.home_marker, current).found
 
 
+def test_douyin_uses_visible_bottom_reward_label_and_keeps_coordinate_as_last_fallback():
+    node = replace(label('reward', '赚钱'), bounds=Rect(.45, .953, .55, .975))
+    context, session, spec = setup(lambda _: (node,), spec_factory=douyin_spec)
+    assert context.actions.tap_target(spec.navigation.task_entry, timeout=0)
+    observation = Observation(session.descriptor.device_id, session.activity, ui_nodes=(node,))
+    result = context.actions.resolve_in(spec.navigation.task_entry, observation)
+    assert result.target.strategy_id == '赚钱底栏文本'
+    assert .95 < result.target.point.y < .98
+    fallback = context.actions.resolve_in(spec.navigation.task_entry, replace(observation, ui_nodes=()))
+    assert fallback.target.strategy_id == '赚钱底栏坐标'
+    assert .95 < fallback.target.point.y < .98
+
+
 def test_douyin_dimmed_feed_label_is_recognized_only_in_header():
     context, session, spec = setup(lambda _: (), spec_factory=douyin_spec)
     current = context.actions.observe(include_ui_tree=True, include_screenshot=False)
@@ -925,6 +976,26 @@ def test_douyin_dimmed_feed_label_is_recognized_only_in_header():
     assert context.actions.resolve_in(spec.video.feed_marker, replace(current, ocr_texts=(header,))).found
     body = replace(header, bounds=Rect(.566, .55, .683, .58))
     assert not context.actions.resolve_in(spec.video.feed_marker, replace(current, ocr_texts=(body,))).found
+
+
+@pytest.mark.parametrize('button_text,submitted', [('立即签到', True), ('签到', False)])
+def test_kuaishou_centered_signin_button_requires_complete_ocr_before_submission(button_text, submitted):
+    context, session, spec = setup(
+        lambda s: (label('done', '今日已签到'),) if s.taps else (),
+        check_in_state_timeout_seconds=0,
+    )
+    frame = ImageFrame(1, 1, b'\0\0\0', 'BGR')
+    complete = OcrText(button_text, Rect(.419, .711, .581, .734), 1, 'test')
+    clipped = OcrText('签到', Rect(.5, .711, .581, .734), 1, 'test')
+    def recognize(image, region):
+        return (complete,) if region == Rect(.20, .55, .80, .85) else (clipped,)
+    context.actions.locator = HybridLocator(context.random, ocr_engine=SimpleNamespace(recognize=recognize))
+    with patch.object(context.actions, 'with_screenshot', side_effect=lambda observation: replace(observation, screenshot=frame)):
+        outcome = CheckInTask(spec, lambda _: True).run(context)
+    assert session.taps == int(submitted)
+    assert (outcome.status is WorkflowStatus.SUCCESS) is submitted
+    record = context.action_records.read('check_in')
+    assert (record['submission_attempts'] if record else 0) == int(submitted)
 
 
 def test_douyin_merged_header_ocr_uses_a_precise_crop_without_another_device_read():
