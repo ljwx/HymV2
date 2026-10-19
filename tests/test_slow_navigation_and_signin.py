@@ -998,6 +998,28 @@ def test_kuaishou_centered_signin_button_requires_complete_ocr_before_submission
     assert (record['submission_attempts'] if record else 0) == int(submitted)
 
 
+@pytest.mark.parametrize('receipt', [True, False])
+def test_kuaishou_calendar_entry_reopens_confirmation_without_replaying_submission(receipt):
+    context, session, spec = setup(lambda s: (
+        (label('done', '明日签到可领'),) if receipt and s.taps else (
+            label('title', '连续签到14天得11.4元'),
+            label('streak', '已签到3/14天'),
+            replace(label('calendar', '查看日历'), bounds=Rect(.81, .56, .94, .59)),
+        )
+    ), check_in_state_timeout_seconds=0)
+    spec = replace(spec, check_in=replace(spec.check_in, close_target=None, post_ad_target=None))
+    context.mark_daily_action('check_in', DailyActionStatus.PENDING_CONFIRMATION,
+                              stage_id='领取签到奖励', target_id='快手立即签到')
+
+    result = CheckInTask(spec, lambda _: True).run(context)
+
+    assert session.taps == 1
+    assert (result.status is WorkflowStatus.SUCCESS) is receipt
+    assert context.action_records.read('check_in')['submission_attempts'] == 1
+    assert context.action_records.read('check_in')['correction_attempts'] == 0
+    assert (context.daily_action_status('check_in') is DailyActionStatus.CONFIRMED) is receipt
+
+
 def test_douyin_merged_header_ocr_uses_a_precise_crop_without_another_device_read():
     context, session, spec = setup(lambda _: (), spec_factory=douyin_spec)
     frame = ImageFrame(1, 1, b'\0\0\0', 'BGR')

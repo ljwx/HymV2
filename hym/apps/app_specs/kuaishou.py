@@ -462,6 +462,33 @@ def kuaishou_spec() -> AppSpec:
                     ),
                     wait_seconds=5.0,
                 ),
+                CheckInStageSpec(
+                    "打开签到日历核对",
+                    (
+                        target(
+                            "快手签到行查看日历",
+                            text_locator("签到行查看日历文本", "查看日历", region=Rect(.75, .45, .99, .75)),
+                            ocr_locator(
+                                "签到行查看日历OCR", "查看日历", mode="exact",
+                                region=Rect(.75, .45, .99, .75), confidence=.65,
+                            ),
+                        ),
+                    ),
+                    state_markers=(
+                        target(
+                            "快手连续签到任务行",
+                            regex_locator("连续签到任务标题文本", r"连续签到\d+天.*得"),
+                            ocr_locator(
+                                "连续签到任务标题OCR", r"连续签到\d+天.*得", mode="regex",
+                                region=Rect(.08, .45, .72, .66), confidence=.45,
+                            ),
+                        ),
+                    ),
+                    # 日历入口和累计天数本身不构成凭据，只打开面板核对明确完成文案。
+                    commit_action=False,
+                    reopen_for_confirmation=True,
+                    wait_seconds=2.0,
+                ),
             ),
             success_targets=(_signin_success(),),
             not_done_targets=(
