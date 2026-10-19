@@ -1843,6 +1843,32 @@ def test_lite_update_dialog_handler_does_not_close_a_signin_panel():
     assert session.taps == 0
 
 
+def test_lite_chest_choice_obstruction_is_closed_before_background_signin_is_clicked():
+    context, session, spec = setup(lambda s: (
+        (label('done', '今日已签到'),) if s.taps >= 3 else (
+            (label('panel-claim', '领取今日奖励'),) if s.taps == 2 else (
+                (label('claim', '去签到'),) if s.taps == 1 else (
+                    label('choice', '请选择宝箱奖励'), label('background-signin', '去签到'),
+                    replace(label('close', description='关闭'), bounds=Rect(.86, .21, .90, .24)),
+                )
+            )
+        )
+    ), spec_factory=baidu_lite_spec, check_in_state_timeout_seconds=0)
+    clicked = []
+    original_tap = session.tap
+    def tap(point, duration):
+        clicked.append(point)
+        return original_tap(point, duration)
+    session.tap = tap
+
+    result = CheckInTask(spec, lambda _: True).run(context)
+
+    assert result.status is WorkflowStatus.SUCCESS
+    assert clicked[0].x > .8 and .17 < clicked[0].y < .27
+    assert session.taps == 3
+    assert context.action_records.read('check_in')['submission_attempts'] == 1
+
+
 def test_lite_late_signin_panel_is_closed_only_by_content_navigation_and_is_not_counted():
     from hym.apps.app_specs.baidu_lite import create_plugin
     context, session, spec = setup(lambda s: (
