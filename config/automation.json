@@ -101,7 +101,7 @@
   "devices": [
     {
       "device_id": "NAB0220416035468",
-      "connection": "NAB0220416035468",
+      "connection": "192.168.31.84:5555",
       "model": "ANA-AN00",
       "options": {
         "reward_efficiency_enabled": true,
@@ -753,7 +753,7 @@
     },
     {
       "device_id": "P7C0218124002089",
-      "connection": "P7C0218124002089",
+      "connection": "192.168.31.46:5555",
       "model": "BKL-AL20",
       "metadata": {
         "swipe_backend": "adb",
