@@ -467,10 +467,10 @@ def kuaishou_spec() -> AppSpec:
                     (
                         target(
                             "快手签到行查看日历",
-                            text_locator("签到行查看日历文本", "查看日历", region=Rect(.75, .45, .99, .75)),
+                            text_locator("签到行查看日历文本", "查看日历", region=Rect(.75, .15, .99, .92)),
                             ocr_locator(
                                 "签到行查看日历OCR", "查看日历", mode="exact",
-                                region=Rect(.75, .45, .99, .75), confidence=.65,
+                                region=Rect(.75, .15, .99, .92), confidence=.65,
                             ),
                         ),
                     ),
@@ -480,7 +480,7 @@ def kuaishou_spec() -> AppSpec:
                             regex_locator("连续签到任务标题文本", r"连续签到\d+天.*得"),
                             ocr_locator(
                                 "连续签到任务标题OCR", r"连续签到\d+天.*得", mode="regex",
-                                region=Rect(.08, .45, .72, .66), confidence=.45,
+                                region=Rect(.08, .15, .72, .92), confidence=.45,
                             ),
                         ),
                     ),
@@ -705,6 +705,7 @@ class KuaishouCheckInTask(CheckInTask):
     """一分钟视频签到需要完成观看并回到任务页核对，进入视频页不算成功。"""
 
     def _run_states(self, context, spec, checkpoint):
+        self._find_check_in_row(context, spec)
         entry = context.actions.wait_for_any((_video_signin_entry(),), timeout=0)
         if entry is not None and entry[1].target is not None:
             # 这个入口只恢复观看；未签到反证存在时允许恢复，不重放金币领取。

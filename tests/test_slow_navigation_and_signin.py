@@ -1036,6 +1036,45 @@ def test_kuaishou_calendar_entry_reopens_confirmation_without_replaying_submissi
     assert (context.daily_action_status('check_in') is DailyActionStatus.CONFIRMED) is receipt
 
 
+@pytest.mark.parametrize('reveal_after', [0, 1, 2])
+@pytest.mark.parametrize('receipt', [True, False])
+def test_kuaishou_finds_offscreen_calendar_without_replaying_submission(reveal_after, receipt):
+    def nodes(current):
+        if current.phase < reveal_after:
+            return (label('task', '任务中心'), label('other', '连续看视频7天13.01元必到账'))
+        if current.taps:
+            return (label('done', '明日签到可领'),) if receipt else (label('calendar', '签到日历'),)
+        return (
+            label('title', '连续签到14天得11.4元'), label('streak', '已签到3/14天'),
+            replace(label('entry', '查看日历'), bounds=Rect(.81, .79, .94, .82)),
+        )
+    context, session, spec = setup(nodes, check_in_state_timeout_seconds=0)
+    spec = replace(spec, navigation=replace(spec.navigation, task_intercepts=()),
+                   check_in=replace(spec.check_in, close_target=None, post_ad_target=None))
+    context.mark_daily_action('check_in', DailyActionStatus.PENDING_CONFIRMATION,
+                              stage_id='领取签到奖励', target_id='快手立即签到')
+    with patch.object(session, 'swipe', wraps=session.swipe) as swipe:
+        result = KuaishouCheckInTask(spec, lambda _: True).run(context)
+
+    assert swipe.call_count == reveal_after
+    assert session.taps == 1
+    assert (result.status is WorkflowStatus.SUCCESS) is receipt
+    assert context.action_records.read('check_in')['submission_attempts'] == 1
+    assert context.action_records.read('check_in')['correction_attempts'] == 0
+
+
+@pytest.mark.parametrize('page', ['task', 'unknown', 'foreign'])
+def test_kuaishou_signin_search_stops_at_bound_and_requires_task_page(page):
+    context, session, spec = setup(lambda _: (label('task', '任务中心' if page != 'unknown' else '其他页面'),))
+    if page == 'foreign':
+        session.activity = ActivityInfo('other.app', 'MainActivity')
+    with patch.object(session, 'swipe', wraps=session.swipe) as swipe:
+        assert not KuaishouCheckInTask(spec, lambda _: True)._find_check_in_row(context, spec.check_in)
+    assert swipe.call_count == (2 if page == 'task' else 0)
+    assert session.taps == 0
+    assert context.action_records.read('check_in')['submission_attempts'] == 0
+
+
 def test_douyin_merged_header_ocr_uses_a_precise_crop_without_another_device_read():
     context, session, spec = setup(lambda _: (), spec_factory=douyin_spec)
     frame = ImageFrame(1, 1, b'\0\0\0', 'BGR')

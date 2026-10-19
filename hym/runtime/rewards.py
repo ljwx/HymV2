@@ -22,6 +22,7 @@ from hym.runtime.context import AppContext, DailyActionStatus
 from hym.runtime.workflow import StepOutcome
 from hym.runtime.check_in_state import CheckInExecution, CorrectionDecision
 from hym.runtime.task_navigation import navigate_task_page
+from hym.runtime.navigation_budget import navigation_operation
 
 
 TaskPageNavigator = Callable[[AppContext], bool]
@@ -166,6 +167,37 @@ class CheckInTask:
             if spec.pre_ad_attempts and not self.go_task_page(context):
                 return StepOutcome.failure("签到前置广告结束后无法恢复任务页")
         return self._run_states(context, spec, checkpoint)
+
+    @navigation_operation
+    def _find_check_in_row(self, context, spec):
+        """按需复用的有限列表查找；只观察状态，不执行签到动作。"""
+        popups = self.app_spec.navigation.task_intercepts
+        targets = tuple(t for p in popups for t in (p.marker, p.close_target) if t is not None) + (
+            self.app_spec.navigation.task_marker,
+        ) + tuple(spec.success_targets) + tuple(spec.not_done_targets) + tuple(
+            target for stage in spec.stages for target in (*stage.state_markers, *stage.action_targets)
+        )
+        max_swipes = min(3, max(0, int(context.option("check_in_search_swipes", 2))))
+        for index in range(max_swipes + 1):
+            observation = context.actions.observe_for(targets, include_screenshot=True)
+            if observation is None or observation.activity.package_name != self.app_spec.identity.package_name:
+                return False
+            if self._match_state(context, spec, spec.stages, observation, committed=False) is not None:
+                return True
+            if index == 0 and not context.actions.resolve_in(
+                self.app_spec.navigation.task_marker, observation,
+            ).found:
+                return False
+            if index == max_swipes or not context.actions.swipe_up():
+                return False
+            context.emit(
+                "reward.check_in.search.scrolled", "查找签到任务行",
+                "当前屏未见签到状态，滚动任务列表继续查找",
+                workflow_id="daily", step_id="每日签到", status="searching",
+                data={"swipes": index + 1, "max_swipes": max_swipes},
+            )
+            context.timing.operation_delay()
+        return False
 
     def _run_states(
         self,
