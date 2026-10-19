@@ -1227,9 +1227,11 @@ def test_audio_finds_offscreen_signin_row_and_confirms_only_its_result(reveal_af
     with patch.object(session, 'swipe', wraps=session.swipe) as swipe:
         outcome = BaiduAudioCheckInTask(spec, lambda _: True).run(context)
 
-    assert outcome.status is WorkflowStatus.SUCCESS
+    # 打开任务行后应用直接显示已完成时，不伪造一次领取提交。
+    assert outcome.status is WorkflowStatus.ALREADY_DONE
     assert swipe.call_count == reveal_after
     assert session.taps == 1
+    assert context.action_records.read('check_in')['submission_attempts'] == 0
     assert context.daily_action_status('check_in') is DailyActionStatus.CONFIRMED
 
 
@@ -1731,6 +1733,39 @@ def test_pending_signin_completion_during_recheck_prevents_another_submit():
     assert CheckInTask(spec, lambda _: True).run(context).status is WorkflowStatus.SUCCESS
     assert session.taps == 0
     assert context.daily_value('check_in_pending_retried') is None
+
+
+@pytest.mark.parametrize('old_panel_record', [False, True])
+def test_audio_preserves_signin_modal_and_submits_its_direct_claim(old_panel_record):
+    context, session, spec = setup(lambda s: (
+        (label('done', '明日签到'),) if s.taps else (
+            label('header', '今日签到+1088金币'),
+            replace(label('claim', '直接领取'), bounds=Rect(.17, .73, .37, .76)),
+        )
+    ), spec_factory=baidu_audio_spec, check_in_state_timeout_seconds=0)
+    if old_panel_record:
+        context.mark_daily_action('check_in', DailyActionStatus.PENDING_CONFIRMATION,
+                                  stage_id='执行今日签到', target_id='百度畅听版去签到')
+        context.mark_daily_action('check_in', DailyActionStatus.UNCERTAIN,
+                                  confirmation_retry_after=context.timing.clock.now().timestamp() + 1800)
+
+    result = BaiduAudioCheckInTask(spec, NavigationController(spec).go_task_page).run(context)
+
+    assert result.status is WorkflowStatus.SUCCESS
+    assert session.taps == 1 and session.backs == 0
+    assert context.action_records.read('check_in')['submission_attempts'] == 1
+    assert context.action_records.read('check_in')['correction_attempts'] == 0
+    assert context.daily_action_status('check_in') is DailyActionStatus.CONFIRMED
+
+
+def test_audio_signin_claim_requires_its_specific_panel_header():
+    context, session, spec = setup(lambda s: (), spec_factory=baidu_audio_spec)
+    observation = Observation(context.device_id, session.activity, ui_nodes=(
+        replace(label('claim', '直接领取'), bounds=Rect(.17, .73, .37, .76)),
+    ))
+    assert CheckInTask(spec, lambda _: True)._match_state(
+        context, spec.check_in, spec.check_in.stages, observation, committed=False,
+    ) is None
 
 
 def test_lite_delayed_update_dialog_is_closed_before_navigating_to_tasks():

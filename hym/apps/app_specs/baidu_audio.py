@@ -126,7 +126,7 @@ class BaiduAudioTaskPageNavigator:
         if (spec.video is None or progress.get("restarted")
                 or context.timing.clock.now().timestamp() < retry_after):
             return
-        protected = (spec.navigation.home_marker, spec.navigation.task_marker) + tuple(
+        protected = (spec.navigation.home_marker, spec.navigation.task_marker, *spec.navigation.task_preserve) + tuple(
             p.marker for p in (*self.base.popups, *spec.navigation.home_intercepts) if p.marker is not None
         ) + (() if spec.ad is None else spec.ad.start_markers)
         observation = context.actions.observe_for((*protected, spec.video.feed_marker), include_screenshot=True)
@@ -319,6 +319,14 @@ def baidu_audio_spec() -> AppSpec:
         ),
         required=True,
     )
+    signin_panel = target(
+        "百度畅听版直接领取签到面板",
+        regex_locator("畅听今日签到金币标题文本", r"^今日签到\s*\+\s*\d+金币$"),
+        ocr_locator(
+            "畅听今日签到金币标题OCR", r"^今日签到\s*\+\s*\d+金币$",
+            mode="regex", region=Rect(.16, .15, .84, .23), confidence=.65,
+        ),
+    )
     ad_close = target(
         "百度畅听版广告关闭",
         desc_locator("畅听广告关闭描述", "关闭"),
@@ -425,6 +433,7 @@ def baidu_audio_spec() -> AppSpec:
             # 首次协议留给人工；营销挽留只能点取消，不点领取或同意。
             home_intercepts=(leave_prompt, boost_prompt, challenge_prompt),
             task_intercepts=(leave_prompt, boost_prompt, challenge_prompt),
+            task_preserve=(signin_panel,),
             home_page=PageSpec(
                 "baidu_audio.main",
                 package_name,
@@ -476,7 +485,25 @@ def baidu_audio_spec() -> AppSpec:
                             ),
                         ),
                     ),
+                    # “去签到”打开领取面板，不能占用真正提交的检查点。
+                    commit_action=False,
+                    reopen_for_confirmation=True,
                     wait_seconds=5.0,
+                ),
+                CheckInStageSpec(
+                    "直接领取今日签到",
+                    (
+                        target(
+                            "百度畅听版直接领取签到",
+                            text_locator("畅听签到直接领取文本", "直接领取", region=Rect(.10, .70, .43, .79)),
+                            ocr_locator(
+                                "畅听签到直接领取OCR", "直接领取", mode="exact",
+                                region=Rect(.10, .70, .43, .79), confidence=.65,
+                            ),
+                        ),
+                    ),
+                    state_markers=(signin_panel,),
+                    wait_seconds=2.0,
                 ),
                 CheckInStageSpec(
                     "领取自动签到奖励",
