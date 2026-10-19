@@ -223,6 +223,20 @@ def baidu_lite_spec() -> AppSpec:
             coordinate_locator("连续看视频奖励底部关闭坐标", Point(0.50, 0.71)),
         ),
     )
+    update_popup = PopupDismissSpec(
+        marker=target(
+            "百度极速版版本更新弹窗",
+            activity_locator(
+                "版本更新Activity", r"com\.baidu\.searchbox\.update\.UpdateDialogActivity$",
+                package_name=package_name,
+            ),
+        ),
+        close_target=target(
+            "百度极速版取消版本更新",
+            desc_locator("版本更新关闭描述", "关闭"),
+            text_locator("版本更新关闭文本", "关闭"),
+        ),
+    )
     return AppSpec(
         identity=AppIdentity(
             "baidu_lite",
@@ -238,9 +252,10 @@ def baidu_lite_spec() -> AppSpec:
             home_tab=home_tab,
             task_entry=task_entry,
             task_marker=task_marker,
-            launch_intercepts=(tutorial,),
+            launch_intercepts=(tutorial, update_popup),
             # 该弹窗也会在浏览途中出现，不能只在进入视频页时检查一次。
-            home_intercepts=(tutorial, continuous_watch_popup),
+            home_intercepts=(tutorial, continuous_watch_popup, update_popup),
+            task_intercepts=(update_popup,),
             reselect_home_tab=True,
             select_home_tab_before_task=False,
             task_recovery_back_attempts=4,

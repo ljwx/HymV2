@@ -1733,6 +1733,43 @@ def test_pending_signin_completion_during_recheck_prevents_another_submit():
     assert context.daily_value('check_in_pending_retried') is None
 
 
+def test_lite_delayed_update_dialog_is_closed_before_navigating_to_tasks():
+    def nodes(s):
+        if s.taps == 0:
+            return (replace(label('close', description='关闭'), bounds=Rect(.447, .746, .553, .795)),)
+        if s.taps == 1:
+            return (
+                replace(label('home', '百度'), bounds=Rect(.02, .95, .20, .99)),
+                replace(label('tasks', '任务'), bounds=Rect(.45, .95, .55, .99)),
+            )
+        return (label('task-title', '金币收益'),)
+    context, session, spec = setup(nodes, spec_factory=baidu_lite_spec,
+                                    page_ready_timeout_seconds=0)
+    session.activity = ActivityInfo(spec.identity.package_name, 'com.baidu.searchbox.update.UpdateDialogActivity')
+    original_tap = session.tap
+    def tap(point, duration):
+        result = original_tap(point, duration)
+        session.activity = ActivityInfo(spec.identity.package_name, 'MainActivity')
+        return result
+    session.tap = tap
+
+    assert NavigationController(spec).go_task_page(context)
+    assert session.taps == 2
+    assert session.backs == 0
+    assert any(e.event_type == 'navigation.popup.dismissed'
+               and e.data.get('target_id') == '百度极速版取消版本更新' for e in context.events.events)
+
+
+def test_lite_update_dialog_handler_does_not_close_a_signin_panel():
+    context, session, spec = setup(lambda _: (label('close', description='关闭'),),
+                                    spec_factory=baidu_lite_spec)
+    popup = next(p for p in spec.navigation.home_intercepts
+                 if p.marker.target_id == '百度极速版版本更新弹窗')
+    observation = context.actions.observe(include_ui_tree=True, include_screenshot=False)
+    assert NavigationController(spec).dismiss_popup_in(context, (popup,), observation) is None
+    assert session.taps == 0
+
+
 def test_lite_waits_for_delayed_video_instead_of_tapping_episode_selector():
     context, session, spec = setup(lambda s: (), spec_factory=baidu_lite_spec,
                                     page_ready_timeout_seconds=5)
