@@ -11,7 +11,7 @@ from hym.apps.app_specs.fanqie_novel import FanqieNovelCheckInTask, fanqie_novel
 from hym.apps.app_specs.hema_theater import HemaCheckInPageNavigator, HemaCheckInTask, HemaNavigationController, hema_theater_spec
 from hym.apps.app_specs.douyin import douyin_spec
 from hym.apps.app_specs.baidu_audio import BaiduAudioCheckInTask, BaiduAudioTaskPageNavigator, baidu_audio_spec
-from hym.apps.app_specs.baidu_lite import BaiduLiteNavigationController, baidu_lite_spec
+from hym.apps.app_specs.baidu_lite import BaiduCheckInNavigator, BaiduLiteNavigationController, baidu_lite_spec
 from hym.apps.specs import AdSpec, CheckInStageSpec, InteractionSpec, PopupDismissSpec
 from hym.apps.targets import ocr_locator, target, text_locator
 from hym.core.config import AppRunSettings, BehaviorSettings
@@ -48,6 +48,7 @@ class ChangingSession:
         self.screenshots = 0
         self.action_at = None
         self.requests = []
+        self.swipe_gestures = []
 
     def observe(self, request):
         self.requests.append(request)
@@ -71,6 +72,7 @@ class ChangingSession:
         return ActionResult.success('press')
 
     def swipe(self, gesture):
+        self.swipe_gestures.append(gesture)
         self.phase += 1
         return ActionResult.success('swipe')
 
@@ -1951,6 +1953,51 @@ def test_baidu_update_dialog_handler_does_not_close_a_signin_panel(spec_factory)
                  if p.marker.target_id == f'{spec.display_name}版本更新弹窗')
     observation = context.actions.observe(include_ui_tree=True, include_screenshot=False)
     assert NavigationController(spec).dismiss_popup_in(context, (popup,), observation) is None
+    assert session.taps == 0
+
+
+@pytest.mark.parametrize('spec_factory', (baidu_lite_spec, baidu_audio_spec))
+@pytest.mark.parametrize('initial_y, expected_swipes', ((.78, 1), (.45, 0)))
+def test_baidu_search_moves_low_signin_opener_away_from_floating_chest(spec_factory, initial_y, expected_swipes):
+    def nodes(s):
+        y = .45 if s.phase else initial_y
+        return (
+            label('tasks', '金币收益'), label('signin', '今日签到'),
+            replace(label('open', '去签到'), bounds=Rect(.78, y - .01, .89, y + .01)),
+        )
+    context, session, spec = setup(nodes, spec_factory=spec_factory)
+
+    assert CheckInTask(spec, lambda _: True)._find_check_in_row(context, spec.check_in, action_max_y=.70)
+    assert session.phase == expected_swipes
+    assert session.taps == 0
+    assert all(gesture.start.y - gesture.end.y <= .25 and gesture.duration_seconds >= .60
+               for gesture in session.swipe_gestures)
+
+
+@pytest.mark.parametrize('initial_y, expected_swipes', ((.78, 1), (.45, 0)))
+def test_lite_signin_navigator_moves_only_a_low_opener(initial_y, expected_swipes):
+    context, session, spec = setup(lambda s: (
+        replace(label('open', '去签到'), bounds=Rect(.78, (.45 if s.phase else initial_y) - .01,
+                                                      .89, (.45 if s.phase else initial_y) + .01)),
+    ), spec_factory=baidu_lite_spec)
+
+    assert BaiduCheckInNavigator(spec, Mock(return_value=True))(context)
+    assert session.phase == expected_swipes
+    assert session.taps == 0
+    assert all(gesture.start.y - gesture.end.y <= .25 and gesture.duration_seconds >= .60
+               for gesture in session.swipe_gestures)
+
+
+@pytest.mark.parametrize('spec_factory', (baidu_lite_spec, baidu_audio_spec))
+def test_baidu_safe_position_search_preserves_direct_signin_claim_panel(spec_factory):
+    context, session, spec = setup(lambda _: (
+        label('panel', '今日签到+1088金币'),
+        replace(label('claim', '领取今日奖励' if spec_factory is baidu_lite_spec else '直接领取'),
+                bounds=Rect(.15, .73, .35, .77)),
+    ), spec_factory=spec_factory)
+
+    assert CheckInTask(spec, lambda _: True)._find_check_in_row(context, spec.check_in, action_max_y=.70)
+    assert session.phase == 0
     assert session.taps == 0
 
 

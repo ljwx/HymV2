@@ -21,6 +21,7 @@ from hym.runtime.navigation_budget import navigation_operation
 from dataclasses import dataclass, replace
 
 from hym.apps.app_specs.common import TaskPagePopupNavigator, text_target
+from hym.apps.app_specs.baidu_common import chest_choice_popup
 from hym.apps.plugin import (
     ComposedAppPlugin,
     create_daily_plugin,
@@ -51,7 +52,7 @@ from hym.apps.targets import (
     text_locator,
 )
 from hym.core.control import TaskScope
-from hym.core.models import AppIdentity, Point, Rect, SystemKey, UiTreeSource, WorkflowStatus
+from hym.core.models import AppIdentity, Point, Rect, SwipeGesture, SystemKey, UiTreeSource, WorkflowStatus
 from hym.core.pages import ObservationProfile, PageSpec
 from hym.core.targets import LocatorKind
 from hym.runtime.ads import AdStateMachine
@@ -248,25 +249,7 @@ def baidu_lite_spec() -> AppSpec:
             coordinate_locator("连续看视频奖励底部关闭坐标", Point(0.50, 0.71)),
         ),
     )
-    chest_choice_popup = PopupDismissSpec(
-        marker=target(
-            "百度极速版宝箱奖励选择弹窗",
-            text_locator("宝箱奖励选择标题文本", "请选择宝箱奖励"),
-            ocr_locator(
-                "宝箱奖励选择标题OCR", "请选择宝箱奖励", mode="exact",
-                region=Rect(.20, .23, .80, .30), confidence=.65,
-            ),
-        ),
-        close_target=target(
-            "百度极速版关闭宝箱奖励选择",
-            replace(desc_locator("宝箱奖励选择关闭描述", "关闭"), region=Rect(.78, .17, .95, .27)),
-            ocr_locator(
-                "宝箱奖励选择关闭OCR", r"[×Xx✕✖]", mode="regex",
-                region=Rect(.78, .17, .95, .27), confidence=.3,
-            ),
-            coordinate_locator("宝箱奖励选择关闭坐标", Point(.882, .222), priority=210),
-        ),
-    )
+    chest_choice = chest_choice_popup("百度极速版")
     update_popup = PopupDismissSpec(
         marker=target(
             "百度极速版版本更新弹窗",
@@ -296,10 +279,10 @@ def baidu_lite_spec() -> AppSpec:
             home_tab=home_tab,
             task_entry=task_entry,
             task_marker=task_marker,
-            launch_intercepts=(tutorial, update_popup, chest_choice_popup),
+            launch_intercepts=(tutorial, update_popup, chest_choice),
             # 该弹窗也会在浏览途中出现，不能只在进入视频页时检查一次。
-            home_intercepts=(tutorial, continuous_watch_popup, update_popup, chest_choice_popup),
-            task_intercepts=(update_popup, chest_choice_popup),
+            home_intercepts=(tutorial, continuous_watch_popup, update_popup, chest_choice),
+            task_intercepts=(update_popup, chest_choice),
             task_preserve=(_signin_panel().marker,),
             reselect_home_tab=True,
             select_home_tab_before_task=False,
@@ -539,12 +522,22 @@ class BaiduCheckInNavigator:
             include_screenshot=context.actions.needs_screenshot(targets),
         ) is None:
             return False
-        if context.actions.resolve_many(
+        matched = context.actions.resolve_many(
             targets,
             include_screenshot=context.actions.needs_screenshot(targets),
-        ) is not None:
+        )
+        openers = {target.target_id for stage in check_in.stages
+                   if not stage.commit_action and stage.reopen_for_confirmation
+                   for target in stage.action_targets}
+        if matched is not None and (
+            matched[0].target_id not in openers or matched[1].target.point.y <= .70
+        ):
             return True
-        context.actions.swipe_up()
+        # 右下悬浮宝箱的触摸范围会覆盖靠下的签到按钮；先移动任务行再定位。
+        moved = (context.actions.swipe(SwipeGesture(Point(.50, .60), Point(.50, .42), .70))
+                 if matched is not None else context.actions.swipe_up())
+        if not moved:
+            return False
         context.timing.operation_delay()
         return True
 

@@ -259,7 +259,7 @@ class AppSpecLayoutTest(unittest.TestCase):
     def test_baidu_audio_keeps_first_launch_consent_manual(self):
         spec = baidu_audio_spec()
         self.assertEqual(
-            {"关闭"},
+            {"关闭", r"[×Xx✕✖]", None},
             {locator.query for popup in spec.navigation.launch_intercepts
              for locator in popup.close_target.locators},
         )

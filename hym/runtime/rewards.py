@@ -14,7 +14,7 @@ from hym.apps.specs import (
     WithdrawalSpec,
 )
 from hym.core.events import EventLevel
-from hym.core.models import Observation, SystemKey, WorkflowStatus
+from hym.core.models import Observation, Point, SwipeGesture, SystemKey, WorkflowStatus
 from hym.core.targets import ResolveResult, TargetSpec
 from hym.runtime.ads import AdStateMachine
 from hym.runtime.reward_policy import optional_ad_reason, run_optional_ad
@@ -169,7 +169,7 @@ class CheckInTask:
         return self._run_states(context, spec, checkpoint)
 
     @navigation_operation
-    def _find_check_in_row(self, context, spec):
+    def _find_check_in_row(self, context, spec, *, action_max_y=1.0):
         """按需复用的有限列表查找；只观察状态，不执行签到动作。"""
         popups = self.app_spec.navigation.task_intercepts
         targets = tuple(t for p in popups for t in (p.marker, p.close_target) if t is not None) + (
@@ -182,17 +182,27 @@ class CheckInTask:
             observation = context.actions.observe_for(targets, include_screenshot=True)
             if observation is None or observation.activity.package_name != self.app_spec.identity.package_name:
                 return False
-            if self._match_state(context, spec, spec.stages, observation, committed=False) is not None:
-                return True
+            state = self._match_state(context, spec, spec.stages, observation, committed=False)
+            if state is not None:
+                kind, stage, _, resolved = state
+                if (kind != "action" or stage.commit_action or not stage.reopen_for_confirmation
+                        or resolved.target.point.y <= action_max_y):
+                    return True
             if index == 0 and not context.actions.resolve_in(
                 self.app_spec.navigation.task_marker, observation,
             ).found:
                 return False
-            if index == max_swipes or not context.actions.swipe_up():
+            if index == max_swipes:
+                return False
+            # 已定位的入口只需小幅慢拖，避免惯性把这一行甩出屏幕。
+            scrolled = (context.actions.swipe(SwipeGesture(Point(.50, .60), Point(.50, .42), .70))
+                        if state is not None else context.actions.swipe_up())
+            if not scrolled:
                 return False
             context.emit(
                 "reward.check_in.search.scrolled", "查找签到任务行",
-                "当前屏未见签到状态，滚动任务列表继续查找",
+                ("当前屏未见签到状态，滚动任务列表继续查找" if state is None
+                 else "签到入口靠近遮挡区域，滚动后重新定位"),
                 workflow_id="daily", step_id="每日签到", status="searching",
                 data={"swipes": index + 1, "max_swipes": max_swipes},
             )

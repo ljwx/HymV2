@@ -10,6 +10,7 @@ from hym.runtime.navigation_budget import navigation_operation
 from dataclasses import dataclass, replace
 
 from hym.apps.app_specs.common import TaskPagePopupNavigator, text_target
+from hym.apps.app_specs.baidu_common import chest_choice_popup
 from hym.apps.daily import DailyWorkflowBuilder
 from hym.apps.plugin import ComposedAppPlugin, create_daily_plugin, create_daily_task_set
 from hym.apps.specs import (
@@ -186,13 +187,14 @@ class BaiduAudioCheckInTask(CheckInTask):
     """签到行可能在任务列表下方；只在确认任务页后有限查找。"""
 
     def _run_states(self, context, spec, checkpoint):
-        self._find_check_in_row(context, spec)
+        self._find_check_in_row(context, spec, action_max_y=.70)
         return CheckInTask._run_states(self, context, spec, checkpoint)
 
 
 def baidu_audio_spec() -> AppSpec:
     package_name = "com.baidu.searchbox.tomas"
     profile = ObservationProfile(UiTreeSource.APPLICATION)
+    chest_choice = chest_choice_popup("百度畅听版")
     update_popup = PopupDismissSpec(
         marker=target(
             "百度畅听版版本更新弹窗",
@@ -414,9 +416,9 @@ def baidu_audio_spec() -> AppSpec:
             reselect_home_tab=True,
             select_home_tab_before_task=False,
             # 首次协议留给人工；营销挽留只能点取消，不点领取或同意。
-            launch_intercepts=(update_popup,),
-            home_intercepts=(update_popup, leave_prompt, boost_prompt, challenge_prompt),
-            task_intercepts=(update_popup, leave_prompt, boost_prompt, challenge_prompt),
+            launch_intercepts=(update_popup, chest_choice),
+            home_intercepts=(update_popup, chest_choice, leave_prompt, boost_prompt, challenge_prompt),
+            task_intercepts=(update_popup, chest_choice, leave_prompt, boost_prompt, challenge_prompt),
             task_preserve=(signin_panel,),
             home_page=PageSpec(
                 "baidu_audio.main",
