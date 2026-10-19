@@ -969,6 +969,22 @@ def test_douyin_uses_visible_bottom_reward_label_and_keeps_coordinate_as_last_fa
     assert .95 < fallback.target.point.y < .98
 
 
+def test_douyin_centered_task_title_is_not_cut_off_or_confused_with_feed():
+    context, session, spec = setup(lambda _: (), spec_factory=douyin_spec)
+    title = OcrText('赚钱任务', Rect(.411, .077, .589, .098), 1, 'vision')
+    clipped = replace(title, text='赚')
+    def recognize(frame, region):
+        return (title,) if region == Rect(.25, .03, .80, .14) else (clipped,)
+    context.actions.locator = HybridLocator(context.random, ocr_engine=SimpleNamespace(recognize=recognize))
+    observation = Observation(context.device_id, session.activity, screenshot=ImageFrame(1, 1, b'\0\0\0'))
+    result = context.actions.resolve_in(spec.navigation.task_marker, observation)
+    assert result.found and result.target.strategy_id == '赚钱任务标题OCR'
+    assert session.observations == 0
+    assert not context.actions.resolve_in(
+        spec.navigation.task_marker, replace(observation, screenshot=None, ocr_texts=(clipped,)),
+    ).found
+
+
 def test_douyin_dimmed_feed_label_is_recognized_only_in_header():
     context, session, spec = setup(lambda _: (), spec_factory=douyin_spec)
     current = context.actions.observe(include_ui_tree=True, include_screenshot=False)

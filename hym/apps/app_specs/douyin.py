@@ -150,7 +150,8 @@ def douyin_spec() -> AppSpec:
             "赚钱任务标题OCR",
             "赚钱任务",
             mode="contains",
-            region=Rect(0.0, 0.03, 0.55, 0.14),
+            # 标题居中；左半屏会把“赚钱任务”截断，导致已到任务页仍被返回恢复。
+            region=Rect(0.25, 0.03, 0.80, 0.14),
             confidence=0.25,
         ),
         ocr_locator(
