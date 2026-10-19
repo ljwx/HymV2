@@ -31,6 +31,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=str(ROOT / "config/automation.json"))
     parser.add_argument("--device", required=True)
+    parser.add_argument("--connection", help="本次复验使用的 ADB 地址；保留原设备 ID 和每日记录")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--app", action="append", default=[])
@@ -43,6 +44,8 @@ def main():
         parser.error("验证轮次必须是 1–3")
     settings = load_runtime_settings(args.config)
     device = next(d for d in settings.devices if d.descriptor.device_id == args.device)
+    if args.connection:
+        device = replace(device, descriptor=replace(device.descriptor, connection=args.connection))
     apps = tuple(a for a in device.apps if a.enabled and a.app_id != "wechat"
                  and (not args.app or a.app_id in args.app))
     if not apps:
@@ -81,6 +84,7 @@ def main():
             log = args.output / f"{args.device}-r{round_number}-{app.app_id}.log"
             receipt = {
                 "device": args.device, "round": round_number, "app": app.app_id,
+                "connection": device.descriptor.connection,
                 "scope": args.scope,
                 "steps": args.step or None,
                 "started_at": datetime.now().astimezone().isoformat(),
@@ -96,6 +100,7 @@ def main():
                     "--device", args.device, "--output", str(args.output),
                     "--one", app.app_id, "--run-limit", str(limits[app.app_id]),
                     "--scope", args.scope,
+                    *(("--connection", args.connection) if args.connection else ()),
                     *(argument for step in args.step for argument in ("--step", step)),
                 ], cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT)
             receipt.update(exit_code=result.returncode, duration_seconds=round(time.monotonic() - started, 2),
