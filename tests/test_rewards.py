@@ -87,6 +87,24 @@ def context(actions):
 
 
 class RewardTaskTest(unittest.TestCase):
+    def test_kuaishou_chest_variants_keep_claim_and_countdown_distinct(self):
+        spec = kuaishou_spec().duration_reward
+        locator = HybridLocator(DeterministicRandom())
+        def found(target, text, bounds=Rect(.77, .86, .99, .91)):
+            observation = Observation('device', ActivityInfo('com.kuaishou.nebula'),
+                ocr_texts=(OcrText(text, bounds, .99, 'test'),))
+            return locator.resolve(target, observation).found
+        for text in ('点击领392', '点可领925金币'):
+            with self.subTest(text=text):
+                self.assertTrue(found(spec.reward_target, text))
+                self.assertFalse(found(spec.success_target, text))
+        for text in ('00:11领925', '01:30 392金币'):
+            with self.subTest(text=text):
+                self.assertFalse(found(spec.reward_target, text))
+                self.assertTrue(found(spec.success_target, text))
+        self.assertFalse(found(spec.reward_target, '点击领392', Rect(.1, .3, .4, .4)))
+        self.assertFalse(found(spec.reward_target, '最高392金币'))
+
     def test_unrecognized_balance_page_is_no_progress_and_keeps_no_completion_record(self):
         spec = qutoutiao_spec()
         spec = replace(spec, balance=replace(

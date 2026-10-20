@@ -317,6 +317,19 @@ def kuaishou_spec() -> AppSpec:
         ),
     )
 
+    coin_pool_popup = PopupDismissSpec(
+        marker=target(
+            "快手投币瓜分推广弹窗",
+            text_locator("投币活动标题文本", "瓜分百亿金币", region=Rect(.12, .32, .90, .46)),
+            ocr_locator("投币活动标题OCR", "瓜分百亿金币", mode="exact",
+                        region=Rect(.12, .32, .90, .46), confidence=.45),
+        ),
+        close_target=target(
+            "快手关闭投币瓜分推广",
+            coordinate_locator("投币活动右上角关闭", Point(.904, .205), priority=90),
+        ),
+    )
+
     location_service_popup = PopupDismissSpec(
         marker=target(
             "快手定位服务弹窗",
@@ -390,7 +403,7 @@ def kuaishou_spec() -> AppSpec:
                     metadata={"ui_tree_source": tree_source},
                 ),
             ),
-            launch_intercepts=(location_service_popup, invite_popup, cash_invite_popup),
+            launch_intercepts=(location_service_popup, invite_popup, cash_invite_popup, coin_pool_popup),
             home_intercepts=(
                 PopupDismissSpec(
                     close_target=text_target(
@@ -402,6 +415,7 @@ def kuaishou_spec() -> AppSpec:
                 location_service_popup,
                 invite_popup,
                 cash_invite_popup,
+                coin_pool_popup,
             ),
             home_page=PageSpec(
                 "kuaishou.home",
@@ -569,12 +583,12 @@ def kuaishou_spec() -> AppSpec:
                 "快手任务页右下角宝箱",
                 regex_locator(
                     "右下角宝箱可领取描述",
-                    r"点可领\s*\d+金币",
+                    r"^(?:点可领|点击领)\s*\d+(?:\s*金币)?$",
                     region=Rect(0.70, 0.70, 1.0, 1.0),
                 ),
                 ocr_locator(
                     "右下角宝箱可领取OCR",
-                    r"点可领\s*\d+金币",
+                    r"^(?:点可领|点击领)\s*\d+(?:\s*金币)?$",
                     mode="regex",
                     region=Rect(0.70, 0.70, 1.0, 1.0),
                     confidence=0.45,
@@ -586,12 +600,12 @@ def kuaishou_spec() -> AppSpec:
                 "快手宝箱进入冷却",
                 regex_locator(
                     "右下角宝箱倒计时结构",
-                    r"\d{2}:\d{2}\s*\d+金币",
+                    r"^\d{1,2}[:：]\d{2}\s*(?:领)?\s*\d+(?:\s*金币)?$",
                     region=Rect(0.70, 0.70, 1.0, 1.0),
                 ),
                 ocr_locator(
                     "右下角宝箱倒计时OCR",
-                    r"\d{2}:\d{2}\s*\d+金币",
+                    r"^\d{1,2}[:：]\d{2}\s*(?:领)?\s*\d+(?:\s*金币)?$",
                     mode="regex",
                     region=Rect(0.70, 0.70, 1.0, 1.0),
                     confidence=0.45,
