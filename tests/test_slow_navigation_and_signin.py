@@ -610,6 +610,24 @@ def test_novel_bookstore_footer_alone_does_not_prove_home_page():
     assert context.actions.locator.resolve(spec.navigation.home_marker, observation).target is None
 
 
+def test_baidu_video_tab_with_bottom_bar_can_enter_rewards_without_back_recovery():
+    def nodes(session):
+        if session.taps:
+            return (label('task', '金币收益'),)
+        return (replace(label('bottom', '百度'), bounds=Rect(.02, .94, .2, .99)),
+                replace(label('entry', '任务'), bounds=Rect(.42, .94, .58, .99)))
+    context, session, spec = setup(nodes, spec_factory=baidu_lite_spec)
+    session.activity = ActivityInfo(spec.identity.package_name, 'VideoTabActivity')
+    assert BaiduLiteNavigationController(spec).go_task_page(context)
+    assert session.taps == 1 and session.backs == 0
+
+
+def test_baidu_video_activity_without_bottom_bar_is_not_a_task_source():
+    context, session, spec = setup(lambda _: (label('video', '全屏观看'),), spec_factory=baidu_lite_spec)
+    session.activity = ActivityInfo(spec.identity.package_name, 'VideoTabActivity')
+    assert not context.actions.match_page(spec.navigation.home_page).matched
+
+
 @pytest.mark.parametrize('native_home_visible', [False, True])
 def test_home_navigation_checks_canvas_intercept_even_with_native_only_home_markers(native_home_visible):
     book = UiNode('book', None, resource_id='com.dragon.read:id/gb1', clickable=True,

@@ -291,7 +291,8 @@ def baidu_lite_spec() -> AppSpec:
                 "baidu_lite.main",
                 package_name,
                 (bottom_bar,),
-                activity_patterns=(r"MainActivity$",),
+                # 新版 VideoTabActivity 也保留完整底栏；仍需真实底栏证明入口存在。
+                activity_patterns=(r"(?:Main|VideoTab)Activity$",),
                 observation_profile=profile,
             ),
             task_page=PageSpec(
