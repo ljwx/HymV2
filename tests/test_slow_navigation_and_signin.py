@@ -938,6 +938,20 @@ def test_hema_new_completion_panel_reconciles_pending_signin_without_another_tap
     assert context.daily_action_status('check_in') is DailyActionStatus.CONFIRMED
 
 
+@pytest.mark.parametrize('panel', ['completed', 'pending', 'none'])
+def test_hema_closes_only_confirmed_result_panel_before_other_rewards(panel):
+    nodes = {
+        'completed': (replace(label('done', '明日签到可领'), bounds=Rect(.15, .38, .38, .42)),),
+        'pending': (replace(label('claim', '立即签到 +988金币'), bounds=Rect(.2, .66, .8, .72)),),
+        'none': (replace(label('done', '已签到'), bounds=Rect(.8, .36, .95, .45)),),
+    }
+    context, session, spec = setup(lambda _: nodes[panel], spec_factory=hema_theater_spec)
+    context.mark_daily_action('check_in', DailyActionStatus.CONFIRMED)
+    assert HemaCheckInTask(spec, lambda _: True).run(context).status is WorkflowStatus.ALREADY_DONE
+    assert session.taps == int(panel == 'completed')
+    assert context.daily_action_status('check_in') is DailyActionStatus.CONFIRMED
+
+
 def test_pending_hema_can_reopen_result_panel_without_resubmitting():
     def nodes(session):
         if session.phase == 0:

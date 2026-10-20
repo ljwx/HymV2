@@ -65,6 +65,23 @@ from hym.runtime.workflow import StepOutcome
 class HemaCheckInTask(CheckInTask):
     """结果弹层已消失时，用同日、同一行的签到入账记录只读核实。"""
 
+    def run(self, context):
+        outcome = super().run(context)
+        if context.daily_action_status("check_in") is DailyActionStatus.CONFIRMED:
+            # 先保存完成凭据，再关闭结果面板；未签到面板仍留给签到状态机。
+            popup = _completed_signin_popup()
+            observation = context.actions.wait_until(
+                (popup.marker,),
+                lambda current: current if context.actions.resolve_in(popup.marker, current).found else None,
+                timeout=0,
+            )
+            if observation is not None:
+                navigation = NavigationController(self.app_spec)
+                closed = navigation.dismiss_popup_in(context, (popup,), observation)
+                if closed:
+                    navigation.emit_popup_dismissed(context, closed)
+        return outcome
+
     def _run_states(self, context, spec, checkpoint):
         if checkpoint not in {DailyActionStatus.PENDING_CONFIRMATION, DailyActionStatus.UNCERTAIN}:
             return super()._run_states(context, spec, checkpoint)
@@ -137,6 +154,21 @@ class HemaCheckInTask(CheckInTask):
                 return {"source": "签到任务赠送", "date": today,
                         "amount": amounts[0].text.strip(), "package_name": observation.activity.package_name}
         return None
+
+
+def _completed_signin_popup() -> PopupDismissSpec:
+    return PopupDismissSpec(
+        marker=target(
+            "河马已完成签到结果面板",
+            text_locator("签到完成结果文本", "明日签到可领", region=Rect(.10, .35, .55, .46)),
+            ocr_locator("签到完成结果OCR", "明日签到可领", mode="exact",
+                        region=Rect(.10, .35, .55, .46), confidence=.4),
+        ),
+        close_target=target(
+            "河马关闭已完成签到结果",
+            coordinate_locator("完成签到面板右上关闭", Point(.86, .177)),
+        ),
+    )
 
 
 @dataclass(frozen=True, slots=True)
