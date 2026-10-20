@@ -654,6 +654,8 @@ class NavigationController:
             budget.check()
         context.session.start_app(self.spec.identity)
         context.timing.wait(float(context.option("launch_wait_seconds", 6.0)))
+        if check := getattr(context.session, "check_media_volume", None):
+            check(self.spec.identity, phase="recovery_settled")
 
     @navigation_operation
     def hard_restart_app(self, context: AppContext) -> None:
@@ -665,6 +667,8 @@ class NavigationController:
         context.timing.operation_delay()
         context.session.start_app(self.spec.identity)
         context.timing.wait(float(context.option("launch_wait_seconds", 6.0)))
+        if check := getattr(context.session, "check_media_volume", None):
+            check(self.spec.identity, phase="recovery_settled")
 
     @staticmethod
     def tap_first_in(

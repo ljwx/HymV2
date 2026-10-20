@@ -1,5 +1,6 @@
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 
 from hym.core.config import RetrySettings
 from hym.core.events import InMemoryEventSink
@@ -9,6 +10,33 @@ from hym.testing import FakeClock, FakeDeviceFactory
 
 
 class DeviceSessionTest(unittest.TestCase):
+    def test_launch_popup_completion_rechecks_volume_after_delayed_app_initialization(self):
+        from hym.apps.catalog import kuaishou_spec
+        from hym.apps.daily import DailyTaskSet, DailyWorkflowBuilder
+        factory = FakeDeviceFactory()
+        events = InMemoryEventSink()
+        session = DeviceSession(DeviceDescriptor('device-1', metadata={'media_volume_max_percent': 25}),
+                                factory, events, FakeClock(), RetrySettings())
+        self.assertTrue(session.connect())
+        spec = kuaishou_spec()
+        self.assertTrue(session.start_app(spec.identity).succeeded)
+        order = []
+        def ready(context):
+            order.append('app_initialized')
+            return 0
+        builder = DailyWorkflowBuilder(spec, SimpleNamespace(dismiss_launch=ready), DailyTaskSet())
+        original = session.device.set_media_volume
+        def check(percent, **kwargs):
+            order.append('volume_checked')
+            return original(percent, **kwargs)
+        with patch.object(session.device, 'set_media_volume', side_effect=check):
+            result = builder._dismiss_launch(SimpleNamespace(session=session))
+        self.assertTrue(result.status.value == 'success')
+        checks = [event for event in events.events if event.event_type == 'device.volume.checked']
+        self.assertEqual(['launch_requested', 'launch_settled'], [event.data['phase'] for event in checks])
+        self.assertEqual(['app_initialized', 'volume_checked'], order)
+        self.assertEqual({'percent': 25, 'only_if_above': True}, factory.created[0].operations[-1].arguments)
+
     def test_each_successful_launch_limits_volume_without_raising_it(self):
         factory = FakeDeviceFactory()
         events = InMemoryEventSink()

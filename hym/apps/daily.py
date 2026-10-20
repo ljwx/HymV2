@@ -182,4 +182,8 @@ class DailyWorkflowBuilder:
 
     def _dismiss_launch(self, context: AppContext) -> StepOutcome:
         closed = self.navigation.dismiss_launch(context)
+        if check := getattr(context.session, "check_media_volume", None):
+            result = check(self.spec.identity, phase="launch_settled")
+            if not result.succeeded:
+                return StepOutcome.failure(f"启动完成后音量检查失败: {result.message}")
         return StepOutcome.success("启动弹窗处理完成", closed_count=closed)
