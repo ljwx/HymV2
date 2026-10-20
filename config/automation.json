@@ -57,7 +57,7 @@
   },
   "reporting": {
     "enabled": true,
-    "server_url": "http://192.168.31.45:8080",
+    "server_url": "http://192.168.31.47:8080",
     "ingest_key_env": "JDCR_AUTOMATION_INGEST_KEY",
     "ingest_key_file": "~/.config/hymv2/automation-ingest-key",
     "level": "info",
