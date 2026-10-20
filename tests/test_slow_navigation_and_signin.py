@@ -1420,11 +1420,12 @@ def test_baidu_lite_hidden_native_footer_cannot_skip_fullscreen_source_recovery(
         return replace(result, observation=replace(result.observation, ocr_texts=(text,)))
     navigation = BaiduLiteNavigationController(spec)
     with patch.object(session, 'observe', side_effect=observe), \
-            patch.object(NavigationController, 'go_home', return_value=True), \
+            patch.object(NavigationController, 'go_home', return_value=True) as native_home, \
             patch.object(NavigationController, 'hard_restart_app') as restart:
         assert navigation.go_home(context, select_tab=False)
     assert session.backs == 1 and session.taps == 0
     assert restart.call_count == int(stuck)
+    assert native_home.call_count == int(stuck)  # 已取得可见底栏时不再读一次慢树。
 
 
 @pytest.mark.parametrize('receipt', [True, False])

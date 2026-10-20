@@ -141,12 +141,12 @@ def baidu_lite_spec() -> AppSpec:
     )
     task_entry = target(
         "百度极速版任务入口",
-        text_locator("任务底栏文本", "任务", region=Rect(0.40, 0.94, 0.60, 1.0)),
         ocr_locator(
             "任务底栏OCR", "任务", mode="exact",
             region=Rect(0.40, 0.94, 0.60, 1.0), confidence=0.45,
         ),
-        replace(desc_locator("金币挂件描述", "金币", priority=90), region=Rect(0.40, 0.90, 0.60, 1.0)),
+        # 沉浸播放器的原生树含隐藏底栏；视觉确认来源页后直接操作当前底栏，
+        # 避免再次等待树读取，期间底栏会自动隐藏。
         # 新版底栏为“任务”，旧版金币入口仍保留最后兜底。
         coordinate_locator("底栏中央金币入口坐标", Point(0.50, 0.98)),
         required=True,
@@ -721,6 +721,10 @@ class BaiduLiteNavigationController(NavigationController):
             ))
             video = self.spec.video
             visual = context.actions.with_screenshot(current)
+            if (visual is not None and context.actions.resolve_in(visible_footer, visual).found
+                    and not any(p.marker is not None and context.actions.resolve_in(p.marker, visual).found
+                                for p in self.spec.navigation.home_intercepts)):
+                return True
             fullscreen = bool(
                 visual is not None and video is not None
                 and context.actions.resolve_in(video.feed_marker, visual).found
@@ -730,7 +734,10 @@ class BaiduLiteNavigationController(NavigationController):
                 if not context.actions.press(SystemKey.BACK):
                     return False
                 restored = context.actions.wait_for_any((visible_footer,), timeout=3)
-                if restored is None:
+                if restored is not None:
+                    # 复用刚确认的可见底栏；再读一次慢树会错过自动隐藏前的点击窗口。
+                    return True
+                else:
                     progress = context.step_progress("baidu_lite.player_restore")
                     if progress.get("restarted"):
                         return False
