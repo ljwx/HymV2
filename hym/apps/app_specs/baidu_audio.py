@@ -123,6 +123,8 @@ class BaiduAudioTaskPageNavigator:
     @navigation_operation
     def __call__(self, context: AppContext) -> bool:
         self._restore_player_source(context)
+        # 下翻后的任务页先恢复顶部，防止底栏兜底坐标误点任务活动。
+        self._restore_rewards_header(context)
         if not self.base(context):
             return False
         self._restore_rewards_header(context)
@@ -770,6 +772,20 @@ def create_plugin() -> ComposedAppPlugin:
             ),
         ),
     )
+    coin_pool_offer = PopupDismissSpec(
+        marker=target(
+            "百度畅听版首次投币赠送弹层",
+            text_locator("首次投币赠送标题文本", "首次投币 免费送您", region=Rect(.15, .19, .82, .25)),
+            ocr_locator("首次投币赠送标题OCR", r"首次投币\s*免费送您", mode="regex",
+                        region=Rect(.15, .19, .82, .25), confidence=.4),
+        ),
+        close_target=target(
+            "百度畅听版关闭首次投币赠送",
+            ocr_locator("首次投币赠送关闭OCR", r"[×Xx✕✖]", mode="regex",
+                        region=Rect(.81, .19, .92, .25), confidence=.3),
+            coordinate_locator("首次投币赠送关闭坐标", Point(.87, .22)),
+        ),
+    )
     coin_pool = PopupDismissSpec(
         marker=target(
             "百度畅听版瓜分金币弹窗",
@@ -838,6 +854,7 @@ def create_plugin() -> ComposedAppPlugin:
             navigation,
             (
                 notification,
+                coin_pool_offer,
                 coin_pool,
                 treasure_choice,
                 coin_reward,

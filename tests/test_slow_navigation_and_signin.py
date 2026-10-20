@@ -1391,6 +1391,21 @@ def test_baidu_audio_video_rewards_are_not_signin_evidence():
     assert all(not context.actions.resolve_in(t, observation).found for t in spec.check_in.success_targets)
 
 
+def test_audio_coin_pool_offer_is_closed_without_submitting_investment():
+    from hym.apps.app_specs.baidu_audio import create_plugin
+    context, session, spec = setup(lambda _: (), spec_factory=baidu_audio_spec)
+    popups = create_plugin().workflow.tasks.check_in.__self__.go_task_page.base.popups
+    observation = Observation(context.device_id, session.activity, ocr_texts=(
+        OcrText('首次投币 免费送您', Rect(.20, .205, .79, .234), .5, 'vision'),
+        OcrText('瓜分百亿金币', Rect(.21, .11, .81, .16), 1, 'vision'),
+        OcrText('立即投币', Rect(.36, .58, .64, .64), 1, 'vision'),
+    ))
+    close = NavigationController.find_popup_close_in(context, popups, observation)
+    assert close is not None and close.target_id == '百度畅听版关闭首次投币赠送'
+    assert close.point.x > .8 and close.point.y < .26
+    assert session.taps == session.backs == 0
+
+
 @pytest.mark.parametrize('stuck', [True, False])
 def test_audio_player_source_returns_first_and_restarts_only_if_still_stuck(stuck):
     def nodes(current):

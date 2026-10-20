@@ -110,8 +110,12 @@ def _chest_receipt_popup():
         ),
         close_target=target(
             "快手关闭宝箱已到账结果",
+            layout_locator("宝箱结果关闭结构", IMAGE, position=(.917, .195),
+                           size=(.071, .031), position_tolerance=.025, size_tolerance=.6),
             ocr_locator("宝箱结果关闭OCR", r"[×Xx✕✖]", mode="regex",
                         region=Rect(.85, .15, .97, .25), confidence=.3),
+            # 两台画布关闭圆钮的共同可点击区域；仅在到账标题已确认后使用。
+            coordinate_locator("宝箱结果关闭坐标", Point(.917, .195)),
         ),
     )
 
