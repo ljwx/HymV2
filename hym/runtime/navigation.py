@@ -179,14 +179,15 @@ class NavigationController:
             )
             observation = page_result.observation
             if observation is None:
-                current = context.actions.observe(
+                # 树不可用时直接补已声明目标所需的画面，仍走相同页面和弹窗判断。
+                observation = context.actions.observe(
                     include_ui_tree=False,
-                    include_screenshot=False,
+                    include_screenshot=context.actions.needs_screenshot(home_targets),
                 )
-                if current is not None and self.dismiss_optional_permission(context, current):
-                    self.emit_popup_dismissed(context, _OPTIONAL_PERMISSION_DENY.target_id)
-                    context.timing.operation_delay()
-                    continue
+                if observation is not None:
+                    page_result = context.actions.match_page(
+                        home_page, observation=observation, visual_fallback=False,
+                    )
             if observation is not None:
                 permission_id = self.dismiss_optional_permission(context, observation)
                 if permission_id is not None:
@@ -278,6 +279,7 @@ class NavigationController:
 
             if (
                 not page_result.matched and observation is not None
+                and observation.screenshot is None
                 and context.actions.needs_screenshot(home_page.markers)
             ):
                 # 原生树降级时仍须识别首页；只补截图，不再重复读取失败的树。

@@ -189,6 +189,16 @@ class ActionController:
             ui_tree_source=profile.ui_tree_source,
             screenshot_max_size=profile.screenshot_max_size,
         )
+        if current is None and visual_fallback and self.needs_screenshot(
+            (*page.markers, *page.forbidden_markers)
+        ):
+            # 树读取失败也允许已声明的视觉信号降级，不能把“没有树”当成“没有页面”。
+            current = self.observe(
+                include_ui_tree=False,
+                include_screenshot=True,
+                ui_tree_source=profile.ui_tree_source,
+                screenshot_max_size=profile.screenshot_max_size,
+            )
         if current is None:
             return PageMatchResult(
                 page.page_id,

@@ -14,7 +14,7 @@ from hym.apps.app_specs.fanqie_audio import FanqieAudioPlayback, fanqie_audio_sp
 from hym.apps.app_specs.qutoutiao import QutoutiaoTaskPageNavigator
 from hym.apps.app_specs.ximalaya import XimalayaPlayback
 from hym.apps.catalog import douyin_spec, kuaishou_spec, qutoutiao_spec, ximalaya_spec
-from hym.core.models import ActivityInfo, Observation, Point, Rect, SystemKey, UiNode, UiTreeSource, WorkflowStatus
+from hym.core.models import ActivityInfo, ImageFrame, Observation, Point, Rect, SystemKey, UiNode, UiTreeSource, WorkflowStatus
 from hym.core.pages import PageMatchResult, PageMatchStatus
 from hym.core.targets import LocatorKind, ResolveResult, ResolveStatus, ResolvedTarget
 from hym.runtime.interruption import InterruptionKind, InterruptionRequest, WorkflowYield
@@ -366,6 +366,34 @@ class NavigationEfficiencyTest(unittest.TestCase):
 
         self.assertEqual([popup.close_target.target_id], actions.tapped)
         self.assertEqual(2, actions.observation_count)
+        self.assertEqual([], actions.pressed)
+
+    def test_failed_home_tree_uses_one_visual_observation_before_any_back_press(self):
+        spec = douyin_spec()
+        marker = spec.navigation.home_page.markers[0]
+
+        class FailedHomeTreeActions(StubActions):
+            def match_page(self, page, *, observation=None, **kwargs):
+                if observation is None:
+                    return PageMatchResult(page.page_id, PageMatchStatus.OBSERVATION_FAILED)
+                return super().match_page(page, observation=observation, **kwargs)
+
+            def observe(self, **kwargs):
+                self.requests.append(kwargs)
+                observation = super().observe(**kwargs)
+                return replace(observation, screenshot=ImageFrame(1, 1, b"\x00\x00\x00"))
+
+        actions = FailedHomeTreeActions(
+            [{item.target_id for item in spec.navigation.home_page.markers}],
+            packages=[spec.identity.package_name], activities=["SplashActivity"],
+            visual_match=marker.target_id,
+        )
+        actions.requests = []
+
+        self.assertTrue(NavigationController(spec).go_home(_context(actions)))
+        self.assertEqual(1, actions.observation_count)
+        self.assertTrue(actions.requests[0]["include_screenshot"])
+        self.assertFalse(actions.requests[0]["include_ui_tree"])
         self.assertEqual([], actions.pressed)
 
     def test_douyin_detail_viewpager_without_bottom_bar_recovers_before_task_navigation(self):

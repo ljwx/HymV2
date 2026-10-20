@@ -198,6 +198,28 @@ class PageMatcherTest(unittest.TestCase):
                 self.assertEqual(not changed, result.matched)
                 self.assertEqual([True, False], [r.include_ui_tree for r in session.requests])
 
+    def test_failed_tree_can_fall_back_to_declared_visual_page_signal(self):
+        class FailedTreeSession(StubSession):
+            def observe(self, request):
+                if not request.include_screenshot:
+                    self.requests.append(request)
+                    return ObservationResult(ActionStatus.FAILED, message="树读取失败")
+                return super().observe(request)
+
+        for fallback, package in ((True, "com.example"), (False, "com.example"), (True, "com.other")):
+            with self.subTest(fallback=fallback, package=package):
+                session = FailedTreeSession(package=package)
+                _, actions = create_actions(session, ocr=StubOcr())
+                marker = TargetSpec("OCR页面", (LocatorSpec("OCR", LocatorKind.OCR_TEXT, "目标页"),))
+                result = actions.match_page(
+                    PageSpec("example.ocr", "com.example", (marker,)), visual_fallback=fallback,
+                )
+                self.assertEqual(fallback and package == "com.example", result.matched)
+                self.assertEqual([False, True] if fallback else [False],
+                                 [r.include_screenshot for r in session.requests])
+                if fallback:
+                    self.assertFalse(session.requests[-1].include_ui_tree)
+
 
 class WaitingActions:
     wait_until = ActionController.wait_until
