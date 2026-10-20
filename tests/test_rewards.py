@@ -87,6 +87,18 @@ def context(actions):
 
 
 class RewardTaskTest(unittest.TestCase):
+    def test_hema_chest_cancels_auto_ad_without_paying_its_two_second_countdown(self):
+        from hym.apps.app_specs.hema_theater import hema_theater_spec
+        chest = hema_theater_spec().duration_reward
+        self.assertEqual(0, chest.result_wait_seconds)
+        observation = Observation('device', ActivityInfo('com.dz.hmjc'), ocr_texts=(
+            OcrText('取消', Rect(.60, .74, .67, .78), .9, 'test'),
+            OcrText('X', Rect(.848, .129, .875, .144), .3, 'test'),
+        ))
+        result = HybridLocator(DeterministicRandom()).resolve(chest.close_target, observation)
+        self.assertTrue(result.found)
+        self.assertLess(result.target.point.x, .7)
+
     def test_kuaishou_pending_claims_new_earnings_only_after_previous_receipt(self):
         from hym.apps.app_specs.kuaishou import KuaishouPendingWatchRewardTask
         from unittest.mock import Mock

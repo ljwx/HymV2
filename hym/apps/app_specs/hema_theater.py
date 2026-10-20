@@ -646,6 +646,7 @@ def hema_theater_spec() -> AppSpec:
             ),
             success_target=target(
                 "河马剧场宝箱到账",
+                text_locator("开宝箱奖励文本", "恭喜获得开宝箱奖励", contains=True),
                 ocr_locator("开宝箱奖励OCR", "开宝箱奖励", confidence=0.45),
                 ocr_locator("宝箱恭喜获得OCR", "恭喜获得开宝箱奖励", confidence=0.45),
             ),
@@ -661,9 +662,15 @@ def hema_theater_spec() -> AppSpec:
             ),
             close_target=target(
                 "河马剧场宝箱弹层关闭",
+                text_locator("取消自动续看文本", "取消", region=Rect(.54, .70, .76, .82)),
+                ocr_locator("取消自动续看OCR", "取消", mode="exact",
+                            region=Rect(.54, .70, .76, .82), confidence=.4, priority=79),
+                ocr_locator("宝箱结果右上角关闭OCR", r"[×Xx✕✖]", mode="regex",
+                            region=Rect(.78, .08, .95, .24), confidence=.3),
                 coordinate_locator("宝箱弹层关闭坐标", Point(0.86, 0.18)),
             ),
-            result_wait_seconds=2.0,
+            # 新面板 2 秒后自动续看广告，立即读取回执并取消，不能先固定等 2 秒。
+            result_wait_seconds=0,
         ),
         content=VideoContentSpec(
             item_identity_targets=(target(
