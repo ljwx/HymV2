@@ -628,6 +628,17 @@ def test_baidu_video_activity_without_bottom_bar_is_not_a_task_source():
     assert not context.actions.match_page(spec.navigation.home_page).matched
 
 
+def test_baidu_audio_helper_campaign_is_closed_before_accepting_background_tasks():
+    def nodes(session):
+        page = (label('task', '金币收益'),)
+        return page if session.taps else (*page,
+            replace(label('helper', '添加赚钱助手 提醒您每日赚金币'), bounds=Rect(.15, .47, .9, .51)))
+    context, session, spec = setup(nodes, spec_factory=baidu_audio_spec)
+    assert NavigationController(spec).go_task_page(context)
+    assert session.taps == 1 and session.backs == 0
+    assert context.daily_action_status('check_in') is DailyActionStatus.NOT_STARTED
+
+
 @pytest.mark.parametrize('native_home_visible', [False, True])
 def test_home_navigation_checks_canvas_intercept_even_with_native_only_home_markers(native_home_visible):
     book = UiNode('book', None, resource_id='com.dragon.read:id/gb1', clickable=True,

@@ -253,6 +253,19 @@ def baidu_audio_spec() -> AppSpec:
             coordinate_locator("畅听打卡挑战关闭坐标", Point(0.89, 0.135)),
         ),
     )
+    helper_prompt = PopupDismissSpec(
+        marker=target(
+            "百度畅听版添加赚钱助手弹窗",
+            text_locator("赚钱助手标题文本", "添加赚钱助手", contains=True,
+                         region=Rect(.10, .45, .95, .53)),
+            ocr_locator("赚钱助手标题OCR", "添加赚钱助手",
+                        region=Rect(.10, .45, .95, .53), confidence=.4),
+        ),
+        close_target=target(
+            "百度畅听版关闭赚钱助手推广",
+            coordinate_locator("赚钱助手面板右上关闭", Point(.924, .408)),
+        ),
+    )
     bottom_bar = target(
         "百度畅听版主页面底栏",
         text_locator("畅听百度底栏文本", "百度", region=Rect(0.0, 0.90, 0.20, 1.0)),
@@ -416,9 +429,9 @@ def baidu_audio_spec() -> AppSpec:
             reselect_home_tab=True,
             select_home_tab_before_task=False,
             # 首次协议留给人工；营销挽留只能点取消，不点领取或同意。
-            launch_intercepts=(update_popup, chest_choice),
-            home_intercepts=(update_popup, chest_choice, leave_prompt, boost_prompt, challenge_prompt),
-            task_intercepts=(update_popup, chest_choice, leave_prompt, boost_prompt, challenge_prompt),
+            launch_intercepts=(update_popup, chest_choice, helper_prompt),
+            home_intercepts=(update_popup, chest_choice, leave_prompt, boost_prompt, challenge_prompt, helper_prompt),
+            task_intercepts=(update_popup, chest_choice, leave_prompt, boost_prompt, challenge_prompt, helper_prompt),
             task_preserve=(signin_panel,),
             home_page=PageSpec(
                 "baidu_audio.main",
