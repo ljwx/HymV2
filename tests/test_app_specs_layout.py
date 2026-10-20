@@ -1058,6 +1058,7 @@ class AppSpecLayoutTest(unittest.TestCase):
 
     def test_fanqie_unknown_chest_popup_is_closed_and_skipped(self):
         actions = SimpleNamespace(
+            exists=MagicMock(return_value=False),
             tap_target=MagicMock(side_effect=(True, False)),
             resolve_many=MagicMock(return_value=None),
             press=MagicMock(return_value=True),
@@ -1666,6 +1667,7 @@ class AppSpecLayoutTest(unittest.TestCase):
 
     def test_fanqie_novel_chest_closes_jump_game_promotion(self):
         actions = SimpleNamespace(
+            exists=MagicMock(return_value=False),
             tap_target=MagicMock(side_effect=(True, False, True)),
             resolve_many=MagicMock(side_effect=(None, (object(), object()))),
         )
@@ -1688,6 +1690,7 @@ class AppSpecLayoutTest(unittest.TestCase):
 
     def test_fanqie_novel_chest_uses_verified_coordinate_fallback(self):
         actions = SimpleNamespace(
+            exists=MagicMock(return_value=False),
             tap_target=MagicMock(side_effect=(True, False, True, True)),
             resolve_many=MagicMock(
                 side_effect=(
@@ -1728,6 +1731,7 @@ class AppSpecLayoutTest(unittest.TestCase):
 
     def test_fanqie_novel_chest_accepts_direct_watch_video_copy(self):
         actions = SimpleNamespace(
+            exists=MagicMock(return_value=False),
             tap_target=MagicMock(side_effect=(True, True, True)),
             resolve_many=MagicMock(side_effect=((object(), object()), (object(), object()))),
         )
@@ -1755,6 +1759,7 @@ class AppSpecLayoutTest(unittest.TestCase):
 
     def test_fanqie_novel_chest_does_not_report_reward_without_confirmation(self):
         actions = SimpleNamespace(
+            exists=MagicMock(return_value=False),
             tap_target=MagicMock(side_effect=(True, True)),
             resolve_many=MagicMock(side_effect=(None, None)),
         )

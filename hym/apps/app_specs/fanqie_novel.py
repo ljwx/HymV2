@@ -11,13 +11,14 @@
 页面与状态标记：
 - 首页底栏“书城”，书籍卡片 ID 为 gb1；阅读页优先识别 ReaderActivity，再用文字兜底。
 - 任务入口为底栏“赚钱”，任务页包含“福利中心/签到领金币”。
-- 签到弹窗的“看视频签到”按钮可能由画布渲染，需用 OCR 识别；任务页宝箱优先领取视频高奖励。
+- 签到弹窗的“看视频签到”按钮可能由画布渲染，需用 OCR 识别；宝箱和已完成阅读奖励优先免费领取。
 - 广告只匹配“看视频赚金币”；通用“立即领取”可能是新人礼，不能当广告入口。
 - 同一状态出现新 ID 或文案时，在原 target 内追加 locator，不要改 target_id。
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from hym.runtime.navigation_budget import navigation_operation
 
 from dataclasses import dataclass, replace
@@ -72,6 +73,24 @@ def _audio_reader_marker() -> TargetSpec:
     )
 
 
+def _reading_reward_panel() -> TargetSpec:
+    return target(
+        "番茄小说阅读奖励选择面板",
+        text_locator("阅读奖励选择标题文本", "恭喜你获得阅读奖励"),
+        ocr_locator("阅读奖励选择标题OCR", "恭喜你获得阅读奖励", mode="exact",
+                    region=Rect(.20, .26, .82, .34), confidence=.4),
+    )
+
+
+def _chest_choice_panel() -> TargetSpec:
+    return target(
+        "番茄小说宝箱基础奖励选择面板",
+        text_locator("宝箱基础选择标题文本", "请选择宝箱奖励"),
+        ocr_locator("宝箱基础选择标题OCR", "请选择宝箱奖励", mode="exact",
+                    region=Rect(.15, .20, .85, .40), confidence=.35),
+    )
+
+
 def _jump_game_popup() -> PopupDismissSpec:
     return PopupDismissSpec(
         marker=target(
@@ -120,8 +139,8 @@ def fanqie_novel_spec() -> AppSpec:
     meal_promotion = PopupDismissSpec(
         marker=target(
             "番茄小说限时加餐活动弹窗",
-            regex_locator("限时加餐标题文本", r"吃饭还能赚金币|限时加餐\s*\d+\s*金币"),
-            ocr_locator("限时加餐标题OCR", r"吃饭还能赚金币|限时加餐\s*\d+\s*金币",
+            regex_locator("限时加餐标题文本", r"吃饭还能赚金币|限时加餐\s*\d+\s*金币|午休一下金币拿下"),
+            ocr_locator("限时加餐标题OCR", r"吃饭还能赚金币|限时加餐\s*\d+\s*金币|午休一下金币拿下",
                         mode="regex", region=Rect(.10, .15, .90, .32), confidence=.4),
         ),
         close_target=target(
@@ -293,7 +312,7 @@ def fanqie_novel_spec() -> AppSpec:
             launch_intercepts=(meal_promotion,),
             home_intercepts=(sign_in_panel, meal_promotion),
             task_intercepts=(_jump_game_popup(), meal_promotion),
-            task_preserve=(sign_in_panel.marker,),
+            task_preserve=(sign_in_panel.marker, _reading_reward_panel(), _chest_choice_panel()),
             reselect_home_tab=False,
             home_page=PageSpec(
                 "fanqie_novel.home",
@@ -545,9 +564,73 @@ class FanqieNovelContentTask:
 class FanqieNovelCheckInTask(CheckInTask):
     """复用公共等待和弹窗处理，广告阶段结束后独立核对签到结果。"""
 
+
+@dataclass(frozen=True, slots=True)
+class FanqieNovelReadingRewardTask:
+    """只领取读书挑战中已成熟的基础奖励，广告加码由独立预算处理。"""
+
+    go_task_page: Callable[[AppContext], bool]
+
+    def run(self, context: AppContext) -> StepOutcome:
+        progress = context.step_progress("fanqie_novel.reading_reward")
+        if progress.get("submitted"):
+            return StepOutcome.skipped("本轮已提交阅读奖励，等待后续页面核对")
+        if not self.go_task_page(context):
+            return StepOutcome.failure("领取阅读奖励时无法进入任务页")
+        panel = _reading_reward_panel()
+        title = text_target("番茄小说读书挑战标题", "读书挑战赛")
+        claim = target(
+            "番茄小说已成熟阅读奖励",
+            text_locator("阅读挑战立即领取文本", "立即领取", region=Rect(.72, .55, .94, .66)),
+            ocr_locator("阅读挑战立即领取OCR", "立即领取", mode="exact",
+                        region=Rect(.72, .55, .94, .66), confidence=.4),
+        )
+        observation = context.actions.observe_for((panel, title, claim), include_screenshot=True)
+        if observation is None:
+            return StepOutcome.failure("没有取得阅读奖励页面")
+        if not context.actions.resolve_in(panel, observation).found:
+            button = context.actions.resolve_in(claim, observation)
+            if not context.actions.resolve_in(title, observation).found or not button.found:
+                return StepOutcome.skipped("读书挑战当前没有成熟奖励")
+            if not context.actions.tap_resolved(button.target):
+                return StepOutcome.failure("无法打开阅读奖励")
+            if not context.actions.exists(panel, timeout=8):
+                return StepOutcome.failure("阅读奖励选择面板尚未出现")
+        direct = target(
+            "番茄小说阅读奖励直接领取",
+            regex_locator("阅读奖励直接领取文本", r"^直接领取\s*\d+\s*金币$",
+                          region=Rect(.22, .58, .80, .68)),
+            ocr_locator("阅读奖励直接领取OCR", r"^直接领取\s*\d+\s*金币$", mode="regex",
+                        region=Rect(.22, .58, .80, .68), confidence=.4),
+        )
+        if not context.actions.tap_target(direct, timeout=2):
+            return StepOutcome.skipped("阅读奖励没有无广告的直接领取选项")
+        progress["submitted"] = True
+        next_task = target(
+            "番茄小说阅读奖励后续任务",
+            text_locator("阅读挑战去阅读文本", "去阅读", region=Rect(.72, .55, .94, .66)),
+            ocr_locator("阅读挑战去阅读OCR", "去阅读", mode="exact",
+                        region=Rect(.72, .55, .94, .66), confidence=.4),
+        )
+        confirmed = context.actions.wait_until(
+            (panel, title, next_task),
+            lambda current: current if (
+                not context.actions.resolve_in(panel, current).found
+                and context.actions.resolve_in(title, current).found
+                and context.actions.resolve_in(next_task, current).found
+            ) else None,
+            timeout=12,
+        )
+        if confirmed is None:
+            return StepOutcome.unconfirmed("已提交阅读基础奖励，任务状态尚未刷新")
+        context.record_reward("fanqie_reading_reward", "阅读基础奖励已领取，挑战进入下一任务",
+                              workflow_id="daily", step_id="领取阅读奖励")
+        return StepOutcome.success("阅读基础奖励领取完成")
+
+
 @dataclass(frozen=True, slots=True)
 class FanqieNovelChestRewardTask:
-    """领取任务页宝箱，二选一时优先选择视频高奖励。"""
+    """优先领取免费宝箱；没有基础档时才使用独立广告预算。"""
 
     spec: AppSpec
     go_task_page: TaskPagePopupNavigator
@@ -566,9 +649,13 @@ class FanqieNovelChestRewardTask:
                 confidence=0.35,
             ),
         )
-        if not context.actions.tap_target(chest, timeout=1.5):
+        if (not context.actions.exists(_chest_choice_panel(), timeout=0)
+                and not context.actions.tap_target(chest, timeout=1.5)):
             return StepOutcome.skipped("当前没有可领取的任务页宝箱")
         context.timing.operation_delay()
+        direct_result = self._claim_direct(context)
+        if direct_result is not None:
+            return direct_result
         high_reward = target(
             "番茄小说宝箱视频高奖励",
             regex_locator(
@@ -718,6 +805,40 @@ class FanqieNovelChestRewardTask:
             "任务页宝箱高奖励未能确认到账",
             {"ad_status": result.status.value, "ad_message": result.message},
         )
+
+    def _claim_direct(self, context: AppContext) -> StepOutcome | None:
+        if not context.actions.exists(_chest_choice_panel(), timeout=4):
+            return None
+        progress = context.step_progress("fanqie_novel.chest_direct")
+        if progress.get("submitted"):
+            return StepOutcome.unconfirmed("本轮已提交宝箱基础奖励，不重复点击")
+        direct = target(
+            "番茄小说宝箱无广告基础奖励",
+            regex_locator("宝箱基础金币文本", r"^选\s*\d+\s*金币$", region=Rect(.10, .45, .49, .68)),
+            ocr_locator("宝箱基础金币OCR", r"^选\s*\d+\s*金币$", mode="regex",
+                        region=Rect(.10, .45, .49, .68), confidence=.3),
+        )
+        if not context.actions.tap_target(direct, timeout=2):
+            return None
+        progress["submitted"] = True
+        receipt = text_target("番茄小说基础宝箱到账", "恭喜获得开宝箱奖励", contains=True)
+        cooldown = target(
+            "番茄小说基础宝箱冷却",
+            ocr_locator("基础宝箱冷却OCR", r"\d{1,2}:\d{2}\s*后(?:开|开启)", mode="regex",
+                        region=Rect(.68, .72, .98, .96), confidence=.35),
+        )
+        result = context.actions.wait_for_any((receipt, cooldown), timeout=12)
+        if result is None:
+            return StepOutcome.unconfirmed("已领取宝箱基础奖励，到账状态尚未确认")
+        progress.pop("submitted", None)
+        context.record_reward("fanqie_novel_chest", "番茄小说宝箱基础奖励已确认",
+                              workflow_id="daily", step_id="领取任务页宝箱",
+                              evidence_target_id=result[0].target_id)
+        if result[0].target_id == receipt.target_id:
+            context.actions.tap_target(target(
+                "番茄小说关闭基础宝箱到账", coordinate_locator("基础宝箱到账关闭坐标", Point(.5, .72)),
+            ), timeout=0)
+        return StepOutcome.success("任务页宝箱基础奖励领取完成")
 
 
 @dataclass(frozen=True, slots=True)
@@ -931,6 +1052,11 @@ def create_plugin() -> ComposedAppPlugin:
 
     def extra_steps(context: AppContext):
         return (
+            StepDefinition(
+                "领取阅读奖励", "领取已完成阅读挑战的基础金币",
+                FanqieNovelReadingRewardTask(task_page).run,
+                recovery=navigation.recover_home, task_scope=TaskScope.FULL_ONLY,
+            ),
             StepDefinition(
                 "领取任务页宝箱",
                 "领取任务页宝箱",

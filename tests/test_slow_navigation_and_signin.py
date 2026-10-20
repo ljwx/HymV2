@@ -1427,6 +1427,59 @@ def test_baidu_lite_hidden_native_footer_cannot_skip_fullscreen_source_recovery(
     assert restart.call_count == int(stuck)
 
 
+@pytest.mark.parametrize('receipt', [True, False])
+def test_fanqie_reading_reward_claims_free_option_and_never_repeats_pending_submit(receipt):
+    from hym.apps.app_specs.fanqie_novel import FanqieNovelReadingRewardTask
+    def nodes(session):
+        if session.taps == 0:
+            return (label('challenge', '读书挑战赛'),
+                    replace(label('claim', '立即领取'), bounds=Rect(.76, .60, .88, .62)))
+        if session.taps == 1 or not receipt:
+            return (label('reward', '恭喜你获得阅读奖励'),
+                    replace(label('free', '直接领取297金币'), bounds=Rect(.34, .62, .65, .64)),
+                    replace(label('ad', '看视频领706金币'), bounds=Rect(.3, .56, .7, .58)))
+        return (label('challenge', '读书挑战赛'),
+                replace(label('next', '去阅读'), bounds=Rect(.76, .60, .88, .62)))
+    context, session, spec = setup(nodes, spec_factory=fanqie_novel_spec)
+    task = FanqieNovelReadingRewardTask(lambda _: True)
+    with patch.object(AdStateMachine, 'run', side_effect=AssertionError('基础奖励不得观看广告')):
+        result = task.run(context)
+        assert result.status is (WorkflowStatus.SUCCESS if receipt else WorkflowStatus.NO_PROGRESS)
+        assert task.run(context).status is WorkflowStatus.SKIPPED
+    assert session.taps == 2
+    assert len([e for e in context.events.events if e.event_type == 'reward.claim.confirmed']) == int(receipt)
+
+
+def test_fanqie_reading_reward_ignores_other_immediate_claim_without_challenge_title():
+    from hym.apps.app_specs.fanqie_novel import FanqieNovelReadingRewardTask
+    context, session, spec = setup(lambda _: (
+        replace(label('other', '立即领取'), bounds=Rect(.76, .60, .88, .62)),
+    ), spec_factory=fanqie_novel_spec)
+    assert FanqieNovelReadingRewardTask(lambda _: True).run(context).status is WorkflowStatus.SKIPPED
+    assert session.taps == 0
+
+
+@pytest.mark.parametrize('receipt', [True, False])
+def test_fanqie_free_chest_is_independent_of_uncertain_ad_and_requires_receipt(receipt):
+    from hym.apps.app_specs.fanqie_novel import FanqieNovelChestRewardTask
+    def nodes(session):
+        if session.taps and receipt:
+            return (label('receipt', '恭喜获得开宝箱奖励'),)
+        return (label('choice', '请选择宝箱奖励'),
+                replace(label('free', '选107金币'), bounds=Rect(.17, .58, .39, .60)),
+                replace(label('ad', '选516金币'), bounds=Rect(.61, .58, .83, .60)))
+    context, session, spec = setup(nodes, spec_factory=fanqie_novel_spec)
+    context.mark_daily_action('optional_ad:番茄任务页宝箱', DailyActionStatus.UNCERTAIN)
+    task = FanqieNovelChestRewardTask(spec, lambda _: True)
+    with patch.object(AdStateMachine, 'run', side_effect=AssertionError('免费宝箱不得观看广告')):
+        result = task.run(context)
+        assert result.status is (WorkflowStatus.SUCCESS if receipt else WorkflowStatus.NO_PROGRESS)
+        if not receipt:
+            assert task.run(context).status is WorkflowStatus.NO_PROGRESS
+    assert session.taps == (2 if receipt else 1)
+    assert len([e for e in context.events.events if e.event_type == 'reward.claim.confirmed']) == int(receipt)
+
+
 @pytest.mark.parametrize('stuck', [True, False])
 def test_audio_player_source_returns_first_and_restarts_only_if_still_stuck(stuck):
     def nodes(current):

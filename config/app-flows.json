@@ -41,7 +41,7 @@
     "fanqie_novel": {
       "description": "番茄免费小说",
       "steps": [
-        "每日签到", "领取饭点补贴", "浏览内容", "领取任务页宝箱",
+        "每日签到", "领取饭点补贴", "浏览内容", "领取阅读奖励", "领取任务页宝箱",
         "任务页加倍视频奖励", "广告奖励", "记录余额", "更新提现信息"
       ],
       "options": {"content_time_budget_seconds": 180, "optional_ad_time_budget_seconds": 90}
