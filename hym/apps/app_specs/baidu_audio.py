@@ -59,6 +59,12 @@ _LOGIN_REQUIRED = target(
         region=Rect(0.0, 0.18, 0.25, 0.38),
         confidence=0.45,
     ),
+    text_locator("畅听微信登录领取文本", "微信登录领取", region=Rect(.15, .56, .85, .68)),
+    ocr_locator("畅听微信登录领取OCR", "微信登录领取", mode="exact",
+                region=Rect(.15, .56, .85, .68), confidence=.4),
+    text_locator("畅听登录秒提现文本", "登录秒提现", region=Rect(.15, .10, .85, .20)),
+    ocr_locator("畅听登录秒提现OCR", "登录秒提现", mode="exact",
+                region=Rect(.15, .10, .85, .20), confidence=.4),
 )
 
 
@@ -93,7 +99,7 @@ class BaiduAudioWorkflowBuilder:
     @staticmethod
     def _check_login(context: AppContext) -> StepOutcome:
         if not context.actions.exists(_LOGIN_REQUIRED, timeout=1.5):
-            return StepOutcome.success("账号登录状态可用")
+            return StepOutcome.success("当前未发现登录拦截")
         context.emit(
             "app.account.login_required",
             "应用账号未登录",

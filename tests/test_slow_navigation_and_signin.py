@@ -10,7 +10,7 @@ from hym.apps.app_specs.kuaishou import KuaishouCheckInTask, KuaishouChestReward
 from hym.apps.app_specs.fanqie_novel import FanqieNovelCheckInTask, fanqie_novel_spec, _jump_game_popup, _sign_in_panel
 from hym.apps.app_specs.hema_theater import HemaCheckInPageNavigator, HemaCheckInTask, HemaNavigationController, hema_theater_spec
 from hym.apps.app_specs.douyin import DouyinPendingWatchRewardTask, douyin_spec
-from hym.apps.app_specs.baidu_audio import BaiduAudioCheckInTask, BaiduAudioTaskPageNavigator, baidu_audio_spec
+from hym.apps.app_specs.baidu_audio import BaiduAudioCheckInTask, BaiduAudioTaskPageNavigator, BaiduAudioWorkflowBuilder, baidu_audio_spec
 from hym.apps.app_specs.baidu_lite import BaiduCheckInNavigator, BaiduLiteNavigationController, baidu_lite_spec
 from hym.apps.specs import AdSpec, CheckInStageSpec, InteractionSpec, PopupDismissSpec
 from hym.apps.targets import ocr_locator, target, text_locator
@@ -637,6 +637,17 @@ def test_baidu_audio_helper_campaign_is_closed_before_accepting_background_tasks
     assert NavigationController(spec).go_task_page(context)
     assert session.taps == 1 and session.backs == 0
     assert context.daily_action_status('check_in') is DailyActionStatus.NOT_STARTED
+
+
+@pytest.mark.parametrize('text,bounds', [
+    ('微信登录领取', Rect(.2, .6, .8, .66)), ('登录秒提现', Rect(.3, .14, .7, .18)),
+])
+def test_baidu_audio_stops_at_new_login_panels(text, bounds):
+    context, session, _ = setup(lambda _: (replace(label('login', text), bounds=bounds),),
+                                spec_factory=baidu_audio_spec)
+    outcome = BaiduAudioWorkflowBuilder._check_login(context)
+    assert outcome.status is WorkflowStatus.FATAL
+    assert session.taps == session.backs == 0
 
 
 @pytest.mark.parametrize('native_home_visible', [False, True])
