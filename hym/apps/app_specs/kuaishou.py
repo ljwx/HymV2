@@ -90,6 +90,15 @@ from hym.runtime.rewards import CheckInTask
 from hym.runtime.workflow import StepOutcome
 
 
+def _chest_choice_marker():
+    return target(
+        "快手宝箱奖励选择面板",
+        text_locator("宝箱选择标题文本", "请选择宝箱奖励"),
+        ocr_locator("宝箱选择标题OCR", "请选择宝箱奖励", mode="exact",
+                    region=Rect(.12, .25, .88, .42), confidence=.4),
+    )
+
+
 def _video_signin_entry():
     return target(
         "快手看视频一分钟签到",
@@ -397,7 +406,8 @@ def kuaishou_spec() -> AppSpec:
                 metadata={"ui_tree_source": tree_source},
             ),
             task_marker=task_marker,
-            task_preserve=(_video_signin_entry(), text_target("快手保留签到弹层", "立即签到"), _signin_success()),
+            task_preserve=(_video_signin_entry(), text_target("快手保留签到弹层", "立即签到"),
+                           _signin_success(), _chest_choice_marker()),
             task_ready=(target(
                 "快手任务内容已加载",
                 regex_locator("任务内容文字", r"日常任务|看广告得金币|刷广告视频赚金币|立即签到|看视频\s*1\s*分钟签到"),
@@ -815,6 +825,46 @@ class KuaishouCheckInTask(CheckInTask):
         return False
 
 
+@dataclass(frozen=True, slots=True)
+class KuaishouChestRewardTask:
+    """旧版宝箱直接冷却；新版先领无广告奖励，再等待真实冷却回执。"""
+
+    spec: AppSpec
+    navigation: NavigationController
+
+    def run(self, context: AppContext) -> StepOutcome:
+        chest = self.spec.duration_reward
+        if chest is None or chest.success_target is None:
+            return StepOutcome.skipped("当前版本没有宝箱规格")
+        if not self.navigation.go_task_page(context):
+            return StepOutcome.failure("领取快手宝箱时无法进入任务页")
+        choice = _chest_choice_marker()
+        if not context.actions.exists(choice, timeout=0):
+            if not context.actions.tap_target(chest.reward_target, timeout=2):
+                return StepOutcome.skipped("当前没有可领取的快手宝箱")
+            result = context.actions.wait_for_any((choice, chest.success_target), timeout=8)
+            if result is None:
+                return StepOutcome.failure("点击宝箱后没有识别到选择面板或冷却回执")
+            choose_direct = result[0].target_id == choice.target_id
+        else:
+            choose_direct = True
+        if choose_direct:
+            direct = target(
+                "快手宝箱直接领取",
+                text_locator("宝箱直接领文本", "直接领", region=Rect(.08, .50, .49, .80)),
+                ocr_locator("宝箱直接领OCR", "直接领", mode="exact",
+                            region=Rect(.08, .50, .49, .80), confidence=.4),
+            )
+            if not context.actions.tap_target(direct, timeout=2):
+                return StepOutcome.failure("已识别宝箱选择面板，但没有找到直接领按钮")
+            if not context.actions.exists(chest.success_target, timeout=8):
+                return StepOutcome.failure("已直接领取宝箱，但冷却回执尚未确认")
+        context.record_reward("kuaishou_chest", "快手宝箱直接奖励已确认",
+                              workflow_id="daily", step_id="领取时段奖励",
+                              evidence_target_id=chest.success_target.target_id)
+        return StepOutcome.success("快手宝箱直接奖励领取完成")
+
+
 def create_plugin() -> ComposedAppPlugin:
     """快手插件入口；导航恢复与失败退避统一由公共控制器管理。"""
 
@@ -822,7 +872,8 @@ def create_plugin() -> ComposedAppPlugin:
     navigation = NavigationController(spec)
 
     tasks = create_daily_task_set(spec, navigation=navigation)
-    tasks = replace(tasks, check_in=KuaishouCheckInTask(spec, navigation.go_task_page).run)
+    tasks = replace(tasks, check_in=KuaishouCheckInTask(spec, navigation.go_task_page).run,
+                    duration_reward=KuaishouChestRewardTask(spec, navigation).run)
     return create_daily_plugin(
         spec,
         navigation=navigation,

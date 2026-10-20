@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from hym.apps.app_specs.common import TaskPagePopupNavigator, text_target
-from hym.apps.app_specs.kuaishou import KuaishouCheckInTask, kuaishou_spec
+from hym.apps.app_specs.kuaishou import KuaishouCheckInTask, KuaishouChestRewardTask, kuaishou_spec
 from hym.apps.app_specs.fanqie_novel import FanqieNovelCheckInTask, fanqie_novel_spec, _jump_game_popup, _sign_in_panel
 from hym.apps.app_specs.hema_theater import HemaCheckInPageNavigator, HemaCheckInTask, HemaNavigationController, hema_theater_spec
 from hym.apps.app_specs.douyin import DouyinPendingWatchRewardTask, douyin_spec
@@ -1660,6 +1660,30 @@ def test_kuaishou_campaign_is_closed_but_signin_is_preserved(title):
     assert NavigationController(spec).go_task_page(context)
     assert session.taps == int(title != '连续签到14天得11.4元')
     assert session.backs == 0
+
+
+@pytest.mark.parametrize('mode', ['old', 'delayed_choice', 'choice_already_open', 'missing_receipt'])
+def test_kuaishou_chest_selects_direct_reward_and_requires_a_receipt(mode):
+    def nodes(session):
+        if mode == 'choice_already_open' and session.taps == 0:
+            return TASK + (label('choose', '请选择宝箱奖励'),
+                           replace(label('direct', '直接领'), bounds=Rect(.15, .64, .4, .7)))
+        required_taps = 1 if mode in {'old', 'choice_already_open'} else 2
+        if session.taps >= required_taps:
+            if mode == 'missing_receipt':
+                return TASK
+            return TASK + (replace(label('cooldown', '00:55领925'), bounds=Rect(.8, .88, .98, .93)),)
+        if session.taps == 1:
+            if (session.clock.now() - session.action_at).total_seconds() < 3:
+                return TASK
+            return TASK + (label('choose', '请选择宝箱奖励'),
+                           replace(label('direct', '直接领'), bounds=Rect(.15, .64, .4, .7)))
+        return TASK + (replace(label('chest', '点击领925'), bounds=Rect(.8, .88, .98, .93)),)
+    context, session, spec = setup(nodes)
+    outcome = KuaishouChestRewardTask(spec, NavigationController(spec)).run(context)
+    assert (outcome.status is WorkflowStatus.SUCCESS) is (mode != 'missing_receipt')
+    assert session.taps == (1 if mode in {'old', 'choice_already_open'} else 2)
+    assert any(e.event_type == 'reward.claim.confirmed' for e in context.events.events) is (mode != 'missing_receipt')
 
 
 @pytest.mark.parametrize('receipt_delay', [3, None])
