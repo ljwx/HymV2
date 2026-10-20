@@ -110,6 +110,7 @@
         "optional_ad_max_seconds": 75.0
       },
       "metadata": {
+        "media_volume_max_percent": 25,
         "swipe_backend": "adb"
       },
       "apps": [
@@ -756,6 +757,7 @@
       "connection": "192.168.31.46:5555",
       "model": "BKL-AL20",
       "metadata": {
+        "media_volume_max_percent": 25,
         "swipe_backend": "adb",
         "poco_tree_read_attempts": 0,
         "system_ui_tree_fallback_on_poco_failure": true,

@@ -3,12 +3,36 @@ from unittest.mock import patch
 
 from hym.core.config import RetrySettings
 from hym.core.events import InMemoryEventSink
-from hym.core.models import ActionResult, ActionStatus, DeviceDescriptor, Point, ObservationRequest, ObservationResult
+from hym.core.models import ActionResult, ActionStatus, AppIdentity, DeviceDescriptor, Point, ObservationRequest, ObservationResult
 from hym.runtime.session import DeviceSession
 from hym.testing import FakeClock, FakeDeviceFactory
 
 
 class DeviceSessionTest(unittest.TestCase):
+    def test_each_successful_launch_limits_volume_without_raising_it(self):
+        factory = FakeDeviceFactory()
+        events = InMemoryEventSink()
+        session = DeviceSession(DeviceDescriptor('device-1', metadata={'media_volume_max_percent': 25}),
+                                factory, events, FakeClock(), RetrySettings())
+        self.assertTrue(session.connect())
+        for _ in range(2):
+            self.assertTrue(session.start_app(AppIdentity('app', 'com.example', 'App')).succeeded)
+        operations = factory.created[0].operations
+        self.assertEqual(['connect', 'start_app', 'set_media_volume', 'start_app', 'set_media_volume'],
+                         [op.name for op in operations])
+        self.assertEqual({'percent': 25, 'only_if_above': True}, operations[-1].arguments)
+        self.assertEqual(2, sum(e.event_type == 'device.volume.checked' for e in events.events))
+
+    def test_failed_launch_does_not_report_volume_checked(self):
+        factory = FakeDeviceFactory()
+        events = InMemoryEventSink()
+        session = DeviceSession(DeviceDescriptor('device-1', metadata={'media_volume_max_percent': 25}),
+                                factory, events, FakeClock(), RetrySettings())
+        self.assertTrue(session.connect())
+        session.device.script_action('start_app', ActionResult.failure('start_app', 'not installed', retryable=False))
+        self.assertFalse(session.start_app(AppIdentity('app', 'com.example', 'App')).succeeded)
+        self.assertFalse(any(e.event_type == 'device.volume.checked' for e in events.events))
+
     def test_diagnostic_observation_also_gets_a_finite_default_timeout(self):
         session = DeviceSession(DeviceDescriptor('device-1'), FakeDeviceFactory(),
                                 InMemoryEventSink(), FakeClock(), RetrySettings())

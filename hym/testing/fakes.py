@@ -107,8 +107,8 @@ class FakeDevice:
     def input_text(self, value: str) -> ActionResult:
         return self._action("input_text", text_length=len(value))
 
-    def set_media_volume(self, percent: int) -> ActionResult:
-        return self._action("set_media_volume", percent=percent)
+    def set_media_volume(self, percent: int, *, only_if_above: bool = False) -> ActionResult:
+        return self._action("set_media_volume", percent=percent, **({"only_if_above": True} if only_if_above else {}))
 
     def media_playback_state(self, package_name: str) -> int | None:
         self.operations.append(RecordedOperation("media_playback_state", {"package_name": package_name}))

@@ -16,8 +16,15 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--adb", default=shutil.which("adb"))
     parser.add_argument("--expected", action="append", required=True, help="设备ID=预计收据数")
+    parser.add_argument("--config", type=Path, help="读取设备的无线连接地址，业务 ID 保持不变")
+    parser.add_argument("--task-pages", action="store_true", help="每个 App 每轮保留一张到达任务页后的旁证")
     args = parser.parse_args()
     expected = {device: int(count) for device, count in (item.split("=") for item in args.expected)}
+    connections = {device: device for device in expected}
+    if args.config:
+        configured = json.loads(args.config.read_text())
+        connections.update({item["device_id"]: item.get("connection") or item["device_id"]
+                            for item in configured.get("devices", ()) if item["device_id"] in expected})
     if not args.adb:
         parser.error("未找到 adb")
     root = args.output / "failure-screens"
@@ -49,11 +56,12 @@ def main():
                         event.get("status") in {"retryable_failure", "fatal", "no_progress"}
                         or event.get("step_id") == "每日签到" and event.get("status") == "skipped"
                     )
-                    if not failed and kind not in {
+                    task_page = args.task_pages and kind == "navigation.task.result" and event.get("status") == "success"
+                    if not failed and not task_page and kind not in {
                         "content.item.skipped", "navigation.budget.exhausted", "ad.recovery.required",
                     }:
                         continue
-                    key = (device, event.get("app_run_id"), kind, event.get("step_id"))
+                    key = (device, event.get("app_run_id"), kind, None if task_page else event.get("step_id"))
                     if key in seen:
                         continue
                     seen.add(key)
@@ -63,7 +71,7 @@ def main():
                                "note": "触发事件之后的只读截图，不是任务实际判断的观察"}
                     try:
                         result = subprocess.run(
-                            [args.adb, "-s", device, "exec-out", "screencap", "-p"],
+                            [args.adb, "-s", connections[device], "exec-out", "screencap", "-p"],
                             capture_output=True, timeout=12,
                         )
                         receipt["exit_code"] = result.returncode

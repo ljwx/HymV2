@@ -199,7 +199,21 @@ class DeviceSession:
         return last_result
 
     def start_app(self, app: AppIdentity) -> ActionResult:
-        return self._perform(lambda device: device.start_app(app), retry_action=True)
+        result = self._perform(lambda device: device.start_app(app), retry_action=True)
+        maximum = self.descriptor.metadata.get("media_volume_max_percent")
+        if not result.succeeded or maximum is None:
+            return result
+        volume = self._perform(
+            lambda device: device.set_media_volume(int(maximum), only_if_above=True), retry_action=True,
+        )
+        self._emit(
+            "device.volume.checked", "启动后检查音量",
+            f"{app.display_name}启动后媒体音量已限制到 {maximum}% 以内" if volume.succeeded
+            else f"{app.display_name}启动后音量检查失败: {volume.message}",
+            level=EventLevel.INFO if volume.succeeded else EventLevel.WARNING,
+            status=volume.status.value, data={"app_id": app.app_id, **volume.data},
+        )
+        return result if volume.succeeded else volume
 
     def stop_app(self, app: AppIdentity) -> ActionResult:
         return self._perform(lambda device: device.stop_app(app), retry_action=False)

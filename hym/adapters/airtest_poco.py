@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 import logging
+from math import floor
 import re
 import subprocess
 from time import monotonic, sleep
@@ -48,7 +50,11 @@ _SCREENSHOT_RETRY_COOLDOWN_SECONDS = 60.0
 
 
 def _read_media_volume(device: Any) -> tuple[int, int, int]:
-    output = str(device.shell("cmd media_session volume --stream 3 --get"))
+    command = getattr(device, "_hym_media_volume_command", "cmd media_session volume")
+    output = str(device.shell(f"{command} --stream 3 --get"))
+    if _MEDIA_VOLUME_LEVEL.search(output) is None and command != "media volume":
+        command = "media volume"
+        output = str(device.shell(f"{command} --stream 3 --get"))
     range_match = _MEDIA_VOLUME_RANGE.search(output)
     level_match = _MEDIA_VOLUME_LEVEL.search(output)
     if level_match is None:
@@ -58,6 +64,7 @@ def _read_media_volume(device: Any) -> tuple[int, int, int]:
         if range_match is None
         else (int(range_match.group(1)), int(range_match.group(2)))
     )
+    device._hym_media_volume_command = command
     return int(level_match.group(1)), minimum, maximum
 
 
@@ -403,13 +410,20 @@ class AirtestPocoDeviceAdapter:
 
         return self._run_action("input_text", lambda manager: manager.dev.text(value, enter=False))
 
-    def set_media_volume(self, percent: int) -> ActionResult:
+    def set_media_volume(self, percent: int, *, only_if_above: bool = False) -> ActionResult:
         percent = _bounded_percent(percent)
+        details = {"requested_percent": percent, "only_if_above": only_if_above}
 
         def execute(manager) -> None:
-            _, minimum, maximum = _read_media_volume(manager.dev)
-            level = round(minimum + (maximum - minimum) * percent / 100)
-            manager.dev.shell(f"cmd media_session volume --stream 3 --set {level}")
+            before, minimum, maximum = _read_media_volume(manager.dev)
+            target = minimum + (maximum - minimum) * percent / 100
+            level = min(before, floor(target)) if only_if_above else round(target)
+            details.update(before_level=before, target_level=level, minimum=minimum, maximum=maximum)
+            if before == level:
+                details.update(actual_level=before, changed=False)
+                return
+            command = manager.dev._hym_media_volume_command
+            manager.dev.shell(f"{command} --stream 3 --set {level}")
             actual, _, _ = _read_media_volume(manager.dev)
             if actual != level:
                 key = "VOLUME_UP" if level > actual else "VOLUME_DOWN"
@@ -418,8 +432,10 @@ class AirtestPocoDeviceAdapter:
                 actual, _, _ = _read_media_volume(manager.dev)
             if actual != level:
                 raise RuntimeError(f"媒体音量设置未生效: 当前 {actual}，目标 {level}")
+            details.update(actual_level=actual, changed=True)
 
-        return self._run_action("set_media_volume", execute)
+        result = self._run_action("set_media_volume", execute)
+        return replace(result, data=details)
 
     def media_playback_state(self, package_name: str) -> int | None:
         if self._manager is None:

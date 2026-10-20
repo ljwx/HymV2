@@ -632,6 +632,36 @@ class AirtestPocoDeviceAdapterTest(unittest.TestCase):
         self.assertIn(("shell", "cmd media_session volume --stream 3 --set 9"), self.manager.dev.calls)
         self.assertNotIn(("keyevent", "VOLUME_UP"), self.manager.dev.calls)
 
+    def test_volume_ceiling_rounds_down_and_keeps_muted_device_muted(self):
+        self.manager.dev.current_volume = 10
+        result = self.adapter.set_media_volume(25, only_if_above=True)
+        self.assertTrue(result.succeeded)
+        self.assertEqual(3, self.manager.dev.current_volume)
+        self.assertEqual(10, result.data["before_level"])
+        self.manager.dev.current_volume = 0
+        self.manager.dev.calls.clear()
+        result = self.adapter.set_media_volume(25, only_if_above=True)
+        self.assertTrue(result.succeeded)
+        self.assertEqual(0, self.manager.dev.current_volume)
+        self.assertFalse(any("--set" in str(call) or "keyevent" in call for call in self.manager.dev.calls))
+
+    def test_legacy_volume_command_is_used_for_read_write_and_following_checks(self):
+        original = self.manager.dev.shell
+        commands = []
+        def legacy(command):
+            commands.append(command)
+            if command.startswith("cmd media_session volume"):
+                return "No shell command implementation."
+            return original(command.replace("media volume", "cmd media_session volume"))
+        self.manager.dev.shell = legacy
+        self.manager.dev.current_volume = 10
+        self.assertTrue(self.adapter.set_media_volume(25, only_if_above=True).succeeded)
+        self.assertEqual(3, self.manager.dev.current_volume)
+        self.assertIn("media volume --stream 3 --set 3", commands)
+        commands.clear()
+        self.assertTrue(self.adapter.set_media_volume(25, only_if_above=True).succeeded)
+        self.assertEqual(["media volume --stream 3 --get"], commands)
+
     def test_falls_back_to_volume_keys_when_direct_set_is_ignored(self):
         self.manager.dev.apply_direct_volume_set = False
 
