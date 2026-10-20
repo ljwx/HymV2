@@ -9,7 +9,7 @@ from hym.apps.app_specs.common import TaskPagePopupNavigator, text_target
 from hym.apps.app_specs.kuaishou import KuaishouCheckInTask, kuaishou_spec
 from hym.apps.app_specs.fanqie_novel import FanqieNovelCheckInTask, fanqie_novel_spec, _jump_game_popup, _sign_in_panel
 from hym.apps.app_specs.hema_theater import HemaCheckInPageNavigator, HemaCheckInTask, HemaNavigationController, hema_theater_spec
-from hym.apps.app_specs.douyin import douyin_spec
+from hym.apps.app_specs.douyin import DouyinPendingWatchRewardTask, douyin_spec
 from hym.apps.app_specs.baidu_audio import BaiduAudioCheckInTask, BaiduAudioTaskPageNavigator, baidu_audio_spec
 from hym.apps.app_specs.baidu_lite import BaiduCheckInNavigator, BaiduLiteNavigationController, baidu_lite_spec
 from hym.apps.specs import AdSpec, CheckInStageSpec, InteractionSpec, PopupDismissSpec
@@ -1591,6 +1591,22 @@ def test_kuaishou_coin_pool_promotion_is_closed_but_signin_is_preserved(promotio
     assert NavigationController(spec).go_task_page(context)
     assert session.taps == int(promotion)
     assert session.backs == 0
+
+
+@pytest.mark.parametrize('receipt_delay', [3, None])
+def test_douyin_waits_for_delayed_watch_reward_without_repeating_claim(receipt_delay):
+    def nodes(s):
+        if s.phase == 0:
+            return (replace(label('claim', '立即领取'), bounds=Rect(.7, .28, .9, .34)),)
+        if s.phase == 1 and receipt_delay is not None and (s.clock.now() - s.action_at).total_seconds() >= receipt_delay:
+            return (label('receipt', '恭喜获得看视频奖励'), label('collect', '开心收下'))
+        return ()
+    context, session, _ = setup(nodes, spec_factory=douyin_spec)
+    outcome = DouyinPendingWatchRewardTask(lambda _: True).run(context)
+    assert session.taps == (2 if receipt_delay is not None else 1)
+    assert outcome.status is (WorkflowStatus.SUCCESS if receipt_delay is not None else WorkflowStatus.RETRYABLE_FAILURE)
+    rewards = [event for event in context.events.events if event.event_type == 'reward.claim.confirmed']
+    assert len(rewards) == int(receipt_delay is not None)
 
 
 @pytest.mark.parametrize('popup_present', [True, False])

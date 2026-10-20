@@ -1615,18 +1615,21 @@ class AppSpecLayoutTest(unittest.TestCase):
     def test_douyin_pending_watch_reward_confirms_with_visual_observation(self):
         actions = SimpleNamespace(
             tap_target=MagicMock(return_value=True),
-            resolve_many=MagicMock(return_value=(object(), object())),
+            wait_for_any=MagicMock(return_value=(object(), object())),
         )
         context = SimpleNamespace(
             actions=actions,
             timing=SimpleNamespace(operation_delay=lambda: None),
+            option=lambda key, default: default,
+            record_reward=MagicMock(),
         )
 
         outcome = DouyinPendingWatchRewardTask(lambda _: True).run(context)
 
         self.assertEqual(WorkflowStatus.SUCCESS, outcome.status)
-        actions.resolve_many.assert_called_once()
-        self.assertTrue(actions.resolve_many.call_args.kwargs["include_screenshot"])
+        actions.wait_for_any.assert_called_once()
+        self.assertEqual(8, actions.wait_for_any.call_args.kwargs["timeout"])
+        context.record_reward.assert_called_once()
 
     def test_douyin_does_not_repeat_shared_state_wait_after_skip(self):
         task_page = MagicMock(return_value=True)

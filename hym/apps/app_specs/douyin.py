@@ -836,7 +836,6 @@ class DouyinPendingWatchRewardTask:
         )
         if not context.actions.tap_target(claim, timeout=2.0):
             return StepOutcome.skipped("当前没有已达标的新人看视频奖励")
-        context.timing.operation_delay()
         received = target(
             "抖音新人看视频奖励到账",
             text_locator("看视频奖励弹窗标题", "恭喜获得看视频奖励", contains=True),
@@ -848,7 +847,9 @@ class DouyinPendingWatchRewardTask:
                 confidence=0.40,
             ),
         )
-        if context.actions.resolve_many((received,), include_screenshot=True) is None:
+        if context.actions.wait_for_any(
+            (received,), timeout=float(context.option("reward_confirmation_timeout_seconds", 8.0)),
+        ) is None:
             return StepOutcome.failure("点击立即领取后没有确认奖励到账")
         collect = target(
             "抖音收下看视频奖励",
@@ -861,7 +862,13 @@ class DouyinPendingWatchRewardTask:
                 confidence=0.45,
             ),
         )
-        context.actions.tap_target(collect, timeout=1.5)
+        if not context.actions.tap_target(collect, timeout=3.0):
+            return StepOutcome.failure("已看到看视频奖励到账提示，但未收下奖励面板")
+        context.record_reward(
+            "watch_reward", "已达标看视频奖励已确认",
+            workflow_id="daily", step_id="领取看视频奖励",
+            evidence_target_id=received.target_id,
+        )
         return StepOutcome.success("已达标新人看视频奖励领取完成")
 
 
