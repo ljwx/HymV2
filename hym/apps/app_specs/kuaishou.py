@@ -206,10 +206,15 @@ def kuaishou_spec() -> AppSpec:
         text_locator("继续观看按钮文本", "继续观看"),
         text_locator("换广告按钮文本", "换一个广告", priority=21),
         regex_locator("追加奖励标题", r"再看\s*1\s*个", priority=22),
+        regex_locator("下载加码奖励标题", r"本次有额外\s*\d+\s*金币", priority=23),
+        ocr_locator("下载加码奖励标题OCR", r"本次有额外\s*\d+\s*金币", mode="regex",
+                    region=Rect(.12, .42, .88, .54), confidence=.4),
     )
     ad_exit_prompt_close = target(
         "快手广告退出弹窗关闭",
         desc_locator("退出弹窗关闭描述", "close_view"),
+        ocr_locator("退出弹窗右上关闭OCR", r"^[×Xx✕✖]$", mode="regex",
+                    region=Rect(.74, .32, .87, .42), confidence=.3),
         layout_locator(
             "退出弹窗关闭结构",
             IMAGE,
@@ -224,6 +229,8 @@ def kuaishou_spec() -> AppSpec:
         "快手广告奖励完成",
         id_locator("倒计时结束ID", ad_prefix + "video_countdown_end_icon"),
         regex_locator("广告奖励到账文本", r"已成功领取\s*\d+\s*金币", priority=20),
+        ocr_locator("广告奖励到账OCR", r"已成功领取\s*\d+\s*金币", mode="regex",
+                    region=Rect(.01, .04, .60, .15), confidence=.4),
     )
     ad = AdSpec(
         start_markers=(

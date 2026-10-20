@@ -1686,6 +1686,21 @@ def test_kuaishou_chest_selects_direct_reward_and_requires_a_receipt(mode):
     assert any(e.event_type == 'reward.claim.confirmed' for e in context.events.events) is (mode != 'missing_receipt')
 
 
+def test_kuaishou_download_upsell_can_be_closed_without_accepting_the_extra_reward():
+    context, _, spec = setup(lambda _: ())
+    observation = Observation('slow-device', ActivityInfo(spec.identity.package_name, 'AwardVideoPlayActivity'),
+        ui_nodes=(label('download', '领取额外金币'),), ocr_texts=(
+            OcrText('本次有额外4500金币', Rect(.18, .44, .8, .48), 1, 'test'),
+            OcrText('×', Rect(.79, .36, .83, .39), .3, 'test'),
+            OcrText('已成功领取13金币', Rect(.1, .08, .5, .11), 1, 'test'),
+        ))
+    ad = spec.ad
+    assert any(context.actions.resolve_in(t, observation).found for t in ad.exit_prompt_markers)
+    assert any(context.actions.resolve_in(t, observation).found for t in ad.exit_prompt_close_targets)
+    assert any(context.actions.resolve_in(t, observation).found for t in ad.completion_markers)
+    assert not any(context.actions.resolve_in(t, observation).found for t in ad.exit_prompt_continue_targets)
+
+
 @pytest.mark.parametrize('receipt_delay', [3, None])
 def test_douyin_waits_for_delayed_watch_reward_without_repeating_claim(receipt_delay):
     def nodes(s):
