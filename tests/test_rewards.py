@@ -99,6 +99,22 @@ class RewardTaskTest(unittest.TestCase):
         self.assertTrue(result.found)
         self.assertLess(result.target.point.x, .7)
 
+    def test_kuaishou_completed_chest_close_covers_both_phone_layouts(self):
+        from hym.apps.app_specs.kuaishou import _chest_receipt_popup
+        popup = _chest_receipt_popup()
+        locator = HybridLocator(DeterministicRandom())
+        for y in (.182, .206):
+            with self.subTest(y=y):
+                observation = Observation('device', ActivityInfo('com.kuaishou.nebula'), ocr_texts=(
+                    OcrText('开宝箱奖励已到账', Rect(.2, .26, .8, .30), .99, 'test'),
+                    OcrText('×', Rect(.90, y-.01, .93, y+.01), .3, 'test'),
+                ))
+                self.assertTrue(locator.resolve(popup.marker, observation).found)
+                self.assertTrue(locator.resolve(popup.close_target, observation).found)
+        choice = Observation('device', ActivityInfo('com.kuaishou.nebula'), ocr_texts=(
+            OcrText('请选择宝箱奖励', Rect(.2, .26, .8, .30), 1, 'test'),))
+        self.assertFalse(locator.resolve(popup.marker, choice).found)
+
     def test_kuaishou_pending_claims_new_earnings_only_after_previous_receipt(self):
         from hym.apps.app_specs.kuaishou import KuaishouPendingWatchRewardTask
         from unittest.mock import Mock

@@ -100,6 +100,22 @@ def _chest_choice_marker():
     )
 
 
+def _chest_receipt_popup():
+    return PopupDismissSpec(
+        marker=target(
+            "快手宝箱已到账结果弹窗",
+            text_locator("开宝箱奖励已到账文本", "开宝箱奖励已到账"),
+            ocr_locator("开宝箱奖励已到账OCR", "开宝箱奖励已到账", mode="exact",
+                        region=Rect(.15, .22, .90, .35), confidence=.4),
+        ),
+        close_target=target(
+            "快手关闭宝箱已到账结果",
+            ocr_locator("宝箱结果关闭OCR", r"[×Xx✕✖]", mode="regex",
+                        region=Rect(.85, .15, .97, .25), confidence=.3),
+        ),
+    )
+
+
 def _video_signin_entry():
     return target(
         "快手看视频一分钟签到",
@@ -448,6 +464,7 @@ def kuaishou_spec() -> AppSpec:
                 cash_invite_popup,
                 coin_pool_popup,
                 doubled_task_popup,
+                _chest_receipt_popup(),
             ),
             home_page=PageSpec(
                 "kuaishou.home",
@@ -922,6 +939,16 @@ class KuaishouChestRewardTask:
         context.record_reward("kuaishou_chest", "快手宝箱直接奖励已确认",
                               workflow_id="daily", step_id="领取时段奖励",
                               evidence_target_id=chest.success_target.target_id)
+        popup = _chest_receipt_popup()
+        observation = context.actions.wait_until(
+            (popup.marker,),
+            lambda current: current if context.actions.resolve_in(popup.marker, current).found else None,
+            timeout=0,
+        )
+        if observation is not None:
+            closed = self.navigation.dismiss_popup_in(context, (popup,), observation)
+            if closed:
+                self.navigation.emit_popup_dismissed(context, closed)
         return StepOutcome.success("快手宝箱直接奖励领取完成")
 
 
