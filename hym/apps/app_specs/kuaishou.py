@@ -560,9 +560,9 @@ def kuaishou_spec() -> AppSpec:
                         "快手金币余额",
                         ocr_locator(
                             "顶部金币数字OCR",
-                            r"\d[\d,]*",
+                            r"^\d[\d,]*$",
                             mode="regex",
-                            region=Rect(0.05, 0.17, 0.35, 0.23),
+                            region=Rect(0.05, 0.14, 0.35, 0.23),
                             confidence=0.45,
                         ),
                         metadata={"ui_tree_source": tree_source},
@@ -576,9 +576,9 @@ def kuaishou_spec() -> AppSpec:
                         "快手现金余额",
                         ocr_locator(
                             "顶部现金数字OCR",
-                            r"\d+(?:\.\d+)?",
+                            r"^\d+(?:\.\d+)?$",
                             mode="regex",
-                            region=Rect(0.52, 0.17, 0.82, 0.23),
+                            region=Rect(0.52, 0.14, 0.82, 0.23),
                             confidence=0.30,
                         ),
                         metadata={"ui_tree_source": tree_source},
