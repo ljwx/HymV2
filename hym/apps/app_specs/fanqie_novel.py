@@ -137,6 +137,19 @@ def fanqie_novel_spec() -> AppSpec:
         "番茄小说书城标签",
         id_locator("书城底栏ID", prefix + "aro"),
         text_locator("书城底栏文本", "书城", region=Rect(0.0, 0.90, 0.25, 1.0)),
+        ocr_locator("书城底栏OCR", "书城", mode="exact",
+                    region=Rect(0.0, 0.90, 0.25, 1.0), confidence=.45),
+        required=True,
+    )
+    # 底栏在其他页面也存在，必须同时看到书城内容；坐标只能用于点击，不能证明页面。
+    home_marker = target(
+        "番茄小说书城内容标记",
+        query_locator("书城书籍卡片ID", priority=10,
+                      options={"resource_id": prefix + "gb1", "clickable": True}),
+        regex_locator("书城榜单文本", r"^(?:推荐榜|完本榜|热搜榜|完整榜单)$",
+                      region=Rect(.02, .14, .98, .36)),
+        ocr_locator("书城榜单OCR", r"^(?:推荐榜|完本榜|热搜榜|完整榜单)$", mode="regex",
+                    region=Rect(.02, .14, .98, .36), confidence=.45),
         required=True,
     )
     book_item = target(
@@ -146,6 +159,8 @@ def fanqie_novel_spec() -> AppSpec:
             priority=10,
             options={"resource_id": prefix + "gb1", "clickable": True, "pick": "random"},
         ),
+        # 仅在 go_home 已同时确认底栏和书城内容后使用；第一本榜单书封面。
+        coordinate_locator("书城首本书封面", Point(.15, .27)),
         required=True,
     )
     task_entry = target(
@@ -271,7 +286,7 @@ def fanqie_novel_spec() -> AppSpec:
         identity=AppIdentity("fanqie_novel", package_name, "番茄免费小说", "1.0.0"),
         display_name="番茄免费小说",
         navigation=NavigationSpec(
-            home_marker=book_item,
+            home_marker=home_marker,
             home_tab=home_tab,
             task_entry=task_entry,
             task_marker=task_marker,
@@ -283,7 +298,7 @@ def fanqie_novel_spec() -> AppSpec:
             home_page=PageSpec(
                 "fanqie_novel.home",
                 package_name,
-                (home_tab, book_item),
+                (home_tab, home_marker),
                 minimum_markers=2,
                 observation_profile=profile,
             ),

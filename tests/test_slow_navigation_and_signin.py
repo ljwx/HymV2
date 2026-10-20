@@ -583,6 +583,33 @@ def test_novel_home_navigation_closes_pending_signin_panel_without_claiming_it()
     assert context.daily_action_status('check_in') is DailyActionStatus.UNCERTAIN
 
 
+def test_novel_canvas_bookstore_is_recognized_without_backing_out_of_the_app():
+    context, session, spec = setup(lambda _: (), spec_factory=fanqie_novel_spec)
+    context.actions = ActionController(context, HybridLocator(
+        DeterministicRandom(), ocr_engine=SimpleNamespace(),
+    ))
+    original_observe = session.observe
+    def observe(request):
+        result = original_observe(request)
+        return replace(result, observation=replace(result.observation, ocr_texts=(
+            OcrText('书城', Rect(.05, .95, .16, .99), .95, 'test'),
+            OcrText('推荐榜', Rect(.08, .19, .24, .23), .95, 'test'),
+        ) if request.include_screenshot else ()))
+    session.observe = observe
+
+    assert NavigationController(spec).go_home(context, select_tab=True)
+    assert session.screenshots >= 1
+    assert session.taps == session.backs == 0
+
+
+def test_novel_bookstore_footer_alone_does_not_prove_home_page():
+    context, _, spec = setup(lambda _: (), spec_factory=fanqie_novel_spec)
+    observation = Observation('slow-device', ActivityInfo('com.dragon.read', 'MainActivity'),
+                              ocr_texts=(OcrText('书城', Rect(.05, .95, .16, .99), .95, 'test'),))
+    assert context.actions.locator.resolve(spec.navigation.home_tab, observation).target is not None
+    assert context.actions.locator.resolve(spec.navigation.home_marker, observation).target is None
+
+
 @pytest.mark.parametrize('native_home_visible', [False, True])
 def test_home_navigation_checks_canvas_intercept_even_with_native_only_home_markers(native_home_visible):
     book = UiNode('book', None, resource_id='com.dragon.read:id/gb1', clickable=True,
