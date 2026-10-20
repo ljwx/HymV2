@@ -87,6 +87,34 @@ def context(actions):
 
 
 class RewardTaskTest(unittest.TestCase):
+    def test_kuaishou_pending_partial_progress_claims_once_after_receipt(self):
+        from hym.apps.app_specs.kuaishou import KuaishouPendingWatchRewardTask
+        from unittest.mock import Mock
+        actions = Mock()
+        actions.exists.return_value = True
+        actions.tap_target.return_value = True
+        current = context(actions)
+        task = KuaishouPendingWatchRewardTask(SimpleNamespace(go_task_page=lambda _: True))
+        self.assertEqual(WorkflowStatus.SUCCESS, task.run(current).status)
+        self.assertEqual(1, len(current.rewards))
+        self.assertEqual(2, actions.tap_target.call_count)
+        task.run(current)
+        self.assertEqual(2, actions.tap_target.call_count)
+        self.assertEqual(1, len(current.rewards))
+
+    def test_kuaishou_pending_claim_without_receipt_is_not_confirmed_or_replayed(self):
+        from hym.apps.app_specs.kuaishou import KuaishouPendingWatchRewardTask
+        from unittest.mock import Mock
+        actions = Mock()
+        actions.exists.side_effect = [True, False, True]
+        actions.tap_target.return_value = True
+        current = context(actions)
+        task = KuaishouPendingWatchRewardTask(SimpleNamespace(go_task_page=lambda _: True))
+        self.assertEqual('unconfirmed', task.run(current).outputs['reward_state'])
+        task.run(current)
+        self.assertEqual(1, actions.tap_target.call_count)
+        self.assertEqual([], current.rewards)
+
     def test_cash_invite_actual_ocr_variant_remains_an_interference(self):
         popup = next(p for p in kuaishou_spec().navigation.home_intercepts
                      if p.marker is not None and p.marker.target_id == '快手限时邀请现金弹窗')

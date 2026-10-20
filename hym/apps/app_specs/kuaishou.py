@@ -81,13 +81,14 @@ from hym.apps.targets import (
     target,
     text_locator,
 )
+from hym.core.control import TaskScope
 from hym.core.models import AppIdentity, Point, Rect, UiTreeSource, WorkflowStatus
 from hym.core.pages import ObservationProfile, PageSpec
 from hym.runtime.ads import AdStateMachine
 from hym.runtime.context import AppContext, DailyActionStatus
 from hym.runtime.navigation import NavigationController
 from hym.runtime.rewards import CheckInTask
-from hym.runtime.workflow import StepOutcome
+from hym.runtime.workflow import StepDefinition, StepOutcome
 
 
 def _chest_choice_marker():
@@ -833,6 +834,56 @@ class KuaishouCheckInTask(CheckInTask):
 
 
 @dataclass(frozen=True, slots=True)
+class KuaishouPendingWatchRewardTask:
+    """部分进度也可领；只有待领取文案与按钮同在才提交一次。"""
+
+    navigation: NavigationController
+
+    def run(self, context: AppContext) -> StepOutcome:
+        if not self.navigation.go_task_page(context):
+            return StepOutcome.failure("领取快手已获得金币时无法进入任务页")
+        pending = target(
+            "快手看视频待领取金币",
+            regex_locator("待领取金币文本", r"\d+金币待领取", region=Rect(.04, .38, .74, .49)),
+            ocr_locator("待领取金币OCR", r"\d+金币待领取", mode="regex",
+                        region=Rect(.04, .38, .74, .49), confidence=.4),
+        )
+        if not context.actions.exists(pending, timeout=0):
+            return StepOutcome.skipped("当前没有可领取的快手看视频金币")
+        progress = context.step_progress("kuaishou.pending_watch_reward")
+        if progress.get("submitted"):
+            return StepOutcome.unconfirmed("本轮已提交看视频金币领取，不重复点击")
+        claim = target(
+            "快手看视频金币领取按钮",
+            text_locator("领金币按钮文本", "领金币", region=Rect(.73, .38, .97, .49)),
+            ocr_locator("领金币按钮OCR", "领金币", mode="exact",
+                        region=Rect(.73, .38, .97, .49), confidence=.4),
+        )
+        if not context.actions.tap_target(claim, timeout=1):
+            return StepOutcome.skipped("待领取金币按钮当前不可用")
+        progress["submitted"] = True
+        receipt = target(
+            "快手看视频金币领取回执",
+            text_locator("任务完成奖励文本", "任务完成奖励", region=Rect(.15, .28, .85, .38)),
+            ocr_locator("任务完成奖励OCR", "任务完成奖励", mode="exact",
+                        region=Rect(.15, .28, .85, .38), confidence=.4),
+        )
+        if not context.actions.exists(receipt, timeout=8):
+            return StepOutcome.unconfirmed("已提交快手看视频金币领取，未取得完成回执")
+        close = target(
+            "快手关闭看视频领取回执",
+            text_locator("继续赚钱文本", "继续赚钱", region=Rect(.20, .61, .80, .74)),
+            ocr_locator("继续赚钱OCR", "继续赚钱", mode="exact",
+                        region=Rect(.20, .61, .80, .74), confidence=.4),
+        )
+        context.actions.tap_target(close, timeout=1)
+        context.record_reward("kuaishou_watch_reward", "快手看视频金币已取得领取回执，到账可能延迟",
+                              workflow_id="daily", step_id="领取看视频金币",
+                              evidence_target_id=receipt.target_id)
+        return StepOutcome.success("快手看视频金币领取完成，应用提示到账可能延迟")
+
+
+@dataclass(frozen=True, slots=True)
 class KuaishouChestRewardTask:
     """旧版宝箱直接冷却；新版先领无广告奖励，再等待真实冷却回执。"""
 
@@ -881,8 +932,17 @@ def create_plugin() -> ComposedAppPlugin:
     tasks = create_daily_task_set(spec, navigation=navigation)
     tasks = replace(tasks, check_in=KuaishouCheckInTask(spec, navigation.go_task_page).run,
                     duration_reward=KuaishouChestRewardTask(spec, navigation).run)
+    pending = KuaishouPendingWatchRewardTask(navigation)
     return create_daily_plugin(
         spec,
         navigation=navigation,
         tasks=tasks,
+        ready_steps=lambda _: (StepDefinition(
+            "领取已有看视频金币", "领取已有看视频金币", pending.run,
+            task_scope=TaskScope.FULL_ONLY,
+        ),),
+        extra_steps=lambda _: (StepDefinition(
+            "领取看视频金币", "领取看视频金币", pending.run,
+            task_scope=TaskScope.FULL_ONLY,
+        ),),
     )
