@@ -329,6 +329,18 @@ def kuaishou_spec() -> AppSpec:
             coordinate_locator("投币活动右上角关闭", Point(.904, .205), priority=90),
         ),
     )
+    doubled_task_popup = PopupDismissSpec(
+        marker=target(
+            "快手翻倍任务推广弹窗",
+            text_locator("翻倍任务标题文本", "翻倍任务开启", region=Rect(.12, .32, .90, .46)),
+            ocr_locator("翻倍任务标题OCR", "翻倍任务开启", mode="exact",
+                        region=Rect(.12, .32, .90, .46), confidence=.45),
+        ),
+        close_target=target(
+            "快手关闭翻倍任务推广",
+            coordinate_locator("翻倍任务右上角关闭", Point(.904, .181), priority=90),
+        ),
+    )
 
     location_service_popup = PopupDismissSpec(
         marker=target(
@@ -403,7 +415,8 @@ def kuaishou_spec() -> AppSpec:
                     metadata={"ui_tree_source": tree_source},
                 ),
             ),
-            launch_intercepts=(location_service_popup, invite_popup, cash_invite_popup, coin_pool_popup),
+            launch_intercepts=(location_service_popup, invite_popup, cash_invite_popup, coin_pool_popup,
+                               doubled_task_popup),
             home_intercepts=(
                 PopupDismissSpec(
                     close_target=text_target(
@@ -416,6 +429,7 @@ def kuaishou_spec() -> AppSpec:
                 invite_popup,
                 cash_invite_popup,
                 coin_pool_popup,
+                doubled_task_popup,
             ),
             home_page=PageSpec(
                 "kuaishou.home",

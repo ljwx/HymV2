@@ -1638,17 +1638,16 @@ def test_failed_final_page_check_is_not_overridden_by_previous_arrival():
     assert session.taps == session.backs == 0
 
 
-@pytest.mark.parametrize('promotion', [True, False])
-def test_kuaishou_coin_pool_promotion_is_closed_but_signin_is_preserved(promotion):
+@pytest.mark.parametrize('title', ['瓜分百亿金币', '翻倍任务开启', '连续签到14天得11.4元'])
+def test_kuaishou_campaign_is_closed_but_signin_is_preserved(title):
     def nodes(s):
         if s.phase == 0:
-            title = '瓜分百亿金币' if promotion else '连续签到14天得11.4元'
             return TASK + (replace(label('title', title), bounds=Rect(.2, .35, .8, .42)),
                            label('signin', '立即签到'))
         return TASK + (label('signin', '立即签到'),)
     context, session, spec = setup(nodes)
     assert NavigationController(spec).go_task_page(context)
-    assert session.taps == int(promotion)
+    assert session.taps == int(title != '连续签到14天得11.4元')
     assert session.backs == 0
 
 
