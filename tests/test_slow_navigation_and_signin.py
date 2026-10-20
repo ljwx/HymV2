@@ -1406,6 +1406,27 @@ def test_audio_coin_pool_offer_is_closed_without_submitting_investment():
     assert session.taps == session.backs == 0
 
 
+@pytest.mark.parametrize('stuck', [False, True])
+def test_baidu_lite_hidden_native_footer_cannot_skip_fullscreen_source_recovery(stuck):
+    context, session, spec = setup(lambda _: (
+        replace(label('hidden-footer', '百度'), bounds=Rect(.02, .94, .20, .99)),
+    ), spec_factory=baidu_lite_spec)
+    original = session.observe
+    def observe(request):
+        result = original(request)
+        text = OcrText('全屏观看', Rect(.3, .60, .6, .65), 1, 'vision')
+        if session.backs and not stuck:
+            text = OcrText('百度', Rect(.02, .94, .20, .99), 1, 'vision')
+        return replace(result, observation=replace(result.observation, ocr_texts=(text,)))
+    navigation = BaiduLiteNavigationController(spec)
+    with patch.object(session, 'observe', side_effect=observe), \
+            patch.object(NavigationController, 'go_home', return_value=True), \
+            patch.object(NavigationController, 'hard_restart_app') as restart:
+        assert navigation.go_home(context, select_tab=False)
+    assert session.backs == 1 and session.taps == 0
+    assert restart.call_count == int(stuck)
+
+
 @pytest.mark.parametrize('stuck', [True, False])
 def test_audio_player_source_returns_first_and_restarts_only_if_still_stuck(stuck):
     def nodes(current):

@@ -709,7 +709,40 @@ class BaiduLiteNavigationController(NavigationController):
                              package_name=self.spec.identity.package_name),
         )
         current = context.actions.observe(include_ui_tree=False, include_screenshot=False)
-        if current is not None and context.actions.resolve_in(collection, current).found:
+        fullscreen = current is not None and context.actions.resolve_in(collection, current).found
+        if (not select_tab and current is not None and not fullscreen
+                and current.activity.package_name == self.spec.identity.package_name
+                and current.activity.activity_name.endswith("MainActivity")):
+            # 新版播放器也复用 MainActivity，原生树可能保留已经隐藏的底栏节点。
+            # 返回任务页前必须用当前画面确认底栏，不能直接点底部的“选集/下一集”。
+            visible_footer = replace(self.spec.navigation.home_marker, locators=tuple(
+                locator for locator in self.spec.navigation.home_marker.locators
+                if locator.kind is LocatorKind.OCR_TEXT
+            ))
+            video = self.spec.video
+            visual = context.actions.with_screenshot(current)
+            fullscreen = bool(
+                visual is not None and video is not None
+                and context.actions.resolve_in(video.feed_marker, visual).found
+                and not context.actions.resolve_in(visible_footer, visual).found
+            )
+            if fullscreen:
+                if not context.actions.press(SystemKey.BACK):
+                    return False
+                restored = context.actions.wait_for_any((visible_footer,), timeout=3)
+                if restored is None:
+                    progress = context.step_progress("baidu_lite.player_restore")
+                    if progress.get("restarted"):
+                        return False
+                    progress["restarted"] = True
+                    context.emit(
+                        "navigation.player.restart", "播放器来源恢复",
+                        "播放器返回后底栏仍未显示，本轮重启一次应用恢复任务入口",
+                        workflow_id="daily", status="recovering",
+                    )
+                    self.hard_restart_app(context)
+                fullscreen = False  # 已按返回或重启，不再重复返回。
+        if fullscreen:
             if not context.actions.press(SystemKey.BACK):
                 return False
             context.emit(
