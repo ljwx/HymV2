@@ -309,7 +309,7 @@ def kuaishou_spec() -> AppSpec:
         regex_locator("限时邀请现金标题", r"限时邀\s*1\s*位好友立得现金"),
         ocr_locator(
             "限时邀请现金标题OCR",
-            r"限时邀\s*1\s*位好[友互]立得现金",
+            r"限时邀\s*1\s*位好[友互]立得现[金全]",
             mode="regex",
             region=Rect(0.12, 0.36, 0.90, 0.46),
             confidence=0.4,

@@ -87,6 +87,16 @@ def context(actions):
 
 
 class RewardTaskTest(unittest.TestCase):
+    def test_cash_invite_actual_ocr_variant_remains_an_interference(self):
+        popup = next(p for p in kuaishou_spec().navigation.home_intercepts
+                     if p.marker is not None and p.marker.target_id == '快手限时邀请现金弹窗')
+        locator = HybridLocator(DeterministicRandom())
+        for text in ('限时邀1位好友立得现金', '限时邀1位好友立得现全'):
+            with self.subTest(text=text):
+                observation = Observation('device', ActivityInfo('com.kuaishou.nebula'),
+                    ocr_texts=(OcrText(text, Rect(.197, .395, .802, .426), .5, 'test'),))
+                self.assertTrue(locator.resolve(popup.marker, observation).found)
+
     def test_kuaishou_chest_variants_keep_claim_and_countdown_distinct(self):
         spec = kuaishou_spec().duration_reward
         locator = HybridLocator(DeterministicRandom())
