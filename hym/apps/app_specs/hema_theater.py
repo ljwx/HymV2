@@ -342,6 +342,11 @@ def hema_theater_spec() -> AppSpec:
             priority=20,
         ),
         ocr_locator(
+            "短剧集数窄区OCR", r"第\s*\d+\s*集", mode="regex",
+            # 第1集·全20集加长简介会使整行置信度降至 .3；窄区只取集数。
+            region=Rect(.02, .72, .14, .90), confidence=.4, priority=78,
+        ),
+        ocr_locator(
             "短剧集数局部OCR", r"第\s*\d+\s*集", mode="regex",
             # 长简介会拉低整行置信度；先单独识别左侧集数，不降低识别门槛。
             region=Rect(0.0, 0.72, 0.22, 0.90), confidence=0.4, priority=79,
@@ -664,7 +669,7 @@ def hema_theater_spec() -> AppSpec:
             item_identity_targets=(target(
                 "河马短剧剧名身份",
                 id_locator("短剧剧名身份ID", prefix + "tv_name_new"),
-                ocr_locator("短剧剧名身份OCR", r".+[〉›>]", mode="regex",
+                ocr_locator("短剧剧名身份OCR", r".+[〉›>＞]", mode="regex",
                             region=Rect(0.0, 0.70, 0.85, 0.86), confidence=0.4),
             ), target(
                 "河马短剧内容身份",
