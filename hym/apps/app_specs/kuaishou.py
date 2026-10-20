@@ -851,7 +851,7 @@ class KuaishouPendingWatchRewardTask:
         if not context.actions.exists(pending, timeout=0):
             return StepOutcome.skipped("当前没有可领取的快手看视频金币")
         progress = context.step_progress("kuaishou.pending_watch_reward")
-        if progress.get("submitted"):
+        if progress.get("submitted") and not progress.get("confirmed"):
             return StepOutcome.unconfirmed("本轮已提交看视频金币领取，不重复点击")
         claim = target(
             "快手看视频金币领取按钮",
@@ -862,6 +862,7 @@ class KuaishouPendingWatchRewardTask:
         if not context.actions.tap_target(claim, timeout=1):
             return StepOutcome.skipped("待领取金币按钮当前不可用")
         progress["submitted"] = True
+        progress["confirmed"] = False
         receipt = target(
             "快手看视频金币领取回执",
             text_locator("任务完成奖励文本", "任务完成奖励", region=Rect(.15, .28, .85, .38)),
@@ -870,6 +871,7 @@ class KuaishouPendingWatchRewardTask:
         )
         if not context.actions.exists(receipt, timeout=8):
             return StepOutcome.unconfirmed("已提交快手看视频金币领取，未取得完成回执")
+        progress["confirmed"] = True
         close = target(
             "快手关闭看视频领取回执",
             text_locator("继续赚钱文本", "继续赚钱", region=Rect(.20, .61, .80, .74)),

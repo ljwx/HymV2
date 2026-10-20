@@ -87,7 +87,7 @@ def context(actions):
 
 
 class RewardTaskTest(unittest.TestCase):
-    def test_kuaishou_pending_partial_progress_claims_once_after_receipt(self):
+    def test_kuaishou_pending_claims_new_earnings_only_after_previous_receipt(self):
         from hym.apps.app_specs.kuaishou import KuaishouPendingWatchRewardTask
         from unittest.mock import Mock
         actions = Mock()
@@ -99,8 +99,8 @@ class RewardTaskTest(unittest.TestCase):
         self.assertEqual(1, len(current.rewards))
         self.assertEqual(2, actions.tap_target.call_count)
         task.run(current)
-        self.assertEqual(2, actions.tap_target.call_count)
-        self.assertEqual(1, len(current.rewards))
+        self.assertEqual(4, actions.tap_target.call_count)
+        self.assertEqual(2, len(current.rewards))
 
     def test_kuaishou_pending_claim_without_receipt_is_not_confirmed_or_replayed(self):
         from hym.apps.app_specs.kuaishou import KuaishouPendingWatchRewardTask
