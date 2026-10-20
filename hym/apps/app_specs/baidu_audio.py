@@ -38,7 +38,7 @@ from hym.apps.targets import (
 )
 from hym.core.control import TaskScope
 from hym.core.events import EventLevel
-from hym.core.models import AppIdentity, Point, Rect, SystemKey, UiTreeSource, WorkflowStatus
+from hym.core.models import AppIdentity, Point, Rect, SwipeGesture, SystemKey, UiTreeSource, WorkflowStatus
 from hym.core.pages import ObservationProfile, PageSpec
 from hym.core.targets import TargetSpec
 from hym.runtime.ads import AdStateMachine
@@ -123,7 +123,31 @@ class BaiduAudioTaskPageNavigator:
     @navigation_operation
     def __call__(self, context: AppContext) -> bool:
         self._restore_player_source(context)
-        return self.base(context)
+        if not self.base(context):
+            return False
+        self._restore_rewards_header(context)
+        return True
+
+    def _restore_rewards_header(self, context: AppContext) -> None:
+        """固定区域红包定位前，先退出任务列表的悬浮收益栏状态。"""
+        sticky = target(
+            "百度畅听任务列表已下翻",
+            ocr_locator("任务列表悬浮现金栏", r"^现金\s*[:：]\s*\d+(?:\.\d+)?$",
+                        mode="regex", region=Rect(.32, .059, .57, .086), confidence=.45),
+        )
+        preserve = self.base.navigation.spec.navigation.task_preserve
+        for _ in range(3):
+            observation = context.actions.observe_for((sticky, *preserve), include_screenshot=True)
+            if observation is None or not context.actions.resolve_in(sticky, observation).found:
+                return
+            if any(context.actions.resolve_in(t, observation).found for t in preserve):
+                return
+            if not context.actions.swipe(SwipeGesture(Point(.50, .28), Point(.50, .84), .65)):
+                return
+            context.emit("navigation.task.scroll_top", "恢复奖励列表顶部",
+                         "任务列表处于下翻位置，先恢复红包与签到所在区域",
+                         workflow_id="daily", status="recovering")
+            context.timing.operation_delay()
 
     def _restore_player_source(self, context: AppContext) -> None:
         navigation = self.base.navigation

@@ -1362,6 +1362,27 @@ def test_baidu_audio_sticky_task_header_avoids_reentering_or_back_recovery():
     assert context.daily_value('check_in') is None
 
 
+@pytest.mark.parametrize('protected', [False, True])
+def test_audio_reward_navigation_restores_scrolled_rewards_but_preserves_signin(protected):
+    context, session, spec = setup(lambda _: (), spec_factory=baidu_audio_spec)
+    base = TaskPagePopupNavigator(NavigationController(spec), ())
+    navigator = BaiduAudioTaskPageNavigator(base)
+    original = session.observe
+    def observe(request):
+        result = original(request)
+        texts = [] if session.swipe_gestures else [
+            OcrText('现金：30.28', Rect(.331, .062, .532, .081), 1, 'vision')]
+        if protected:
+            texts.append(OcrText('今日签到+1188金币', Rect(.2, .18, .8, .21), 1, 'vision'))
+        return replace(result, observation=replace(result.observation, ocr_texts=tuple(texts)))
+    with patch.object(session, 'observe', side_effect=observe):
+        navigator._restore_rewards_header(context)
+    assert len(session.swipe_gestures) == int(not protected)
+    if not protected:
+        assert session.swipe_gestures[0].end.y > session.swipe_gestures[0].start.y
+    assert session.taps == session.backs == 0
+
+
 def test_baidu_audio_video_rewards_are_not_signin_evidence():
     context, session, spec = setup(lambda _: (
         label('offer', '连续看视频奖励'), label('tomorrow', '明日500金币已备好'),
