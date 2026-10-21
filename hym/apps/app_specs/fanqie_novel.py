@@ -86,8 +86,31 @@ def _chest_choice_panel() -> TargetSpec:
     return target(
         "番茄小说宝箱基础奖励选择面板",
         text_locator("宝箱基础选择标题文本", "请选择宝箱奖励"),
+        ocr_locator("宝箱基础选择标题窄区OCR", "请选择宝箱奖励", mode="exact",
+                    region=Rect(.20, .28, .80, .33), confidence=.4, priority=79),
         ocr_locator("宝箱基础选择标题OCR", "请选择宝箱奖励", mode="exact",
                     region=Rect(.15, .20, .85, .40), confidence=.35),
+    )
+
+
+def _reservation_popup() -> PopupDismissSpec:
+    return PopupDismissSpec(
+        marker=target(
+            "番茄小说预约礼包弹窗",
+            text_locator("预约礼包按钮文本", "预约最高领", contains=True),
+            ocr_locator("预约礼包标题OCR", "今日预约明日领取", mode="exact",
+                        region=Rect(.14, .26, .86, .31), confidence=.4),
+            ocr_locator("预约礼包提示OCR", "恭喜获得预约礼包", mode="exact",
+                        region=Rect(.20, .22, .80, .26), confidence=.4),
+            ocr_locator("十个红包推广标题OCR", r"^送你\s*\d+\s*个红包$", mode="regex",
+                        region=Rect(.20, .23, .80, .29), confidence=.4),
+        ),
+        close_target=target(
+            "番茄小说预约礼包弹窗关闭",
+            ocr_locator("预约礼包底部关闭OCR", r"^[×Xx✕✖]$", mode="regex",
+                        region=Rect(.40, .70, .60, .78), confidence=.3),
+            coordinate_locator("预约礼包底部关闭坐标", Point(.50, .74)),
+        ),
     )
 
 
@@ -309,9 +332,9 @@ def fanqie_novel_spec() -> AppSpec:
             home_tab=home_tab,
             task_entry=task_entry,
             task_marker=task_marker,
-            launch_intercepts=(meal_promotion,),
-            home_intercepts=(sign_in_panel, meal_promotion),
-            task_intercepts=(_jump_game_popup(), meal_promotion),
+            launch_intercepts=(meal_promotion, _reservation_popup()),
+            home_intercepts=(sign_in_panel, meal_promotion, _reservation_popup()),
+            task_intercepts=(_jump_game_popup(), meal_promotion, _reservation_popup()),
             task_preserve=(sign_in_panel.marker, _reading_reward_panel(), _chest_choice_panel()),
             reselect_home_tab=False,
             home_page=PageSpec(
@@ -562,7 +585,31 @@ class FanqieNovelContentTask:
 
 @dataclass(frozen=True, slots=True)
 class FanqieNovelCheckInTask(CheckInTask):
-    """复用公共等待和弹窗处理，广告阶段结束后独立核对签到结果。"""
+    """签到前避让自动宝箱，复用公共签到状态等待与回执核对。"""
+
+    def run(self, context: AppContext) -> StepOutcome:
+        # 宝箱可以在进入任务页时自动弹出；对签到而言它是遮挡，不能点击背后的入口。
+        # 只在签到观察中关闭它，独立宝箱任务仍保留选择面板并领取免费档。
+        obstruction = PopupDismissSpec(
+            marker=_chest_choice_panel(),
+            close_target=target(
+                "番茄小说签到前关闭宝箱选择",
+                ocr_locator("宝箱选择底部关闭OCR", r"^[×Xx✕✖]$", mode="regex",
+                            region=Rect(.40, .64, .60, .76), confidence=.3),
+                coordinate_locator("宝箱选择底部关闭坐标", Point(.50, .69)),
+            ),
+        )
+        scoped_spec = replace(self.app_spec, navigation=replace(
+            self.app_spec.navigation,
+            task_intercepts=(*self.app_spec.navigation.task_intercepts, obstruction),
+        ))
+        return CheckInTask.run(replace(self, app_spec=scoped_spec), context)
+
+    def _run_states(self, context, spec, checkpoint):
+        # 福利中心首屏被阅读卡片占满，签到行可能在屏外；复用有限查找，
+        # 查找只定位/滚动，真实提交与待确认动作仍由公共状态机限制。
+        self._find_check_in_row(context, spec)
+        return CheckInTask._run_states(self, context, spec, checkpoint)
 
 
 @dataclass(frozen=True, slots=True)
@@ -821,7 +868,12 @@ class FanqieNovelChestRewardTask:
         if not context.actions.tap_target(direct, timeout=2):
             return None
         progress["submitted"] = True
-        receipt = text_target("番茄小说基础宝箱到账", "恭喜获得开宝箱奖励", contains=True)
+        receipt = target(
+            "番茄小说基础宝箱到账",
+            text_locator("基础宝箱到账文本", "恭喜获得开宝箱奖励", contains=True),
+            ocr_locator("基础宝箱到账OCR", "恭喜获得开宝箱奖励",
+                        region=Rect(.18, .22, .82, .42), confidence=.35),
+        )
         cooldown = target(
             "番茄小说基础宝箱冷却",
             ocr_locator("基础宝箱冷却OCR", r"\d{1,2}:\d{2}\s*后(?:开|开启)", mode="regex",
@@ -1007,13 +1059,7 @@ def create_plugin() -> ComposedAppPlugin:
         coordinate_locator("加倍视频奖励底部关闭坐标", Point(0.50, 0.86)),
     )
     jump_game_popup = _jump_game_popup()
-    reservation_popup = PopupDismissSpec(
-        marker=text_target("番茄小说预约礼包弹窗", "预约最高领", contains=True),
-        close_target=target(
-            "番茄小说预约礼包弹窗关闭",
-            coordinate_locator("预约礼包底部关闭坐标", Point(0.50, 0.74)),
-        ),
-    )
+    reservation_popup = _reservation_popup()
     raffle_popup = PopupDismissSpec(
         marker=target(
             "番茄小说抽奖赢好礼弹窗",

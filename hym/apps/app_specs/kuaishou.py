@@ -445,7 +445,8 @@ def kuaishou_spec() -> AppSpec:
                 ),
                 metadata={"ui_tree_source": tree_source},
             ),),
-            task_intercepts=(location_service_popup, invite_popup, cash_invite_popup),
+            task_intercepts=(location_service_popup, invite_popup, cash_invite_popup,
+                             coin_pool_popup, doubled_task_popup),
             launch_dismiss=(
                 target(
                     "快手启动关闭",

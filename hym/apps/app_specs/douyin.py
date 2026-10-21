@@ -306,6 +306,20 @@ def douyin_spec() -> AppSpec:
             ),
         ),
     )
+    coupon_popup = PopupDismissSpec(
+        marker=target(
+            "抖音购物优惠券弹窗",
+            text_locator("优惠券弹窗标题文本", "恭喜获得优惠券"),
+            ocr_locator("优惠券弹窗标题OCR", "恭喜获得优惠券", mode="exact",
+                        region=Rect(.15, .20, .85, .38), confidence=.4),
+        ),
+        close_target=target(
+            "抖音关闭购物优惠券",
+            ocr_locator("优惠券底部关闭OCR", r"^[×Xx✕✖]$", mode="regex",
+                        region=Rect(.40, .68, .60, .82), confidence=.3),
+            coordinate_locator("优惠券底部关闭坐标", Point(.50, .742)),
+        ),
+    )
 
     return AppSpec(
         identity=AppIdentity("douyin", package_name, "抖音极速版", "1.0.0"),
@@ -316,7 +330,8 @@ def douyin_spec() -> AppSpec:
             task_entry,
             task_marker,
             launch_intercepts=(dismiss_update,),
-            home_intercepts=(dismiss_update,),
+            home_intercepts=(dismiss_update, coupon_popup),
+            task_intercepts=(coupon_popup,),
             reselect_home_tab=False,
             home_page=PageSpec(
                 "douyin.home",

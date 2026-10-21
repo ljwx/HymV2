@@ -369,7 +369,13 @@ class AirtestPocoDeviceAdapter:
         def execute(manager) -> None:
             width, height = self._input_size(manager)
             position = (round(point.x * width), round(point.y * height))
-            manager.dev.touch(position, duration=duration_seconds)
+            if self.descriptor.metadata.get("tap_backend") == "adb":
+                # 按下/抬起在设备内完成，避免无线触摸通道将短点击拖成长按选中文本。
+                duration_ms = max(1, round(duration_seconds * 1000))
+                x, y = position
+                manager.dev.shell(f"input swipe {x} {y} {x} {y} {duration_ms}")
+            else:
+                manager.dev.touch(position, duration=duration_seconds)
 
         return self._run_action("tap", execute)
 

@@ -275,6 +275,29 @@ class AirtestPocoDeviceAdapterTest(unittest.TestCase):
         self.assertEqual(("touch", (504, 1382), .1), self.manager.dev.calls[0])
         self.assertEqual(("swipe", (360, 1152), (360, 288), .3), self.manager.dev.calls[1])
 
+    def test_device_side_tap_keeps_short_and_long_contact_durations(self):
+        self.manager.dev.get_current_resolution = lambda: (720, 1440)
+        adapter = AirtestPocoDeviceAdapter(
+            DeviceDescriptor("wireless-device", metadata={"tap_backend": "adb"}), manager=self.manager,
+        )
+        for duration, milliseconds in ((.09, 90), (1.2, 1200)):
+            with self.subTest(duration=duration):
+                self.manager.dev.calls.clear()
+                result = adapter.tap(Point(.7, .96), duration)
+                self.assertTrue(result.succeeded)
+                self.assertEqual([("shell", f"input swipe 504 1382 504 1382 {milliseconds}")],
+                                 self.manager.dev.calls)
+
+    def test_failed_system_tap_does_not_fall_back_and_repeat_submission(self):
+        self.manager.dev.shell = Mock(side_effect=RuntimeError("input acknowledgement lost"))
+        adapter = AirtestPocoDeviceAdapter(
+            DeviceDescriptor("wireless-device", metadata={"tap_backend": "adb"}), manager=self.manager,
+        )
+        result = adapter.tap(Point(.5, .5), .09)
+        self.assertFalse(result.succeeded)
+        self.manager.dev.shell.assert_called_once()
+        self.assertFalse(any(call[0] == "touch" for call in self.manager.dev.calls))
+
     def test_device_can_use_system_swipe_with_logical_coordinates(self):
         self.manager.dev.get_current_resolution = lambda: (720, 1440)
         adapter = AirtestPocoDeviceAdapter(

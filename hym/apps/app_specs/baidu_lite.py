@@ -303,6 +303,8 @@ def baidu_lite_spec() -> AppSpec:
             ),
         ),
         check_in=CheckInSpec(
+            # 新版完成面板只有右上叉号；确认后返回关闭，避免遮挡后续奖励与余额。
+            close_with_back=True,
             stages=(
                 CheckInStageSpec(
                     "打开签到面板",

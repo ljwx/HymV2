@@ -60,6 +60,14 @@ PyCharm 可直接运行根目录 `main.py`，流程日志会实时显示在 Run 
 
 配置优先级为“全局 `behavior` < 设备 `behavior` < App `behavior`”，因此可以统一调速，也可以只调整某台设备或某个 App。
 
+设备 `metadata.tap_backend: "adb"` 会把一次点击的按下、停留和抬起交给手机系统一次完成，保留 `touch_duration_*` 设置。无线触摸出现长按选字或按钮无响应时可使用；`swipe_backend: "adb"` 同样选择系统滑动。输入失败后不会切换通道重放领取动作。已确认 Poco 树持续不可用的设备可设置 `poco_tree_read_attempts: 0`，配合 `system_ui_tree_fallback_on_poco_failure`、`allow_partial_observation_on_ui_tree_failure`、`skip_system_ui_tree_after_poco_failure` 使用截图识别，避免每分钟再次等待无效 RPC。目标仍需在 App 规格中声明 OCR 或其他可用证据。
+
+设备或 App `options.ad_entry_timeout_seconds` 控制广告播放器入场的最长状态等待，当前两台按 25 秒预算处理（老设备继承 `page_ready_timeout_seconds`）。页面已出现时立即继续，不固定等满；未取得完成凭据的已提交广告不会因此重新提交。
+
+河马 `options.theater_player_ready_timeout_seconds` 默认 5 秒，只在已进入全屏播放器但页头未加载时等待顶部返回控件。发现首页底栏或业务弹层立即转交原导航，不等满预算。
+
+番茄签到会先查找屏外任务行，`options.check_in_search_swipes` 默认 2 次、最多 3 次。查找只滚动和定位，不提交奖励；已提交但待确认的签到仍保留原动作记录。
+
 慢设备可以在对应设备对象中增加 `options.page_wait_seconds`，统一延长点击导航入口后等待目标页面的最短时间；App 的同名 `options` 可以覆盖设备默认值：
 
 ```json
@@ -108,7 +116,7 @@ App 间休息与随机插空相互独立。只有一个 App 的工作流完整�
 - `uninterested_video_probability`：普通视频低概率快速划过的比例，当前默认 `0.08`。
 - `full_watch_attempt_probability`：普通视频进入较长完整观看尝试的比例，当前默认 `0.25`。
 - `uninterested_duration_*`、`full_watch_fallback_duration_*`：快速划过和完整观看尝试各自的时长分布。
-- `treat_unclassified_as_suspected_ad`：视频流存在但关键分类标记均未命中时，是否按疑似广告快速划过。快手已有真机推广证据，当前开启；抖音普通标记覆盖不足，当前关闭并按未分类内容保守浏览。
+- `treat_unclassified_as_suspected_ad`：视频流存在但关键分类标记均未命中时，是否按疑似广告快速划过。当前两台快手和抖音均关闭：原生树故障不等于广告，未知内容保守观看且默认不互动；明确的广告仍按广告节奏处理。
 - `suspected_ad_duration_*`：疑似广告的短暂停留分布，和明确广告、普通视频分别配置。
 - `normal/full_watch/long/unclassified_post_classification_min_seconds`：完成内容分类后至少继续停留多久，避免识别结束后立刻滑走。
 - `like_probability`、`comment_probability`、`works_probability`：点赞、查看评论、浏览作者作品的概率。

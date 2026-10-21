@@ -105,13 +105,22 @@
       "model": "ANA-AN00",
       "options": {
         "reward_efficiency_enabled": true,
+        "ad_entry_timeout_seconds": 25.0,
         "content_time_budget_seconds": 180.0,
         "optional_ad_time_budget_seconds": 90.0,
         "optional_ad_max_seconds": 75.0
       },
       "metadata": {
         "media_volume_max_percent": 25,
-        "swipe_backend": "adb"
+        "tap_backend": "adb",
+        "swipe_backend": "adb",
+        "poco_tree_read_attempts": 0,
+        "system_ui_tree_fallback_on_poco_failure": true,
+        "poco_restart_settle_seconds": 2.0,
+        "allow_partial_observation_on_ui_tree_failure": true,
+        "skip_system_ui_tree_after_poco_failure": true,
+        "screenshot_via_adb_subprocess": true,
+        "screenshot_timeout_seconds": 10.0
       },
       "apps": [
         {
@@ -155,7 +164,7 @@
             "inline_ad_duration_center": 1.5,
             "inline_ad_duration_max": 2.5,
             "inline_ad_duration_stddev": 0.33,
-            "treat_unclassified_as_suspected_ad": true,
+            "treat_unclassified_as_suspected_ad": false,
             "suspected_ad_duration_min": 1.0,
             "suspected_ad_duration_center": 2.0,
             "suspected_ad_duration_max": 4.0,
@@ -164,11 +173,11 @@
             "content_classify_delay_center": 1.2,
             "content_classify_delay_max": 1.8,
             "content_classify_delay_stddev": 0.2,
-            "unclassified_duration_min": 6.0,
-            "unclassified_duration_center": 9.0,
-            "unclassified_duration_max": 14.0,
-            "unclassified_duration_stddev": 2.0,
-            "unclassified_post_classification_min_seconds": 4.0,
+            "unclassified_duration_min": 10.0,
+            "unclassified_duration_center": 18.0,
+            "unclassified_duration_max": 30.0,
+            "unclassified_duration_stddev": 5.0,
+            "unclassified_post_classification_min_seconds": 5.0,
             "video_ocr_max_size": 960,
             "works_count_min": 1,
             "works_count_center": 3.0,
@@ -758,6 +767,7 @@
       "model": "BKL-AL20",
       "metadata": {
         "media_volume_max_percent": 25,
+        "tap_backend": "adb",
         "swipe_backend": "adb",
         "poco_tree_read_attempts": 0,
         "system_ui_tree_fallback_on_poco_failure": true,

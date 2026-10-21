@@ -299,7 +299,8 @@ class BehaviorTimingTest(unittest.TestCase):
             for app in device.apps
         }
 
-        self.assertTrue(primary_apps["kuaishou"].options["treat_unclassified_as_suspected_ad"])
+        # 原生树暂不可用不代表每条内容都是广告；保持正常停留，未知内容不互动。
+        self.assertFalse(primary_apps["kuaishou"].options["treat_unclassified_as_suspected_ad"])
         self.assertFalse(primary_apps["douyin"].options["treat_unclassified_as_suspected_ad"])
         self.assertFalse(slow_device_apps["kuaishou"].options["treat_unclassified_as_suspected_ad"])
         self.assertEqual(0.002, primary_apps["kuaishou"].options["follow_probability"])

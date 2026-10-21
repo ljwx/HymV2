@@ -7,7 +7,7 @@ import pytest
 
 from hym.apps.app_specs.common import TaskPagePopupNavigator, text_target
 from hym.apps.app_specs.kuaishou import KuaishouCheckInTask, KuaishouChestRewardTask, kuaishou_spec
-from hym.apps.app_specs.fanqie_novel import FanqieNovelCheckInTask, fanqie_novel_spec, _jump_game_popup, _sign_in_panel
+from hym.apps.app_specs.fanqie_novel import FanqieNovelCheckInTask, fanqie_novel_spec, _chest_choice_panel, _jump_game_popup, _sign_in_panel
 from hym.apps.app_specs.hema_theater import HemaCheckInPageNavigator, HemaCheckInTask, HemaNavigationController, hema_theater_spec
 from hym.apps.app_specs.douyin import DouyinPendingWatchRewardTask, douyin_spec
 from hym.apps.app_specs.baidu_audio import BaiduAudioCheckInTask, BaiduAudioTaskPageNavigator, BaiduAudioWorkflowBuilder, baidu_audio_spec
@@ -431,7 +431,8 @@ def test_fanqie_close_description_never_resolves_an_unrelated_clickable_button(p
 @pytest.mark.parametrize('popup_visible', [True, False])
 def test_fanqie_meal_campaign_close_requires_its_title(popup_visible):
     context, session, spec = setup(lambda _: (), spec_factory=fanqie_novel_spec)
-    popup = spec.navigation.task_intercepts[-1]
+    popup = next(item for item in spec.navigation.task_intercepts
+                 if item.marker.target_id == '番茄小说限时加餐活动弹窗')
     observation = Observation(context.device_id, session.activity, ocr_texts=(
         OcrText('吃饭还能赚金币', Rect(.30, .186, .70, .219), 1, 'vision'),
     ) if popup_visible else ())
@@ -958,6 +959,35 @@ def hema_signin_nodes(session):
     return (replace(label('done', '已签到'), bounds=Rect(.8, .36, .95, .45)),)
 
 
+@pytest.mark.parametrize('tap_delivers', [True, False])
+def test_hema_explicit_not_done_panel_allows_one_correction_and_keeps_history(tap_delivers):
+    def nodes(s):
+        if s.taps and tap_delivers:
+            return (replace(label('done', '明日签到可领'), bounds=Rect(.10, .38, .50, .42)),)
+        return (
+            replace(label('eligible', '今日签到可领'), bounds=Rect(.10, .38, .50, .42)),
+            replace(label('submit', '立即签到+1888金币'), bounds=Rect(.20, .67, .80, .71)),
+        )
+    context, session, spec = setup(nodes, spec_factory=hema_theater_spec, check_in_state_timeout_seconds=3)
+    context.mark_daily_action('check_in', DailyActionStatus.PENDING_CONFIRMATION,
+                              stage_id='提交今日签到', target_id='河马剧场立即签到')
+    session.clock.sleep(61)
+    clicked = []
+    original_tap = session.tap
+    def tap(point, duration):
+        clicked.append(point)
+        return original_tap(point, duration)
+    session.tap = tap
+
+    outcome = HemaCheckInTask(spec, lambda _: True).run(context)
+
+    assert outcome.status is (WorkflowStatus.SUCCESS if tap_delivers else WorkflowStatus.RETRYABLE_FAILURE)
+    record = context.action_records.read('check_in')
+    assert record['submission_attempts'] == 2
+    assert record['correction_attempts'] == 1
+    assert len([p for p in clicked if p.y > .6]) == 1
+
+
 def test_hema_opens_panel_before_committing_signin():
     context, session, spec = setup(hema_signin_nodes, spec_factory=hema_theater_spec)
     outcome = CheckInTask(spec, lambda _: True).run(context)
@@ -1117,6 +1147,25 @@ def test_kuaishou_calendar_entry_reopens_confirmation_without_replaying_submissi
     assert context.action_records.read('check_in')['submission_attempts'] == 1
     assert context.action_records.read('check_in')['correction_attempts'] == 0
     assert (context.daily_action_status('check_in') is DailyActionStatus.CONFIRMED) is receipt
+
+
+@pytest.mark.parametrize('title', ['瓜分百亿金币', '翻倍任务开启'])
+def test_kuaishou_signin_closes_promotion_arriving_after_navigation(title):
+    def nodes(s):
+        if s.taps >= 2:
+            return (label('done', '今日已签到'),)
+        if s.taps:
+            return (label('signin', '立即签到'),)
+        return (label('task', '任务中心'),
+                replace(label('promotion', title), bounds=Rect(.3, .37, .7, .40)),
+                label('behind', '立即签到'))
+    context, session, spec = setup(nodes, check_in_state_timeout_seconds=0)
+    spec = replace(spec, check_in=replace(spec.check_in, close_target=None, post_ad_target=None))
+    result = KuaishouCheckInTask(spec, lambda _: True).run(context)
+    assert result.status is WorkflowStatus.SUCCESS
+    assert session.taps == 2
+    assert session.swipe_gestures == []
+    assert context.action_records.read('check_in')['submission_attempts'] == 1
 
 
 @pytest.mark.parametrize('reveal_after', [0, 1, 2])
@@ -1288,6 +1337,8 @@ def test_hema_screen_back_is_gated_by_fullscreen_episode_without_overlays(scene,
     with patch.object(NavigationController, 'go_home', return_value=True):
         assert HemaNavigationController(spec).go_home(context)
     assert session.taps == expected_taps
+    if scene == 'overlay':
+        assert session.clock.sleeps == []
 
 
 def test_hema_episode_ocr_excludes_back_arrow_before_using_player_return():
@@ -1307,6 +1358,61 @@ def test_hema_episode_ocr_excludes_back_arrow_before_using_player_return():
         assert HemaNavigationController(spec).go_home(context)
     assert session.taps == 1
     assert any(e.event_type == 'navigation.player.back' for e in context.events.events)
+
+
+def test_hema_fullscreen_return_waits_for_delayed_episode_controls():
+    context, session, spec = setup(lambda _: (), spec_factory=hema_theater_spec)
+    session.activity = ActivityInfo(spec.identity.package_name, 'NewPlayDetailActivity')
+    started = session.clock.now()
+    header = replace(label('episode', '第1集'), bounds=Rect(.10, .045, .21, .075))
+    session.nodes = lambda s: ((header,) if (s.clock.now() - started).total_seconds() >= 2 else ())
+    with patch.object(NavigationController, 'go_home', return_value=True):
+        assert HemaNavigationController(spec).go_home(context)
+    assert session.taps == 1
+    assert 2 <= (session.action_at - started).total_seconds() <= 5
+    assert session.backs == 0
+
+
+def test_novel_chest_title_crop_excludes_dimmed_background_text():
+    context, session, _ = setup(lambda _: (), spec_factory=fanqie_novel_spec)
+    correct = OcrText('请选择宝箱奖励', Rect(.21, .29, .79, .32), 1, 'vision')
+    garbled = replace(correct, text='谏清选择宝箱奖励', confidence=.3)
+    def recognize(frame, region):
+        return (correct,) if region == Rect(.20, .28, .80, .33) else (garbled,)
+    context.actions.locator = HybridLocator(context.random, ocr_engine=SimpleNamespace(recognize=recognize))
+    observation = Observation(context.device_id, session.activity, screenshot=ImageFrame(1, 1, b'\0\0\0'))
+    assert context.actions.resolve_in(_chest_choice_panel(), observation).found
+    assert session.observations == session.taps == 0
+
+
+@pytest.mark.parametrize('promotion_text', ['恭喜获得预约礼包', '送你10个红包'])
+def test_novel_signin_handles_canvas_reservation_arriving_after_navigation(promotion_text):
+    context, session, spec = setup(lambda s: (
+        (label('done', '今日已签到'),) if s.taps >= 2 else (label('signin', '去签到'),)
+    ), spec_factory=fanqie_novel_spec, check_in_state_timeout_seconds=0)
+    original = session.observe
+    def observe(request):
+        result = original(request)
+        texts = (OcrText(promotion_text, Rect(.34, .24, .66, .25), 1, 'vision'),) if not session.taps else ()
+        return replace(result, observation=replace(result.observation, ocr_texts=texts))
+    spec = replace(spec, check_in=replace(spec.check_in, close_target=None))
+    with patch.object(session, 'observe', side_effect=observe):
+        result = FanqieNovelCheckInTask(spec, lambda _: True).run(context)
+    assert result.status is WorkflowStatus.ALREADY_DONE
+    assert session.taps == 2
+    assert session.backs == 0
+
+
+def test_audio_inserted_feed_ad_remains_a_recognizable_feed_without_episode_text():
+    context, session, spec = setup(lambda _: (), spec_factory=baidu_audio_spec)
+    header = OcrText('找剧', Rect(.16, .077, .26, .10), 1, 'vision')
+    ad_label = OcrText('广告', Rect(.645, .819, .72, .843), 1, 'vision')
+    observation = Observation(context.device_id, session.activity, ocr_texts=(header, ad_label))
+    assert context.actions.resolve_in(spec.video.feed_marker, observation).found
+    classification = VideoContentClassifier().classify(context, spec.video, observation)
+    assert classification.kind is VideoContentKind.AD
+    assert not classification.allow_interactions
+    assert session.observations == session.taps == 0
 
 
 def test_video_waits_for_delayed_feed_controls_after_swipe():
@@ -1461,18 +1567,27 @@ def test_fanqie_reading_reward_ignores_other_immediate_claim_without_challenge_t
 
 
 @pytest.mark.parametrize('receipt', [True, False])
-def test_fanqie_free_chest_is_independent_of_uncertain_ad_and_requires_receipt(receipt):
+@pytest.mark.parametrize('receipt_source', ['native', 'ocr'])
+def test_fanqie_free_chest_is_independent_of_uncertain_ad_and_requires_receipt(receipt, receipt_source):
     from hym.apps.app_specs.fanqie_novel import FanqieNovelChestRewardTask
     def nodes(session):
         if session.taps and receipt:
-            return (label('receipt', '恭喜获得开宝箱奖励'),)
+            return (label('receipt', '恭喜获得开宝箱奖励'),) if receipt_source == 'native' else ()
         return (label('choice', '请选择宝箱奖励'),
                 replace(label('free', '选107金币'), bounds=Rect(.17, .58, .39, .60)),
                 replace(label('ad', '选516金币'), bounds=Rect(.61, .58, .83, .60)))
     context, session, spec = setup(nodes, spec_factory=fanqie_novel_spec)
+    original = session.observe
+    def observe(request):
+        result = original(request)
+        texts = ((OcrText('恭喜获得开宝箱奖励', Rect(.25, .28, .75, .32), 1, 'vision'),)
+                 if receipt_source == 'ocr' and session.taps and receipt else ())
+        return replace(result, observation=replace(result.observation, ocr_texts=texts))
     context.mark_daily_action('optional_ad:番茄任务页宝箱', DailyActionStatus.UNCERTAIN)
     task = FanqieNovelChestRewardTask(spec, lambda _: True)
-    with patch.object(AdStateMachine, 'run', side_effect=AssertionError('免费宝箱不得观看广告')):
+    with patch.object(session, 'observe', side_effect=observe), patch.object(
+        AdStateMachine, 'run', side_effect=AssertionError('免费宝箱不得观看广告'),
+    ):
         result = task.run(context)
         assert result.status is (WorkflowStatus.SUCCESS if receipt else WorkflowStatus.NO_PROGRESS)
         if not receipt:
@@ -1595,6 +1710,36 @@ def test_baidu_lite_streak_and_tomorrow_calendar_are_not_daily_completion():
     current = context.actions.observe(include_ui_tree=True, include_screenshot=False)
     current = replace(current, ocr_texts=(OcrText('明天', Rect(.25, .45, .4, .5), 1.0, 'test'),))
     assert all(not context.actions.resolve_in(t, current).found for t in spec.check_in.success_targets)
+
+
+def test_fanqie_finds_signin_below_reading_cards_before_submitting_once():
+    context, session, spec = setup(lambda s: (
+        (label('page', '福利中心'),) if s.phase == 0 else
+        (label('entry', '去签到'),) if s.phase == 1 else
+        (label('submit', '看视频签到'),) if s.phase == 2 else
+        (label('done', '今日已签到'),)
+    ), spec_factory=fanqie_novel_spec, check_in_state_timeout_seconds=0)
+    spec = replace(spec, check_in=replace(spec.check_in, pre_ad_attempts=0, close_target=None,
+        stages=tuple(replace(stage, ad_after_action=False) for stage in spec.check_in.stages)))
+
+    outcome = FanqieNovelCheckInTask(spec, lambda _: True).run(context)
+
+    assert outcome.status is WorkflowStatus.SUCCESS
+    assert len(session.swipe_gestures) == 1
+    assert session.taps == 2
+    assert context.action_records.read('check_in')['submission_attempts'] == 1
+
+
+def test_fanqie_missing_signin_stops_after_bounded_search_without_submitting():
+    context, session, spec = setup(lambda _: (label('page', '福利中心'),),
+        spec_factory=fanqie_novel_spec, check_in_state_timeout_seconds=0, check_in_search_swipes=2)
+
+    outcome = FanqieNovelCheckInTask(spec, lambda _: True).run(context)
+
+    assert outcome.status is WorkflowStatus.NO_PROGRESS
+    assert len(session.swipe_gestures) == 2
+    assert session.taps == 0
+    assert context.action_records.read('check_in')['submission_attempts'] == 0
 
 
 def test_pending_fanqie_signin_is_not_confirmed_when_entry_disappears():
@@ -1947,13 +2092,30 @@ def test_wait_for_any_uses_one_observation_and_no_wait_for_ready_candidates():
     assert session.clock.now() == started
 
 
-def test_ad_entry_waits_for_delayed_player_before_starting_reward_wait():
+@pytest.mark.parametrize('options, delay, read_seconds', [
+    ({'page_ready_timeout_seconds': 5}, 3, 0),
+    # 真机首帧读取耗时 8 秒、播放器更晚出现，不能沿用 6 秒默认值提前退出。
+    ({'ad_entry_timeout_seconds': 25}, 10, 8),
+])
+def test_ad_entry_waits_for_delayed_player_before_starting_reward_wait(options, delay, read_seconds):
     from hym.apps.specs import AdSpec
     from hym.apps.app_specs.common import text_target
-    context, session, _ = setup(lambda _: (), page_ready_timeout_seconds=5)
+    context, session, _ = setup(lambda _: (), **options)
     started = session.clock.now()
+    original_observe = session.observe
+    def slow_observe(request):
+        session.clock.sleep(read_seconds)
+        return original_observe(request)
+    session.observe = slow_observe
+    wait_started = []
+    original_emit = context.emit
+    def emit(event_type, *args, **kwargs):
+        if event_type == 'ad.wait.started':
+            wait_started.append((session.clock.now() - started).total_seconds())
+        return original_emit(event_type, *args, **kwargs)
+    context.emit = emit
     session.nodes = lambda s: (
-        () if (s.clock.now() - started).total_seconds() < 3 else
+        () if (s.clock.now() - started).total_seconds() < delay else
         (label('ad', '广告倒计时'),) if s.phase == 0 else (label('done', '任务中心'),)
     )
     ad = AdSpec(start_markers=(text_target('广告播放', '广告倒计时'),),
@@ -1963,8 +2125,9 @@ def test_ad_entry_waits_for_delayed_player_before_starting_reward_wait():
     outcome = AdStateMachine().run(context, ad)
     assert outcome.status is WorkflowStatus.PARTIAL
     assert outcome.outputs['completion_verified'] is False
-    wait = next(e for e in context.events.events if e.event_type == 'ad.wait.started')
-    assert (wait.occurred_at - started).total_seconds() >= 3
+    assert len(wait_started) == 1
+    # 使用同一个模拟时钟核对入场等待；事件默认时间戳来自真实时钟。
+    assert delay <= wait_started[0] <= 25
 
 
 def test_wait_timeout_is_bounded_and_visual_fallback_is_throttled():
@@ -2259,6 +2422,83 @@ def test_baidu_safe_position_search_preserves_direct_signin_claim_panel(spec_fac
     assert CheckInTask(spec, lambda _: True)._find_check_in_row(context, spec.check_in, action_max_y=.70)
     assert session.phase == 0
     assert session.taps == 0
+
+
+def test_audio_treasure_campaign_is_closed_without_joining_the_game():
+    context, session, spec = setup(lambda s: (
+        (label('title', '寻宝得现金'), label('join-game', '开始寻宝')) if not s.taps else ()
+    ), spec_factory=baidu_audio_spec)
+    clicked = []
+    original_tap = session.tap
+    def tap(point, duration):
+        clicked.append(point)
+        return original_tap(point, duration)
+    session.tap = tap
+
+    assert NavigationController(spec).dismiss_launch(context) == 1
+    assert clicked == [Point(.87, .195)]
+    assert session.backs == 0
+
+
+def test_douyin_coupon_obstruction_is_closed_before_the_background_signin_action():
+    context, session, spec = setup(lambda s: (
+        (label('coupon', '恭喜获得优惠券'), label('shopping', '立即使用'), label('behind', '立即签到'))
+        if not s.taps else (replace(label('done', '今日已领'), bounds=Rect(.65, .25, .90, .30)),)
+    ), spec_factory=douyin_spec)
+    clicked = []
+    original_tap = session.tap
+    def tap(point, duration):
+        clicked.append(point)
+        return original_tap(point, duration)
+    session.tap = tap
+
+    result = CheckInTask(spec, lambda _: True).run(context)
+
+    assert result.status is WorkflowStatus.ALREADY_DONE
+    assert clicked == [Point(.50, .742)]
+    assert context.action_records.read('check_in')['submission_attempts'] == 0
+
+
+def test_lite_completed_signin_panel_is_closed_without_tapping_meal_or_reward_buttons():
+    context, session, spec = setup(lambda s: (
+        replace(label('tomorrow', '明日签到+1088金币'), bounds=Rect(.25, .17, .75, .21)),
+        replace(label('meal', '领吃饭补贴'), bounds=Rect(.20, .70, .80, .78)),
+    ), spec_factory=baidu_lite_spec)
+
+    result = CheckInTask(spec, lambda _: True).run(context)
+
+    assert result.status is WorkflowStatus.ALREADY_DONE
+    assert context.daily_action_status('check_in') is DailyActionStatus.CONFIRMED
+    assert session.backs == 1
+    assert session.taps == 0
+
+
+def test_fanqie_chest_obstruction_is_closed_before_signin_without_submitting_an_ad():
+    context, session, spec = setup(lambda s: (
+        (label('done', '明日再来'),) if s.taps >= 3 else
+        (label('submit', '看视频签到'),) if s.taps == 2 else
+        (label('open', '去签到'),) if s.taps == 1 else (
+            label('choice', '请选择宝箱奖励'), label('background-signin', '去签到'),
+        )
+    ), spec_factory=fanqie_novel_spec, check_in_state_timeout_seconds=0)
+    # 广告等待另有测试；这里只验证遮挡、导航与真实提交的次序。
+    spec = replace(spec, check_in=replace(spec.check_in, pre_ad_attempts=0, close_target=None,
+        stages=tuple(replace(stage, ad_after_action=False) for stage in spec.check_in.stages)))
+    clicked = []
+    original_tap = session.tap
+    def tap(point, duration):
+        clicked.append(point)
+        return original_tap(point, duration)
+    session.tap = tap
+
+    result = FanqieNovelCheckInTask(spec, lambda _: True).run(context)
+
+    assert result.status is WorkflowStatus.SUCCESS
+    assert clicked[0] == Point(.50, .69)
+    assert session.taps == 3
+    assert context.action_records.read('check_in')['submission_attempts'] == 1
+    assert all(p.marker.target_id != '番茄小说宝箱基础奖励选择面板'
+               for p in spec.navigation.task_intercepts)
 
 
 def test_lite_chest_choice_obstruction_is_closed_before_background_signin_is_clicked():

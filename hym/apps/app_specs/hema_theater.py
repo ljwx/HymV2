@@ -242,9 +242,15 @@ class HemaNavigationController(NavigationController):
                 if (not context.actions.resolve_in(fullscreen, current).found
                         or context.actions.resolve_in(home_tab, current).found
                         or any(context.actions.resolve_in(marker, current).found for marker in blockers)):
-                    return None
-                return current if context.actions.resolve_in(header, current).found else None
-            observation = context.actions.wait_until((header, home_tab, *blockers), player_ready, timeout=0)
+                    return False, current
+                return (True, current) if context.actions.resolve_in(header, current).found else None
+            # Activity 先出现、页头稍后加载时，不能把全屏页误当作带底栏的首页。
+            state = context.actions.wait_until(
+                (header, home_tab, *blockers), player_ready,
+                timeout=max(0.0, float(context.option("theater_player_ready_timeout_seconds", 5.0))),
+            )
+            if state is not None and state[0]:
+                observation = state[1]
         if observation is not None:
             resolved = context.actions.resolve_in(back, observation)
             if resolved.target is None or not context.actions.tap_resolved(resolved.target):
@@ -494,6 +500,15 @@ def hema_theater_spec() -> AppSpec:
             ),
         ),
         check_in=CheckInSpec(
+            # 点击可能被系统当成长按；只有两次新观察明确显示“今日可领”才允许一次补交。
+            retry_pending_once_if_not_done=True,
+            not_done_targets=(target(
+                "河马剧场今日仍可签到",
+                text_locator("签到面板今日可领文本", "今日签到可领",
+                             region=Rect(.10, .35, .55, .46)),
+                ocr_locator("签到面板今日可领OCR", "今日签到可领", mode="exact",
+                            region=Rect(.10, .35, .55, .46), confidence=.4),
+            ),),
             stages=(
                 CheckInStageSpec(
                     "领取新人签到",
