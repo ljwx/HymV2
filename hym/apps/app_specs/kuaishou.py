@@ -105,6 +105,8 @@ def _chest_receipt_popup():
         marker=target(
             "快手宝箱已到账结果弹窗",
             text_locator("开宝箱奖励已到账文本", "开宝箱奖励已到账"),
+            ocr_locator("开宝箱到账标题局部OCR", "开宝箱奖励已到账", mode="exact",
+                        region=Rect(.20, .27, .80, .32), confidence=.4, priority=79),
             ocr_locator("开宝箱奖励已到账OCR", "开宝箱奖励已到账", mode="exact",
                         region=Rect(.15, .22, .90, .35), confidence=.4),
         ),
@@ -446,7 +448,7 @@ def kuaishou_spec() -> AppSpec:
                 metadata={"ui_tree_source": tree_source},
             ),),
             task_intercepts=(location_service_popup, invite_popup, cash_invite_popup,
-                             coin_pool_popup, doubled_task_popup),
+                             coin_pool_popup, doubled_task_popup, _chest_receipt_popup()),
             launch_dismiss=(
                 target(
                     "快手启动关闭",
@@ -921,15 +923,47 @@ class KuaishouChestRewardTask:
         if not self.navigation.go_task_page(context):
             return StepOutcome.failure("领取快手宝箱时无法进入任务页")
         choice = _chest_choice_marker()
-        if not context.actions.exists(choice, timeout=0):
+        popups = tuple(popup for popup in self.spec.navigation.task_intercepts if popup.marker is not None)
+        expected = (choice, chest.success_target)
+        def wait_state(timeout):
+            def evaluate(observation):
+                close = self.navigation.find_popup_close_in(context, popups, observation)
+                if close is not None:
+                    return "popup", close
+                for goal in expected:
+                    resolved = context.actions.resolve_in(goal, observation)
+                    if resolved.found:
+                        return goal.target_id, resolved.target
+                return None
+            return context.actions.wait_until(
+                (*expected, *(p.marker for p in popups), *(p.close_target for p in popups)),
+                evaluate, timeout=timeout,
+            )
+        # 推广可能在导航验收后才出现；只有确认并关闭了干扰才允许补点一次。
+        # 每次补点前先重新检查选择面板/冷却，不能重放已经领取的宝箱。
+        result = wait_state(0)
+        submitted = False
+        for _ in range(2):
+            if result is not None and result[0] == "popup":
+                if not context.actions.tap_resolved(result[1]):
+                    return StepOutcome.failure("快手宝箱被推广遮挡，关闭失败")
+                self.navigation.emit_popup_dismissed(context, result[1].target_id)
+                result = wait_state(0)
+            if result is not None:
+                break
             if not context.actions.tap_target(chest.reward_target, timeout=2):
                 return StepOutcome.skipped("当前没有可领取的快手宝箱")
-            result = context.actions.wait_for_any((choice, chest.success_target), timeout=8)
+            submitted = True
+            result = wait_state(8)
             if result is None:
                 return StepOutcome.failure("点击宝箱后没有识别到选择面板或冷却回执")
-            choose_direct = result[0].target_id == choice.target_id
-        else:
-            choose_direct = True
+            if result[0] != "popup":
+                break
+        if result is None or result[0] == "popup":
+            return StepOutcome.failure("快手宝箱仍被推广遮挡，停止重复点击")
+        choose_direct = result[0] == choice.target_id
+        if not choose_direct and not submitted:
+            return StepOutcome.skipped("快手宝箱仍在冷却，当前没有新领取")
         if choose_direct:
             direct = target(
                 "快手宝箱直接领取",

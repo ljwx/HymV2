@@ -9,9 +9,9 @@ from hym.apps.app_specs.common import TaskPagePopupNavigator, text_target
 from hym.apps.app_specs.kuaishou import KuaishouCheckInTask, KuaishouChestRewardTask, kuaishou_spec
 from hym.apps.app_specs.fanqie_novel import FanqieNovelCheckInTask, fanqie_novel_spec, _chest_choice_panel, _jump_game_popup, _sign_in_panel
 from hym.apps.app_specs.hema_theater import HemaCheckInPageNavigator, HemaCheckInTask, HemaNavigationController, hema_theater_spec
-from hym.apps.app_specs.douyin import DouyinPendingWatchRewardTask, douyin_spec
+from hym.apps.app_specs.douyin import DouyinBalancePageNavigator, DouyinPendingWatchRewardTask, douyin_spec
 from hym.apps.app_specs.baidu_audio import BaiduAudioCheckInTask, BaiduAudioTaskPageNavigator, BaiduAudioWorkflowBuilder, baidu_audio_spec
-from hym.apps.app_specs.baidu_lite import BaiduCheckInNavigator, BaiduLiteNavigationController, baidu_lite_spec
+from hym.apps.app_specs.baidu_lite import BaiduCheckInNavigator, BaiduChestRewardTask, BaiduLiteNavigationController, baidu_lite_spec
 from hym.apps.specs import AdSpec, CheckInStageSpec, InteractionSpec, PopupDismissSpec
 from hym.apps.targets import ocr_locator, target, text_locator
 from hym.core.config import AppRunSettings, BehaviorSettings
@@ -22,7 +22,7 @@ from hym.runtime.actions import ActionController
 from hym.runtime.behavior import BehaviorTiming
 from hym.runtime.context import AppContext, DailyActionStatus
 from hym.runtime.navigation import NavigationController
-from hym.runtime.rewards import CheckInTask
+from hym.runtime.rewards import BalanceTask, CheckInTask
 from hym.runtime.ads import AdStateMachine
 from hym.runtime.video import VideoContentClassifier, VideoContentKind, VideoContentTask
 from hym.runtime.workflow import StepOutcome
@@ -1373,6 +1373,24 @@ def test_hema_fullscreen_return_waits_for_delayed_episode_controls():
     assert session.backs == 0
 
 
+@pytest.mark.parametrize('overlay', [False, True])
+def test_hema_rechecks_fullscreen_that_opens_during_home_recovery(overlay):
+    context, session, spec = setup(lambda _: (), spec_factory=hema_theater_spec)
+    header = replace(label('episode', '第1集'), bounds=Rect(.10, .045, .21, .075))
+    blocker = text_target('待领奖面板', '领取弹层')
+    spec = replace(spec, navigation=replace(spec.navigation, task_preserve=(blocker,)))
+    calls = []
+    def recover(*args, **kwargs):
+        calls.append(session.taps)
+        session.activity = ActivityInfo(spec.identity.package_name, 'NewPlayDetailActivity')
+        session.nodes = lambda _: (header, label('overlay', '领取弹层')) if overlay else (header,)
+        return len(calls) == 2
+    with patch.object(NavigationController, 'go_home', side_effect=recover):
+        assert HemaNavigationController(spec).go_home(context) is (not overlay)
+    assert session.taps == int(not overlay)
+    assert len(calls) == (1 if overlay else 2)
+
+
 def test_novel_chest_title_crop_excludes_dimmed_background_text():
     context, session, _ = setup(lambda _: (), spec_factory=fanqie_novel_spec)
     correct = OcrText('请选择宝箱奖励', Rect(.21, .29, .79, .32), 1, 'vision')
@@ -1469,7 +1487,8 @@ def test_baidu_audio_sticky_task_header_avoids_reentering_or_back_recovery():
 
 
 @pytest.mark.parametrize('protected', [False, True])
-def test_audio_reward_navigation_restores_scrolled_rewards_but_preserves_signin(protected):
+@pytest.mark.parametrize('sticky', [False, True])
+def test_audio_reward_navigation_restores_scrolled_rewards_but_preserves_signin(protected, sticky):
     context, session, spec = setup(lambda _: (), spec_factory=baidu_audio_spec)
     base = TaskPagePopupNavigator(NavigationController(spec), ())
     navigator = BaiduAudioTaskPageNavigator(base)
@@ -1477,7 +1496,8 @@ def test_audio_reward_navigation_restores_scrolled_rewards_but_preserves_signin(
     def observe(request):
         result = original(request)
         texts = [] if session.swipe_gestures else [
-            OcrText('现金：30.28', Rect(.331, .062, .532, .081), 1, 'vision')]
+            OcrText('现金：30.28', Rect(.331, .062, .532, .081), 1, 'vision') if sticky else
+            OcrText('精选福利', Rect(.08, .11, .30, .14), 1, 'vision')]
         if protected:
             texts.append(OcrText('今日签到+1188金币', Rect(.2, .18, .8, .21), 1, 'vision'))
         return replace(result, observation=replace(result.observation, ocr_texts=tuple(texts)))
@@ -1968,6 +1988,80 @@ def test_kuaishou_download_upsell_can_be_closed_without_accepting_the_extra_rewa
     assert not any(context.actions.resolve_in(t, observation).found for t in ad.exit_prompt_continue_targets)
 
 
+@pytest.mark.parametrize('receipt_after_close', [False, True])
+def test_kuaishou_chest_recovers_one_late_promotion_and_checks_receipt_before_replay(receipt_after_close):
+    def nodes(s):
+        if s.phase == 1:
+            return TASK + (replace(label('promotion', '翻倍任务开启'), bounds=Rect(.2, .36, .8, .40)),)
+        if s.phase >= (2 if receipt_after_close else 3):
+            return TASK + (replace(label('cooldown', '00:55领69'), bounds=Rect(.8, .88, .98, .93)),)
+        return TASK + (replace(label('chest', '点击领69'), bounds=Rect(.8, .88, .98, .93)),)
+    context, session, spec = setup(nodes)
+
+    outcome = KuaishouChestRewardTask(spec, NavigationController(spec)).run(context)
+
+    assert outcome.status is WorkflowStatus.SUCCESS
+    assert session.taps == (2 if receipt_after_close else 3)  # 一次关闭，最多补点一次。
+    assert sum(e.event_type == 'reward.claim.confirmed' for e in context.events.events) == 1
+
+
+def test_kuaishou_existing_chest_cooldown_is_not_counted_as_another_claim():
+    context, session, spec = setup(lambda _: TASK + (
+        replace(label('cooldown', '00:55领69'), bounds=Rect(.8, .88, .98, .93)),
+    ))
+
+    outcome = KuaishouChestRewardTask(spec, NavigationController(spec)).run(context)
+
+    assert outcome.status is WorkflowStatus.SKIPPED
+    assert session.taps == 0
+    assert not any(e.event_type == 'reward.claim.confirmed' for e in context.events.events)
+
+
+def test_kuaishou_dismisses_confirmed_chest_receipt_on_task_navigation():
+    context, session, spec = setup(lambda s: TASK + ((label('receipt', '开宝箱奖励已到账'),)
+                                                    if not s.taps else ()))
+    assert NavigationController(spec).go_task_page(context)
+    assert session.taps == 1
+    assert session.backs == 0
+    assert not any(e.event_type == 'reward.claim.confirmed' for e in context.events.events)
+
+
+def test_kuaishou_chest_receipt_title_crop_excludes_the_treasure_graphic():
+    context, session, spec = setup(lambda _: ())
+    receipt = OcrText('开宝箱奖励已到账', Rect(.30, .28, .70, .303), 1, 'vision')
+    def recognize(frame, region):
+        return (receipt,) if region == Rect(.20, .27, .80, .32) else ()
+    context.actions.locator = HybridLocator(context.random, ocr_engine=SimpleNamespace(recognize=recognize))
+    observation = Observation(context.device_id, session.activity, screenshot=ImageFrame(1, 1, b'\0\0\0'))
+    close = NavigationController.find_popup_close_in(context, spec.navigation.task_intercepts, observation)
+    assert close is not None and close.target_id == '快手关闭宝箱已到账结果'
+    assert session.taps == session.backs == 0
+
+
+@pytest.mark.parametrize('receipt', ['04:59后开', '04:52', None])
+def test_baidu_free_chest_works_after_uncertain_ad_and_needs_a_receipt(receipt):
+    def nodes(s):
+        if s.taps:
+            return (replace(label('cooldown', receipt), bounds=Rect(.8, .85, .98, .9)),) if receipt else ()
+        return (label('choice', '请选择宝箱奖励'),
+                replace(label('free', '选25金币'), bounds=Rect(.12, .55, .42, .58)),
+                replace(label('ad', '选999金币'), bounds=Rect(.58, .55, .88, .58)))
+    context, session, spec = setup(nodes, spec_factory=baidu_lite_spec)
+    navigation = Mock(return_value=True)
+    with patch('hym.apps.app_specs.baidu_lite.run_optional_ad') as ad:
+        outcome = BaiduChestRewardTask(spec, navigation).run(context)
+        ad.assert_not_called()
+    assert outcome.status is (WorkflowStatus.SUCCESS if receipt else WorkflowStatus.NO_PROGRESS)
+    assert session.taps == 1
+    navigation.assert_not_called()
+    assert sum(e.event_type == 'reward.claim.confirmed' for e in context.events.events) == int(bool(receipt))
+    if not receipt:
+        session.nodes = nodes
+        session.taps = 0  # 下一轮仍有按钮，也不能重放待确认提交。
+        BaiduChestRewardTask(spec, navigation).run(context)
+        assert session.taps == 0
+
+
 @pytest.mark.parametrize('receipt_delay', [3, None])
 def test_douyin_waits_for_delayed_watch_reward_without_repeating_claim(receipt_delay):
     def nodes(s):
@@ -1982,6 +2076,165 @@ def test_douyin_waits_for_delayed_watch_reward_without_repeating_claim(receipt_d
     assert outcome.status is (WorkflowStatus.SUCCESS if receipt_delay is not None else WorkflowStatus.RETRYABLE_FAILURE)
     rewards = [event for event in context.events.events if event.event_type == 'reward.claim.confirmed']
     assert len(rewards) == int(receipt_delay is not None)
+
+
+def test_douyin_watch_receipt_uses_title_crop_when_vision_confuses_the_large_panel():
+    def nodes(s):
+        if s.phase == 0:
+            return (replace(label('claim', '立即领取'), bounds=Rect(.7, .28, .9, .34)),)
+        return (replace(label('collect', '开心收下'), bounds=Rect(.3, .64, .7, .68)),)
+    context, session, _ = setup(nodes, spec_factory=douyin_spec)
+    observe = session.observe
+    def with_image(request):
+        result = observe(request)
+        return replace(result, observation=replace(
+            result.observation, screenshot=ImageFrame(1, 1, b'\0\0\0'),
+        ))
+    session.observe = with_image
+    def recognize(frame, region):
+        if session.phase != 1:
+            return ()
+        # 2026-10-22 新设备实图：大区域把标题误认成下方的宣传文案。
+        if region == Rect(.18, .32, .82, .39):
+            return (OcrText('恭喜获得看视频奖励', Rect(.237, .340, .761, .366), 1, 'vision'),)
+        return (OcrText('今日看视频还可再赚17', Rect(.233, .339, .776, .368), 1, 'vision'),)
+    context.actions.locator = HybridLocator(context.random, ocr_engine=SimpleNamespace(recognize=recognize))
+
+    outcome = DouyinPendingWatchRewardTask(lambda _: True).run(context)
+
+    assert outcome.status is WorkflowStatus.SUCCESS
+    assert session.taps == 2
+    assert sum(e.event_type == 'reward.claim.confirmed' for e in context.events.events) == 1
+
+
+def test_douyin_cash_uses_local_crop_when_wide_ocr_has_low_confidence():
+    context, session, spec = setup(lambda _: (), spec_factory=douyin_spec)
+    def recognize(frame, region):
+        # 同一张老设备实图的 13.90，大区域置信度 0.3，局部区域为 1.0。
+        confidence = 1 if region == Rect(.47, .15, .73, .20) else .3
+        return (OcrText('13.90', Rect(.497, .161, .717, .199), confidence, 'vision'),)
+    context.actions.locator = HybridLocator(context.random, ocr_engine=SimpleNamespace(recognize=recognize))
+    observation = Observation(context.device_id, session.activity,
+                              screenshot=ImageFrame(1, 1, b'\0\0\0'))
+    cash = next(asset.target for asset in spec.balance.assets if asset.asset_key == 'cash')
+    previous = replace(cash, locators=tuple(l for l in cash.locators if '局部OCR' not in l.strategy_id))
+
+    assert not context.actions.resolve_in(previous, observation).found
+    resolved = context.actions.resolve_in(cash, observation)
+    assert resolved.found and resolved.target.evidence == '13.90'
+    assert resolved.target.strategy_id == '顶部现金数字局部OCR'
+
+
+def test_douyin_balance_returns_to_account_card_before_reading_scrolled_task_numbers():
+    def nodes(s):
+        if not s.taps:
+            return (
+                replace(label('top', '返回顶部'), bounds=Rect(.8, .04, .95, .08)),
+                replace(label('date', '距10月29日签：'), bounds=Rect(.08, .16, .35, .20)),
+                replace(label('days', '结束还剩7天'), bounds=Rect(.45, .16, .70, .20)),
+            )
+        return (
+            replace(label('header', '现金收益'), bounds=Rect(.48, .13, .65, .145)),
+            replace(label('coin', '83'), bounds=Rect(.12, .16, .30, .20)),
+            replace(label('cash', '14.23'), bounds=Rect(.48, .16, .70, .20)),
+        )
+    context, session, spec = setup(nodes, spec_factory=douyin_spec)
+    navigator = DouyinBalancePageNavigator(lambda _: True)
+    observe_for = context.actions.observe_for
+    context.actions.observe_for = lambda *args, **kwargs: replace(
+        observe_for(*args, **kwargs), screenshot=ImageFrame(1, 1, b'\0\0\0'),
+    )
+
+    result = BalanceTask(spec, navigator).run(context)
+
+    assert result.status is WorkflowStatus.SUCCESS
+    assert session.taps == 1
+    records = [e for e in context.events.events if e.event_type == 'reward.balance.recorded']
+    assert [v['amount_minor'] for v in records[0].data['balances']] == [83, 1423]
+
+
+def test_douyin_fresh_claim_button_corrects_yesterday_cached_tomorrow_label_without_replaying_submission():
+    def nodes(s):
+        if s.phase == 0:
+            return (replace(label('entry', '去签到'), bounds=Rect(.75, .55, .95, .59)),)
+        if s.phase == 1:
+            return (
+                replace(label('title', '新人签到 领大额金币'), bounds=Rect(.25, .27, .75, .31)),
+                replace(label('claim', '立即签到+14900金币'), bounds=Rect(.25, .64, .75, .69)),
+            )
+        return ()
+    context, session, spec = setup(nodes, spec_factory=douyin_spec)
+    observe = session.observe
+    def with_ocr(request):
+        result = observe(request)
+        evidence = (
+            (OcrText('新人签到领金币', Rect(.12, .54, .54, .58), 1, 'vision'),) if session.phase == 0 else
+            (OcrText('明日签到+2900金币', Rect(.25, .26, .75, .30), 1, 'vision'),) if session.phase >= 2 else ()
+        )
+        return replace(result, observation=replace(result.observation, ocr_texts=evidence))
+    session.observe = with_ocr
+    context.mark_daily('check_in', True)
+    context.mark_daily_action('check_in', DailyActionStatus.CONFIRMED,
+                              evidence='明天领', evidence_target_id='抖音签到成功')
+
+    result = CheckInTask(spec, lambda _: True).run(context)
+
+    assert result.status is WorkflowStatus.SUCCESS
+    assert session.taps == 2  # 打开面板、提交，昨日缓存没有实际提交次数。
+    record = context.action_records.read('check_in')
+    assert record['submission_attempts'] == 1 and record['correction_attempts'] == 0
+    assert record['status'] == DailyActionStatus.CONFIRMED.value
+
+
+@pytest.mark.parametrize('asset,text,bounds', [
+    ('coin', '距10月29日签：', Rect(.08, .16, .35, .20)),
+    ('cash', '吉束还剩7天', Rect(.45, .16, .70, .20)),
+])
+def test_douyin_balance_rejects_date_and_remaining_days_in_numeric_regions(asset, text, bounds):
+    context, session, spec = setup(lambda _: (), spec_factory=douyin_spec)
+    observation = Observation(context.device_id, session.activity,
+                              ocr_texts=(OcrText(text, bounds, 1, 'vision'),))
+    goal = next(item.target for item in spec.balance.assets if item.asset_key == asset)
+
+    assert not context.actions.resolve_in(goal, observation).found
+    assert not context.actions.resolve_in(spec.balance.page_marker, observation).found
+
+
+@pytest.mark.parametrize('factory', [baidu_lite_spec, baidu_audio_spec])
+def test_baidu_balance_rejects_promotional_amounts_after_account_card_scrolls_away(factory):
+    context, session, spec = setup(lambda _: (), spec_factory=factory)
+    bad = Observation(context.device_id, session.activity, ocr_texts=(
+        OcrText('看满20分钟，最高得', Rect(.04, .14, .36, .16), 1, 'vision'),
+        OcrText('43200金币', Rect(.39, .13, .65, .15), 1, 'vision'),
+    ))
+    assert not context.actions.resolve_in(spec.balance.page_marker, bad).found
+    for asset in spec.balance.assets:
+        assert not context.actions.resolve_in(asset.target, bad).found
+    good = replace(bad, ocr_texts=(
+        OcrText('现金收益(元)', Rect(.4, .08, .65, .10), 1, 'vision'),
+        OcrText('2583', Rect(.04, .12, .30, .15), 1, 'vision'),
+        OcrText('30.8', Rect(.4, .12, .62, .15), 1, 'vision'),
+    ))
+    assert context.actions.resolve_in(spec.balance.page_marker, good).found
+    assert all(context.actions.resolve_in(asset.target, good).found for asset in spec.balance.assets)
+
+
+def test_fanqie_balance_header_remains_recognizable_behind_expected_signin_panel():
+    context, session, spec = setup(lambda _: (), spec_factory=fanqie_novel_spec)
+    def recognize(frame, region):
+        if region == Rect(.36, .12, .62, .16):
+            return (OcrText('现金收益（元）＞', Rect(.380, .133, .583, .148), .5, 'vision'),)
+        return ()  # 当天带签到面板的全屏 OCR 未返回账户卡片标题。
+    context.actions.locator = HybridLocator(context.random, ocr_engine=SimpleNamespace(recognize=recognize))
+    observation = Observation(context.device_id, session.activity,
+                              screenshot=ImageFrame(1, 1, b'\0\0\0'))
+    marker = spec.balance.page_marker
+    previous = replace(marker, locators=tuple(l for l in marker.locators if '局部OCR' not in l.strategy_id))
+
+    assert not context.actions.resolve_in(previous, observation).found
+    resolved = context.actions.resolve_in(marker, observation)
+    assert resolved.found and resolved.target.strategy_id == '现金收益标题局部OCR'
+    assert session.taps == session.backs == 0
 
 
 @pytest.mark.parametrize('popup_present', [True, False])

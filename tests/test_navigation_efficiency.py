@@ -227,6 +227,31 @@ class NavigationEfficiencyTest(unittest.TestCase):
         self.navigation = NavigationController(self.spec)
         self.video = VideoContentTask(self.spec.identity, self.spec.video, self.navigation)
 
+    def test_task_page_lost_during_settling_uses_latest_page_before_reentry(self):
+        page = self.spec.navigation.task_page
+        observation = Observation("device-1", ActivityInfo(self.spec.identity.package_name, "HomeActivity"))
+        matched = PageMatchResult(page.page_id, PageMatchStatus.MATCHED, observation)
+        loading = PageMatchResult(page.page_id, PageMatchStatus.NOT_READY, observation)
+        for still_on_task in (False, True):
+            with self.subTest(still_on_task=still_on_task):
+                actions = Mock()
+                actions.match_page.side_effect = [matched, PageMatchResult(
+                    page.page_id,
+                    PageMatchStatus.MATCHED if still_on_task else PageMatchStatus.NOT_MATCHED,
+                    observation,
+                )]
+                actions.tap_target.return_value = True
+                context = _context(actions)
+                with patch.object(NavigationController, "_dismiss_then_match_task_page",
+                                  side_effect=[loading, matched]) as settle, \
+                     patch.object(NavigationController, "go_home", return_value=True) as home:
+                    result = self.navigation.navigate_task_page(context)
+                self.assertEqual(not still_on_task, bool(result))
+                self.assertEqual(0 if still_on_task else 1, home.call_count)
+                self.assertEqual(0 if still_on_task else 1, actions.tap_target.call_count)
+                self.assertEqual(1 if still_on_task else 2, settle.call_count)
+                actions.press.assert_not_called()
+
     def test_home_and_tab_use_one_observation(self):
         actions = StubActions(
             [{self.spec.navigation.home_marker.target_id, self.spec.navigation.home_tab.target_id}]

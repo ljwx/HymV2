@@ -21,7 +21,7 @@ from hym.runtime.navigation_budget import navigation_operation
 from dataclasses import dataclass, replace
 
 from hym.apps.app_specs.common import TaskPagePopupNavigator, text_target
-from hym.apps.app_specs.baidu_common import chest_choice_popup
+from hym.apps.app_specs.baidu_common import balance_header, chest_choice_popup
 from hym.apps.plugin import (
     ComposedAppPlugin,
     create_daily_plugin,
@@ -406,7 +406,7 @@ def baidu_lite_spec() -> AppSpec:
                         "百度极速版现金余额",
                         ocr_locator(
                             "现金余额OCR",
-                            r"\d+(?:\.\d+)?",
+                            r"^\d+(?:\.\d+)?$",
                             mode="regex",
                             region=Rect(0.36, 0.09, 0.68, 0.17),
                             confidence=0.4,
@@ -422,7 +422,7 @@ def baidu_lite_spec() -> AppSpec:
                         "百度极速版金币余额",
                         ocr_locator(
                             "金币余额OCR",
-                            r"\d+(?:\.\d+)?",
+                            r"^\d+$",
                             mode="regex",
                             region=Rect(0.04, 0.09, 0.36, 0.17),
                             confidence=0.4,
@@ -431,6 +431,7 @@ def baidu_lite_spec() -> AppSpec:
                     unit="金币",
                 ),
             ),
+            page_marker=balance_header("百度极速版"),
         ),
         withdrawal=WithdrawalSpec(
             entry_sequence=(
@@ -565,6 +566,9 @@ class BaiduChestRewardTask:
         )
 
     def run(self, context: AppContext) -> StepOutcome:
+        choice = chest_choice_popup(self.spec.display_name).marker
+        if context.actions.exists(choice, timeout=0):
+            return self._claim_free_choice(context, choice)
         if not self.task_page(context):
             return StepOutcome.failure("领取百度宝箱时无法进入任务页")
         chest = target(
@@ -580,6 +584,9 @@ class BaiduChestRewardTask:
         if not context.actions.tap_target(chest, timeout=1.5):
             return StepOutcome.skipped("当前没有可领取的百度宝箱")
         context.timing.operation_delay()
+
+        if context.actions.exists(choice, timeout=3):
+            return self._claim_free_choice(context, choice)
 
         video_choice = target(
             "百度极速版看视频宝箱",
@@ -645,6 +652,54 @@ class BaiduChestRewardTask:
             "百度宝箱广告已进入播放，但退出或到账状态未完全确认",
             {"ad_message": outcome.message},
         )
+
+    def _claim_free_choice(self, context: AppContext, choice) -> StepOutcome:
+        """二选一面板优先免费档，广告待确认不影响独立免费奖励。"""
+        direct = target(
+            "百度极速版宝箱免费金币",
+            regex_locator("宝箱免费选项文本", r"^选\s*\d+\s*金币$", region=Rect(.08, .52, .47, .61)),
+            ocr_locator("宝箱免费选项OCR", r"^选\s*\d+\s*金币$", mode="regex",
+                        region=Rect(.08, .52, .47, .61), confidence=.65),
+        )
+        receipt = target(
+            "百度极速版免费宝箱到账",
+            regex_locator("免费宝箱到账文本", r"(?:恭喜获得|已获得|领取成功)\s*\+?\s*\d+\s*金币"),
+            ocr_locator("免费宝箱到账OCR", r"(?:恭喜获得|已获得|领取成功)\s*\+?\s*\d+\s*金币",
+                        mode="regex", region=Rect(.08, .20, .92, .75), confidence=.5),
+            regex_locator("免费宝箱冷却文本", r"^\d{1,2}:\d{2}(?:后(?:开|领)?|开|领)?$", region=Rect(.70, .72, 1, .94)),
+            ocr_locator("免费宝箱冷却OCR", r"^\d{1,2}:\d{2}(?:后(?:开|领)?|开|领)?$", mode="regex",
+                        region=Rect(.70, .72, 1, .94), confidence=.5),
+        )
+        record = context.daily_value("free_chest_submission")
+        if isinstance(record, dict) and record.get("value", {}).get("pending"):
+            return StepOutcome.unconfirmed("此前免费宝箱已提交，等待到账凭据，不重复领取")
+        resolved = context.actions.resolve(direct, timeout=0)
+        if not resolved.found or resolved.target is None:
+            return StepOutcome.skipped("宝箱选择面板没有明确的免费领取选项")
+        context.mark_daily("free_chest_submission", {"pending": True, "evidence": resolved.target.evidence})
+        if not context.actions.tap_resolved(resolved.target):
+            return StepOutcome.unconfirmed("免费宝箱点击结果未确认，停止重复提交")
+        last_observation = None
+        def received(current):
+            nonlocal last_observation
+            if current.screenshot is not None:
+                last_observation = current
+            return current if (
+                not context.actions.resolve_in(choice, current).found
+                and context.actions.resolve_in(receipt, current).found
+            ) else None
+        observation = context.actions.wait_until((choice, receipt), received, timeout=8)
+        if observation is None:
+            artifacts = context.diagnostics.capture(
+                "百度免费宝箱待确认", observation=last_observation,
+            ) if last_observation is not None else ()
+            outcome = StepOutcome.unconfirmed("免费宝箱已提交，但尚未取得到账或冷却凭据")
+            return StepOutcome(outcome.status, outcome.message, outcome.outputs, artifacts)
+        context.mark_daily("free_chest_submission", {"pending": False})
+        context.record_reward("baidu_free_chest", "百度免费宝箱到账已确认",
+                              workflow_id="daily", step_id="领取任务页宝箱",
+                              evidence_target_id=receipt.target_id)
+        return StepOutcome.success("百度免费宝箱领取完成")
 
 
 @dataclass(frozen=True, slots=True)

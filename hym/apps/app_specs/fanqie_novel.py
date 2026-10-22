@@ -241,6 +241,8 @@ def fanqie_novel_spec() -> AppSpec:
         text_locator("现金收益文本", "现金收益", contains=True, priority=21),
         ocr_locator("金币收益OCR", "金币收益", confidence=0.45, priority=80),
         ocr_locator("现金收益OCR", "现金收益", confidence=0.45, priority=81),
+        ocr_locator("现金收益标题局部OCR", "现金收益", mode="contains",
+                    region=Rect(.36, .12, .62, .16), confidence=.45, priority=79),
         required=True,
     )
     reader_marker = target(

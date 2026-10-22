@@ -388,11 +388,19 @@ class NavigationController:
             context, navigation.task_preserve, current_result.observation,
         ) is not None
         if current_result.matched or expected_layer:
-            return self._task_page_result(self._dismiss_then_match_task_page(
+            settled = self._dismiss_then_match_task_page(
                 context,
                 task_page,
                 page_result=current_result,
-            ))
+            )
+            if (settled.matched or settled.observation is None
+                    or context.actions.match_page(
+                        task_page, observation=settled.observation, visual_fallback=False,
+                    ).matched):
+                return self._task_page_result(settled)
+            # 等待/关闭结果层期间可能已经回到首页，不能把旧的任务页身份
+            # 沿用成“仍在加载”。按最后一帧继续原来的有界入口恢复链。
+            current_result = settled
         remaining = retry_after - context.timing.clock.now().timestamp()
         if remaining > 0:
             context.emit(

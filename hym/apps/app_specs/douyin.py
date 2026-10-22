@@ -84,8 +84,19 @@ from hym.core.pages import ObservationProfile, PageSpec
 from hym.core.targets import LocatorKind, LocatorSpec
 from hym.runtime.context import AppContext
 from hym.runtime.navigation import NavigationController
-from hym.runtime.rewards import CheckInTask
+from hym.runtime.rewards import BalanceTask, CheckInTask
+from hym.runtime.navigation_budget import navigation_operation
 from hym.runtime.workflow import StepDefinition, StepOutcome
+
+
+def _return_to_top():
+    return target(
+        "抖音返回顶部",
+        text_locator("返回顶部文本", "返回顶部"),
+        desc_locator("返回顶部描述", "返回顶部"),
+        ocr_locator("返回顶部OCR", "返回顶部", mode="exact",
+                    region=Rect(.65, .02, 1.0, .18), confidence=.4),
+    )
 
 
 def douyin_spec() -> AppSpec:
@@ -331,7 +342,20 @@ def douyin_spec() -> AppSpec:
             task_marker,
             launch_intercepts=(dismiss_update,),
             home_intercepts=(dismiss_update, coupon_popup),
-            task_intercepts=(coupon_popup,),
+            task_intercepts=(coupon_popup, PopupDismissSpec(
+                marker=target(
+                    "抖音广告累计奖励评价弹窗",
+                    text_locator("累计获得奖励标题文本", "恭喜累计获得奖励"),
+                    ocr_locator("累计获得奖励标题OCR", "恭喜累计获得奖励", mode="exact",
+                                region=Rect(.20, .35, .80, .45), confidence=.45),
+                ),
+                close_target=target(
+                    "抖音关闭累计奖励评价弹窗",
+                    ocr_locator("累计奖励右上角关闭OCR", r"^[×Xx✕✖]$", mode="regex",
+                                region=Rect(.72, .32, .82, .40), confidence=.3),
+                    coordinate_locator("累计奖励右上角关闭坐标", Point(.775, .361)),
+                ),
+            )),
             reselect_home_tab=False,
             home_page=PageSpec(
                 "douyin.home",
@@ -358,20 +382,7 @@ def douyin_spec() -> AppSpec:
             stages=(
                 CheckInStageSpec(
                     "回到任务页顶部",
-                    (
-                        target(
-                            "抖音返回顶部",
-                            text_locator("返回顶部文本", "返回顶部"),
-                            desc_locator("返回顶部描述", "返回顶部"),
-                            ocr_locator(
-                                "返回顶部OCR",
-                                "返回顶部",
-                                mode="exact",
-                                region=Rect(0.65, 0.02, 1.0, 0.18),
-                                confidence=0.4,
-                            ),
-                        ),
-                    ),
+                    (_return_to_top(),),
                     commit_action=False,
                     wait_seconds=2.0,
                 ),
@@ -635,6 +646,15 @@ def douyin_spec() -> AppSpec:
             ),
             close_with_back=True,
             max_transitions=4,
+            # 冷启动可能先展示昨日缓存的“明天领”；只用当前明确的去签到按钮反证。
+            revalidate_cached=True,
+            not_done_targets=(target(
+                "抖音新人签到仍可领取",
+                text_locator("新人任务去签到反证文本", "去签到",
+                             region=Rect(.70, .50, .98, .75)),
+                ocr_locator("新人任务去签到反证OCR", "去签到", mode="exact",
+                            region=Rect(.70, .50, .98, .75), confidence=.65),
+            ),),
         ),
 
         # 金币和现金位于赚钱页标题下方的账户卡片；区域保持互斥，避免读取任务奖励数字。
@@ -653,7 +673,7 @@ def douyin_spec() -> AppSpec:
                         ),
                         ocr_locator(
                             "顶部金币数字OCR",
-                            r"\d[\d,]*",
+                            r"^\d[\d,]*$",
                             mode="regex",
                             region=Rect(0.06, 0.14, 0.38, 0.21),
                             confidence=0.45,
@@ -674,15 +694,32 @@ def douyin_spec() -> AppSpec:
                         ),
                         ocr_locator(
                             "顶部现金数字OCR",
-                            r"\d+(?:\.\d+)?",
+                            r"^\d+(?:\.\d+)?$",
                             mode="regex",
                             region=Rect(0.42, 0.14, 0.72, 0.21),
                             confidence=0.45,
+                        ),
+                        ocr_locator(
+                            "顶部现金数字局部OCR",
+                            r"^\d+(?:\.\d+)?$",
+                            mode="regex",
+                            region=Rect(0.47, 0.15, 0.73, 0.20),
+                            confidence=0.45,
+                            priority=79,
                         ),
                     ),
                     scale=2,
                     unit="元",
                 ),
+            ),
+            page_marker=target(
+                "抖音顶部账户卡片",
+                text_locator("账户卡片金币标题文本", "金币收益", contains=True,
+                             region=Rect(.06, .12, .38, .165)),
+                text_locator("账户卡片现金标题文本", "现金收益", contains=True,
+                             region=Rect(.42, .12, .73, .165)),
+                ocr_locator("账户卡片现金标题OCR", "现金收益", mode="contains",
+                            region=Rect(.08, .12, .73, .165), confidence=.45),
             ),
         ),
         withdrawal=WithdrawalSpec(
@@ -826,6 +863,21 @@ class DouyinCheckInTask(CheckInTask):
 
 
 @dataclass(frozen=True, slots=True)
+class DouyinBalancePageNavigator:
+    """复用返回顶部入口，使余额采集避开滚动后的任务数字。"""
+
+    task_page: DouyinTaskPageNavigator
+
+    @navigation_operation
+    def __call__(self, context: AppContext) -> bool:
+        if not self.task_page(context):
+            return False
+        if context.actions.tap_target(_return_to_top(), timeout=0):
+            context.wait_for_page(.5)
+        return True
+
+
+@dataclass(frozen=True, slots=True)
 class DouyinPendingWatchRewardTask:
     """领取新人看视频任务中已经达标的档位，不主动补未达标时长。"""
 
@@ -854,6 +906,15 @@ class DouyinPendingWatchRewardTask:
         received = target(
             "抖音新人看视频奖励到账",
             text_locator("看视频奖励弹窗标题", "恭喜获得看视频奖励", contains=True),
+            ocr_locator(
+                "看视频奖励弹窗标题局部OCR",
+                "恭喜获得看视频奖励",
+                mode="exact",
+                # 大区域混入金币图案与宣传文案时，Vision 会把标题误认成下方文字。
+                region=Rect(0.18, 0.32, 0.82, 0.39),
+                confidence=0.45,
+                priority=79,
+            ),
             ocr_locator(
                 "看视频奖励弹窗标题OCR",
                 "恭喜获得看视频奖励",
@@ -899,7 +960,8 @@ def create_plugin() -> ComposedAppPlugin:
         navigation=navigation,
         task_page_navigator=task_page,
     )
-    tasks = replace(tasks, check_in=DouyinCheckInTask(spec, task_page).run)
+    tasks = replace(tasks, check_in=DouyinCheckInTask(spec, task_page).run,
+                    balance=BalanceTask(spec, DouyinBalancePageNavigator(task_page)).run)
     return create_daily_plugin(
         spec,
         navigation=navigation,

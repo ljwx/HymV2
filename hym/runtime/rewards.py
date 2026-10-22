@@ -540,6 +540,8 @@ class BalanceTask:
                 context.wait_for_page()
             else:
                 context.wait_for_page(spec.enter_wait_seconds)
+        if spec.assets:
+            return self._record_assets(context, spec.assets, spec.close_with_back, spec.page_marker)
         if spec.page_marker is not None and not context.actions.exists(
             spec.page_marker,
             timeout=3.0,
@@ -550,9 +552,6 @@ class BalanceTask:
                 "进入余额页面后没有找到页面标记",
                 reason_code="page_not_recognized",
             )
-
-        if spec.assets:
-            return self._record_assets(context, spec.assets, spec.close_with_back)
 
         assert spec.balance_target is not None
         result = context.actions.resolve(spec.balance_target, timeout=3.0)
@@ -609,16 +608,44 @@ class BalanceTask:
         context: AppContext,
         assets: tuple[BalanceAssetSpec, ...],
         close_with_back: bool,
+        page_marker: TargetSpec | None = None,
     ) -> StepOutcome:
+        targets = (*(asset.target for asset in assets), *((page_marker,) if page_marker else ()))
         observation = context.actions.observe_for(
-            tuple(asset.target for asset in assets),
+            targets,
             include_screenshot=True,
         )
         if observation is None or observation.screenshot is None:
             return _collection_unconfirmed(context, "记录余额", "余额页面截图失败",
                                            reason_code="screenshot_unavailable")
+        if page_marker is not None and not context.actions.resolve_in(page_marker, observation).found:
+            last_observation = observation
+            def ready(current):
+                nonlocal last_observation
+                if current.screenshot is not None:
+                    last_observation = current
+                return current if context.actions.resolve_in(page_marker, current).found else None
+            observation = context.actions.wait_until(targets, ready, timeout=3.0)
+            if observation is not None and observation.screenshot is None:
+                observation = context.actions.observe_for(targets, include_screenshot=True)
+                if observation is not None and observation.screenshot is not None:
+                    last_observation = observation
+            if (observation is None or observation.screenshot is None
+                    or not context.actions.resolve_in(page_marker, observation).found):
+                artifacts = ()
+                if bool(getattr(context, "option", lambda _key, default: default)("record_balance_each_run", False)):
+                    artifacts = context.diagnostics.capture(
+                        f"{self.app_spec.identity.app_id}-余额页面未确认", observation=last_observation,
+                        metadata={"reason_code": "page_not_recognized"},
+                    )
+                outcome = _collection_unconfirmed(
+                    context, "记录余额", "进入余额页面后没有找到页面标记",
+                    reason_code="page_not_recognized",
+                )
+                return StepOutcome(outcome.status, outcome.message, outcome.outputs, artifacts)
 
         values: list[dict[str, object]] = []
+        field_evidence: dict[str, object] = {}
         missing: list[str] = []
         for asset in assets:
             result = context.actions.resolve_in(asset.target, observation)
@@ -636,18 +663,27 @@ class BalanceTask:
                     "unit": asset.unit,
                 }
             )
-        if missing:
-            return _collection_unconfirmed(
-                context,
-                "记录余额",
-                f"没有识别到余额字段: {'、'.join(missing)}",
-                reason_code="fields_not_recognized",
-            )
-
+            field_evidence[asset.asset_key] = {
+                "text": evidence, "strategy_id": result.target.strategy_id,
+            }
         data = {
             "business_date": context.business_date.isoformat(),
             "balances": values,
+            "field_evidence": field_evidence,
         }
+        artifacts = ()
+        if bool(getattr(context, "option", lambda _key, default: default)("record_balance_each_run", False)):
+            # 连续余额用于收益核对，保存实际读取帧，避免仅剩无法复查的 OCR 数字。
+            # 复用已有观察，不额外请求手机截图。
+            artifacts = context.diagnostics.capture(
+                f"{self.app_spec.identity.app_id}-余额核对", observation=observation, metadata=data,
+            )
+        if missing:
+            outcome = _collection_unconfirmed(
+                context, "记录余额", f"没有识别到余额字段: {'、'.join(missing)}",
+                reason_code="fields_not_recognized",
+            )
+            return StepOutcome(outcome.status, outcome.message, outcome.outputs, artifacts)
         context.mark_daily("balance", data)
         summary = "，".join(
             f"{item['asset_label']} {_format_minor(int(item['amount_minor']), int(item['scale']))}{item['unit']}"
@@ -661,10 +697,11 @@ class BalanceTask:
             step_id="记录余额",
             status="success",
             data=data,
+            artifacts=artifacts,
         )
         if close_with_back:
             context.actions.press(SystemKey.BACK)
-        return StepOutcome.success("余额记录完成", balances=values)
+        return StepOutcome(WorkflowStatus.SUCCESS, "余额记录完成", {"balances": values}, artifacts)
 
 
 def _has_recorded_balance(recorded: object) -> bool:

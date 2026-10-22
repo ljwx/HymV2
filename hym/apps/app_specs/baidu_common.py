@@ -6,6 +6,22 @@ from hym.apps.targets import coordinate_locator, desc_locator, ocr_locator, targ
 from hym.core.models import Point, Rect
 
 
+def balance_header(display_name: str):
+    return target(
+        f"{display_name}顶部账户卡片",
+        text_locator("顶部现金收益标题文本", "现金收益", contains=True,
+                     region=Rect(.02, .05, .70, .115)),
+        ocr_locator("顶部现金收益标题局部OCR", "现金收益", mode="contains",
+                    region=Rect(.40, .08, .60, .105), confidence=.45, priority=79),
+        ocr_locator("顶部金币收益标题局部OCR", "金币收益", mode="contains",
+                    region=Rect(.065, .08, .215, .105), confidence=.45, priority=79),
+        ocr_locator("顶部现金收益标题OCR", "现金收益", mode="contains",
+                    region=Rect(.35, .05, .70, .115), confidence=.45),
+        ocr_locator("顶部金币收益标题OCR", "金币收益", mode="contains",
+                    region=Rect(.02, .05, .35, .115), confidence=.45),
+    )
+
+
 def chest_choice_popup(display_name: str) -> PopupDismissSpec:
     return PopupDismissSpec(
         marker=target(

@@ -213,6 +213,16 @@ class HemaNavigationController(NavigationController):
 
     @navigation_operation
     def go_home(self, context: AppContext, *, select_tab: bool = False) -> bool:
+        left_player = self._leave_fullscreen_player(context)
+        if NavigationController.go_home(self, context, select_tab=select_tab):
+            return True
+        # 来源页恢复期间可能从 MainActivity 自动进入全屏剧集。
+        # 复核当前页面后最多补一次顶部返回，仍共享本次导航总预算。
+        if not left_player and self._leave_fullscreen_player(context):
+            return NavigationController.go_home(self, context, select_tab=select_tab)
+        return False
+
+    def _leave_fullscreen_player(self, context: AppContext) -> bool:
         fullscreen = target(
             "河马全屏剧集播放器", activity_locator(
                 "全屏剧集Activity", r"NewPlayDetailActivity$",
@@ -261,7 +271,8 @@ class HemaNavigationController(NavigationController):
                 data={"observation_id": observation.observation_id},
             )
             context.timing.operation_delay()
-        return NavigationController.go_home(self, context, select_tab=select_tab)
+            return True
+        return False
 
 
 @dataclass(frozen=True, slots=True)

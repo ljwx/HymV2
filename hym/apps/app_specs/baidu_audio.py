@@ -10,7 +10,7 @@ from hym.runtime.navigation_budget import navigation_operation
 from dataclasses import dataclass, replace
 
 from hym.apps.app_specs.common import TaskPagePopupNavigator, text_target
-from hym.apps.app_specs.baidu_common import chest_choice_popup
+from hym.apps.app_specs.baidu_common import balance_header, chest_choice_popup
 from hym.apps.daily import DailyWorkflowBuilder
 from hym.apps.plugin import ComposedAppPlugin, create_daily_plugin, create_daily_task_set
 from hym.apps.specs import (
@@ -138,11 +138,18 @@ class BaiduAudioTaskPageNavigator:
                         mode="regex", region=Rect(.32, .059, .57, .086), confidence=.45),
         )
         preserve = self.base.navigation.spec.navigation.task_preserve
+        header = balance_header("百度畅听版")
+        task_marker = self.base.navigation.spec.navigation.task_marker
         for _ in range(3):
-            observation = context.actions.observe_for((sticky, *preserve), include_screenshot=True)
-            if observation is None or not context.actions.resolve_in(sticky, observation).found:
+            observation = context.actions.observe_for((sticky, header, task_marker, *preserve), include_screenshot=True)
+            if observation is None:
                 return
             if any(context.actions.resolve_in(t, observation).found for t in preserve):
+                return
+            if context.actions.resolve_in(header, observation).found:
+                return
+            if not (context.actions.resolve_in(sticky, observation).found
+                    or context.actions.resolve_in(task_marker, observation).found):
                 return
             if not context.actions.swipe(SwipeGesture(Point(.50, .28), Point(.50, .84), .65)):
                 return
@@ -628,7 +635,7 @@ def baidu_audio_spec() -> AppSpec:
                         "百度畅听版共享金币余额",
                         ocr_locator(
                             "畅听金币余额OCR",
-                            r"\d+(?:\.\d+)?",
+                            r"^\d+$",
                             mode="regex",
                             region=Rect(0.03, 0.09, 0.37, 0.19),
                             confidence=0.4,
@@ -643,7 +650,7 @@ def baidu_audio_spec() -> AppSpec:
                         "百度畅听版共享现金余额",
                         ocr_locator(
                             "畅听现金余额OCR",
-                            r"\d+(?:\.\d+)?",
+                            r"^\d+(?:\.\d+)?$",
                             mode="regex",
                             region=Rect(0.37, 0.09, 0.68, 0.19),
                             confidence=0.4,
@@ -653,6 +660,7 @@ def baidu_audio_spec() -> AppSpec:
                     unit="元",
                 ),
             ),
+            page_marker=balance_header("百度畅听版"),
         ),
         withdrawal=WithdrawalSpec(
             entry_sequence=(

@@ -46,6 +46,15 @@ PyCharm 可直接运行根目录 `main.py`，流程日志会实时显示在 Run 
 .venv/bin/python -m hym --once --direct --device NAB0220416035468 --app kuaishou --scope check_in
 ```
 
+多轮验证并核对收益时，可用验证脚本增加首轮领取前余额及各轮结束余额：
+
+```bash
+.venv/bin/python scripts/verify_device_flows.py --device NAB0220416035468 --rounds 3 --record-balances --output runtime/本次验证目录
+.venv/bin/python scripts/summarize_device_rewards.py runtime/本次验证目录 --date 2026-10-22 --output runtime/本次验证目录/rewards.json
+```
+
+`--record-balances` 只影响这次验证，不更改正式流程和每日领取记录；首轮基线位于登录检查之后，余额步骤未启用时不强行加入。验证期余额使用已有读取帧留证，并保留金额对应的识别文字。汇总按设备、App、业务日分开，百度极速版与畅听版共享钱包只计算一次；缺少领取前基线时差额留空。差额只是观测期间余额变化，可能受凌晨金币兑换、提现、延迟入账及识别误差影响，不能直接称作整日收入，也不把金币与人民币相加。
+
 顶层 `safety` 是运行器硬限制：默认单 App 每天最多开始 4 次、单次最多 60 分钟、180 个动作、100 次点击和 60 次滑动。App 的同名 `options` 只能进一步收紧，不能放大这些上限。达到上限会记录 `app.safety.limit_reached` 并停止当前 App；一次性验证的部分完成结果不会被守护进程自动重跑。
 
 运行中若页面出现账号封禁/异常、登录失效、安全验证或明确的活动繁忙提示，会记录 `app.risk.detected`，并持久冻结该 App。后续轮次只记录 `app.risk.blocked`，不会再次进入任务。普通网络错误中的“稍后再试”不会单独触发永久冻结。人工确认账号可继续使用后，显式清除：

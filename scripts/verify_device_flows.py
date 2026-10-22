@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime
 import json
 from pathlib import Path
@@ -14,7 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from hym.adapters.local import AtomicJsonStateStore
-from hym.apps.registry import create_configured_registry
+from hym.apps.plugin import ComposedAppPlugin
+from hym.apps.registry import AppRegistry, create_configured_registry
 from hym.core.config import load_runtime_settings
 from hym.core.app_flow import FlowStepSettings
 from hym.core.control import TaskScope
@@ -27,6 +28,28 @@ class VerificationWorker(DeviceWorker):
         return super()._run_cycle(**{**kwargs, "force": True, "sequential": True})
 
 
+@dataclass(frozen=True, slots=True)
+class BalanceTrackingPlugin(ComposedAppPlugin):
+    capture_baseline: bool = False
+
+    def build_workflow(self, context):
+        definition = ComposedAppPlugin.build_workflow(self, context)
+        if not self.capture_baseline:
+            return definition
+        balance = next((step for step in definition.steps if step.step_id == "记录余额"), None)
+        if balance is None:
+            return definition
+        # 在用户流程编排之后插入，只增加首轮基线；登录检查仍先执行。
+        first_business = next((index for index, step in enumerate(definition.steps)
+                               if step.task_scope not in {TaskScope.SETUP, TaskScope.CLEANUP}),
+                              len(definition.steps))
+        baseline = replace(balance, step_id="记录运行前余额", display_name="记录运行前余额",
+                           required=False, max_attempts=1)
+        return replace(definition, steps=(
+            *definition.steps[:first_business], baseline, *definition.steps[first_business:],
+        ))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=str(ROOT / "config/automation.json"))
@@ -37,6 +60,8 @@ def main():
     parser.add_argument("--app", action="append", default=[])
     parser.add_argument("--step", action="append", default=[], help="仅复验指定业务步骤，不修改流程文件；必须选择单个 App")
     parser.add_argument("--scope", choices=("full", "check_in", "balance", "ad_reward", "main"), default="full")
+    parser.add_argument("--record-balances", action="store_true", help="首轮业务前记录余额，各轮结束刷新余额；不重置每日领取记录")
+    parser.add_argument("--balance-baseline", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--one", help=argparse.SUPPRESS)
     parser.add_argument("--run-limit", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -55,6 +80,8 @@ def main():
     if args.one:
         app = next(a for a in apps if a.app_id == args.one)
         app = replace(app, options={**app.options, "daily_run_limit": args.run_limit})
+        if args.record_balances:
+            app = replace(app, options={**app.options, "record_balance_each_run": True})
         if args.step:
             app = replace(app, flow_steps=tuple(FlowStepSettings(step) for step in args.step))
         settings = replace(
@@ -63,10 +90,16 @@ def main():
             reporting=replace(settings.reporting, control_enabled=False),
             log_dir=args.output / "events",
         )
-        return VerificationWorker(
-            settings, replace(device, apps=(app,)),
-            create_configured_registry(args.config, (app.app_id,)),
-        ).run(once=True, task_scope=TaskScope(args.scope))
+        registry = create_configured_registry(args.config, (app.app_id,))
+        if args.record_balances:
+            plugin = registry.get(app.app_id)
+            if not isinstance(plugin, ComposedAppPlugin):
+                parser.error("余额跟踪只适用于奖励 App 组合流程")
+            registry = AppRegistry()
+            registry.register(BalanceTrackingPlugin(plugin.spec, plugin.workflow, args.balance_baseline))
+        return VerificationWorker(settings, replace(device, apps=(app,)), registry).run(
+            once=True, task_scope=TaskScope(args.scope),
+        )
 
     args.output.mkdir(parents=True, exist_ok=True)
     manifest = args.output / f"{args.device}-manifest.jsonl"
@@ -91,6 +124,8 @@ def main():
                 "log": str(log), "run_limit": limits[app.app_id],
                 "content_budget_seconds": app.options.get("content_time_budget_seconds", 180),
                 "optional_ad_budget_seconds": app.options.get("optional_ad_time_budget_seconds", 90),
+                "record_balances": args.record_balances,
+                "balance_baseline": args.record_balances and round_number == 1,
             }
             print(json.dumps({**receipt, "event": "started"}, ensure_ascii=False), flush=True)
             started = time.monotonic()
@@ -101,6 +136,8 @@ def main():
                     "--one", app.app_id, "--run-limit", str(limits[app.app_id]),
                     "--scope", args.scope,
                     *(("--connection", args.connection) if args.connection else ()),
+                    *(("--record-balances",) if args.record_balances else ()),
+                    *(("--balance-baseline",) if args.record_balances and round_number == 1 else ()),
                     *(argument for step in args.step for argument in ("--step", step)),
                 ], cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT)
             receipt.update(exit_code=result.returncode, duration_seconds=round(time.monotonic() - started, 2),

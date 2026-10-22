@@ -403,7 +403,8 @@ class AppSpecLayoutTest(unittest.TestCase):
         )
 
     def test_baidu_chest_claims_visible_boost_reward_after_first_ad(self):
-        actions = SimpleNamespace(tap_target=MagicMock(return_value=True), exists=MagicMock(return_value=True))
+        actions = SimpleNamespace(tap_target=MagicMock(return_value=True), exists=MagicMock(
+            side_effect=lambda goal, **kwargs: goal.target_id == '百度极速版翻倍特权广告'))
         context = SimpleNamespace(
             actions=actions,
             timing=SimpleNamespace(operation_delay=MagicMock()),
@@ -436,7 +437,8 @@ class AppSpecLayoutTest(unittest.TestCase):
         )
 
     def test_baidu_chest_reports_partial_when_ad_exit_fails(self):
-        actions = SimpleNamespace(tap_target=MagicMock(side_effect=(True, True, False)))
+        actions = SimpleNamespace(tap_target=MagicMock(side_effect=(True, True, False)),
+                                  exists=MagicMock(return_value=False))
         context = SimpleNamespace(
             actions=actions,
             timing=SimpleNamespace(operation_delay=MagicMock()),
