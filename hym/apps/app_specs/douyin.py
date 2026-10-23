@@ -50,6 +50,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 
 from hym.apps.app_specs.common import FRAME, GROUP, IMAGE, RECYCLER, text_target
+from hym.apps.daily import DailyWorkflowBuilder
 from hym.apps.plugin import ComposedAppPlugin, create_daily_plugin, create_daily_task_set
 from hym.apps.specs import (
     AdSpec,
@@ -79,10 +80,10 @@ from hym.apps.targets import (
     text_locator,
 )
 from hym.core.control import TaskScope
-from hym.core.models import AppIdentity, Point, Rect, UiTreeSource, WorkflowStatus
+from hym.core.models import AppIdentity, Point, Rect, SystemKey, UiTreeSource, WorkflowStatus
 from hym.core.pages import ObservationProfile, PageSpec
 from hym.core.targets import LocatorKind, LocatorSpec
-from hym.runtime.context import AppContext
+from hym.runtime.context import AppContext, DailyActionStatus
 from hym.runtime.navigation import NavigationController
 from hym.runtime.rewards import BalanceTask, CheckInTask
 from hym.runtime.navigation_budget import navigation_operation
@@ -96,6 +97,25 @@ def _return_to_top():
         desc_locator("返回顶部描述", "返回顶部"),
         ocr_locator("返回顶部OCR", "返回顶部", mode="exact",
                     region=Rect(.65, .02, 1.0, .18), confidence=.4),
+    )
+
+
+def _regular_signin_panel():
+    return target(
+        "抖音常规连续签到弹窗",
+        text_locator("常规连续签到标题文本", "连续签到赚大钱"),
+        ocr_locator("常规连续签到标题OCR", "连续签到赚大钱", mode="exact",
+                    region=Rect(.15, .30, .78, .37), confidence=.65),
+    )
+
+
+def _regular_signin_claim():
+    return target(
+        "抖音常规签到领取按钮",
+        regex_locator("常规签到领取文本", r"^签到领(?:\s*\d+)?$",
+                      region=Rect(.18, .58, .82, .65)),
+        ocr_locator("常规签到领取OCR", r"^签到领(?:\s*\d+)?$", mode="regex",
+                    region=Rect(.18, .58, .82, .65), confidence=.65),
     )
 
 
@@ -720,6 +740,8 @@ def douyin_spec() -> AppSpec:
                              region=Rect(.42, .12, .73, .165)),
                 ocr_locator("账户卡片现金标题OCR", "现金收益", mode="contains",
                             region=Rect(.08, .12, .73, .165), confidence=.45),
+                ocr_locator("遮罩下账户现金标题局部OCR", "现金收益", mode="exact",
+                            region=Rect(.50, .145, .635, .165), confidence=.45, priority=79),
             ),
         ),
         withdrawal=WithdrawalSpec(
@@ -858,6 +880,113 @@ class DouyinTaskPageNavigator:
 
 
 @dataclass(frozen=True, slots=True)
+class DouyinRegularCheckInTask:
+    """常规签到与钱包天天金币是不同奖励，独立保存提交与回执。"""
+
+    spec: AppSpec
+    go_task_page: DouyinTaskPageNavigator
+
+    def run(self, context: AppContext) -> StepOutcome:
+        action = "regular_check_in"
+        status = context.daily_action_status(action)
+        if status is DailyActionStatus.CONFIRMED:
+            return StepOutcome(WorkflowStatus.ALREADY_DONE, "常规签到已有独立完成回执")
+        if not self.go_task_page(context):
+            return StepOutcome.failure("常规签到前无法进入任务页")
+        if status is not DailyActionStatus.NOT_STARTED:
+            # 已提交只读核对回执，不能因下一轮启动就再次点击领取。
+            return self._confirm(context)
+        panel, claim = _regular_signin_panel(), _regular_signin_claim()
+        row = target(
+            "抖音常规签到任务行",
+            text_locator("常规签到行标题文本", "签到", region=Rect(.12, .45, .41, .92)),
+            ocr_locator("常规签到行标题OCR", "签到", mode="exact",
+                        region=Rect(.12, .45, .41, .92), confidence=.65),
+        )
+        entry = target(
+            "抖音常规签到行去签到",
+            text_locator("常规签到行去签到文本", "去签到", region=Rect(.70, .45, .98, .75)),
+            ocr_locator("常规签到行去签到OCR", "去签到", mode="exact",
+                        region=Rect(.70, .45, .98, .75), confidence=.65),
+        )
+        observation = context.actions.observe_for((panel, claim, row, entry), include_screenshot=True)
+        if observation is None or observation.activity.package_name != self.spec.identity.package_name:
+            return StepOutcome.unconfirmed("常规签到页面尚未确认")
+        if not context.actions.resolve_in(panel, observation).found:
+            if not context.actions.resolve_in(row, observation).found:
+                return StepOutcome.skipped("当前没有常规签到入口")
+            button = context.actions.resolve_in(entry, observation)
+            if not button.found or button.target is None:
+                return StepOutcome.skipped("当前常规签到行没有去签到按钮")
+            if not context.actions.tap_resolved(button.target):
+                return StepOutcome.failure("常规签到面板打开失败")
+            observation = context.actions.wait_until(
+                (panel, claim), lambda current: current if context.actions.resolve_in(panel, current).found else None,
+                timeout=8,
+            )
+        if observation is None:
+            return StepOutcome.unconfirmed("未确认常规签到面板，未提交领取")
+        button = context.actions.resolve_in(claim, observation)
+        if not button.found or button.target is None:
+            return StepOutcome.unconfirmed("常规签到面板没有明确领取按钮")
+        context.mark_daily_action(action, DailyActionStatus.PENDING_CONFIRMATION,
+                                  workflow_id="daily", step_id="领取常规签到")
+        if not context.actions.tap_resolved(button.target):
+            context.mark_daily_action(action, DailyActionStatus.UNCERTAIN)
+            return StepOutcome.unconfirmed("常规签到领取结果不明")
+        return self._confirm(context)
+
+    def _confirm(self, context: AppContext) -> StepOutcome:
+        action = "regular_check_in"
+        receipt = target(
+            "抖音常规签到独立回执",
+            regex_locator("常规签到成功文本", r"^(?:今日已签到|签到成功|今日签到成功|已签到|明天再来|明日再来)$"),
+            ocr_locator("常规签到成功OCR", r"^(?:今日已签到|签到成功|今日签到成功|已签到|明天再来|明日再来)$",
+                        mode="regex", region=Rect(.10, .20, .90, .80), confidence=.65),
+        )
+        last = resolved_receipt = None
+        def confirmed(current):
+            nonlocal last, resolved_receipt
+            last = current
+            if current.activity.package_name != self.spec.identity.package_name:
+                return None
+            resolved_receipt = context.actions.resolve_in(receipt, current)
+            return True if resolved_receipt.found else None
+        if not context.actions.wait_until((receipt,), confirmed, timeout=8):
+            context.mark_daily_action(action, DailyActionStatus.UNCERTAIN)
+            artifacts = () if last is None else context.diagnostics.capture(
+                "douyin-常规签到待确认", observation=last,
+                metadata=context.diagnostic_metadata("daily", "领取常规签到", "未取得独立回执", 0),
+            )
+            return StepOutcome(WorkflowStatus.NO_PROGRESS, "常规签到已提交，尚未取得独立回执", artifacts=artifacts)
+        evidence = {"action_id": action, "evidence_target_id": receipt.target_id,
+                    "evidence_kind": "explicit_success",
+                    "evidence": resolved_receipt.target.evidence if resolved_receipt.target else None}
+        context.mark_daily_action(action, DailyActionStatus.CONFIRMED, **{k: v for k, v in evidence.items() if k != "action_id"})
+        context.emit("reward.check_in.recorded", "常规签到结果记录", "常规签到已取得独立回执",
+                     workflow_id="daily", step_id="领取常规签到", status="success", data=evidence)
+        context.actions.press(SystemKey.BACK)
+        return StepOutcome.success("常规签到完成，钱包天天金币记录独立保留")
+
+
+@dataclass(frozen=True, slots=True)
+class DouyinWorkflowBuilder:
+    base: DailyWorkflowBuilder
+
+    @property
+    def tasks(self):
+        return self.base.tasks
+
+    def build(self, context):
+        definition = self.base.build(context)
+        steps = list(definition.steps)
+        regular = next(step for step in steps if step.step_id == "领取常规签到")
+        steps.remove(regular)
+        steps.insert(next(i for i, step in enumerate(steps) if step.step_id == "每日签到"), regular)
+        return replace(definition, steps=tuple(steps))
+
+
+@dataclass(frozen=True, slots=True)
 class DouyinCheckInTask(CheckInTask):
     """使用公共状态等待，不为同一次签到额外睡眠、导航和重放状态流。"""
 
@@ -962,11 +1091,14 @@ def create_plugin() -> ComposedAppPlugin:
     )
     tasks = replace(tasks, check_in=DouyinCheckInTask(spec, task_page).run,
                     balance=BalanceTask(spec, DouyinBalancePageNavigator(task_page)).run)
-    return create_daily_plugin(
+    regular = DouyinRegularCheckInTask(spec, task_page)
+    plugin = create_daily_plugin(
         spec,
         navigation=navigation,
         tasks=tasks,
         ready_steps=lambda _: (StepDefinition(
+            "领取常规签到", "领取常规签到", regular.run, task_scope=TaskScope.CHECK_IN,
+        ), StepDefinition(
             "领取已有看视频奖励", "领取已有达标看视频奖励", pending_watch_reward.run,
             recovery=navigation.recover_home, task_scope=TaskScope.FULL_ONLY,
         ),),
@@ -980,3 +1112,4 @@ def create_plugin() -> ComposedAppPlugin:
             ),
         ),
     )
+    return ComposedAppPlugin(spec, DouyinWorkflowBuilder(plugin.workflow))

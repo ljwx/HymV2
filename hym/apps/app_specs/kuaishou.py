@@ -82,11 +82,13 @@ from hym.apps.targets import (
     text_locator,
 )
 from hym.core.control import TaskScope
-from hym.core.models import AppIdentity, Point, Rect, UiTreeSource, WorkflowStatus
+from hym.core.models import AppIdentity, Point, Rect, SwipeGesture, UiTreeSource, WorkflowStatus
 from hym.core.pages import ObservationProfile, PageSpec
+from hym.core.targets import LocatorKind, LocatorSpec
 from hym.runtime.ads import AdStateMachine
 from hym.runtime.context import AppContext, DailyActionStatus
 from hym.runtime.navigation import NavigationController
+from hym.runtime.navigation_budget import navigation_operation
 from hym.runtime.rewards import CheckInTask
 from hym.runtime.workflow import StepDefinition, StepOutcome
 
@@ -122,7 +124,7 @@ def _chest_receipt_popup():
     )
 
 
-def _video_signin_entry():
+def _video_signin_entry(*, task_row=True):
     return target(
         "快手看视频一分钟签到",
         regex_locator("看视频签到文字描述", r"看视频\s*1\s*分钟签到"),
@@ -130,6 +132,15 @@ def _video_signin_entry():
             "看视频签到OCR", r"看视频\s*1\s*分钟签到", mode="regex",
             region=Rect(0.12, 0.60, 0.88, 0.82), confidence=0.5,
         ),
+        # 新版任务行用明确的今日领取前置说明；仅从该说明定位同行右侧按钮，
+        # 不将其他活动或签到后的通用“去看视频”当作前置签到。
+        *(LocatorSpec(
+            f"签到任务行观看入口{kind.value}", LocatorKind.ANCHOR_OFFSET,
+            r"^看视频\s*1\s*分钟领取今天奖励$",
+            region=Rect(.30, .20, .78, .90), min_confidence=.65,
+            options={"anchor_kind": kind.value, "anchor_options": {"mode": "regex"},
+                     "offset_x": .32, "offset_y": -.014},
+        ) for kind in (LocatorKind.UI_REGEX, LocatorKind.OCR_TEXT) if task_row),
         metadata={"ui_tree_source": UiTreeSource.APPLICATION},
     )
 
@@ -163,6 +174,16 @@ def _signin_success():
             mode="regex", region=Rect(0.0, 0.15, 1.0, 0.85), confidence=0.4,
         ),
         required=True, metadata={"ui_tree_source": UiTreeSource.APPLICATION},
+    )
+
+
+def _scrolled_task_header():
+    return target(
+        "快手任务列表悬浮收益栏",
+        regex_locator("任务列表悬浮金币栏文本", r"^金币\s*[:：]\s*\d[\d,]*$",
+                      region=Rect(0, .06, .20, .10)),
+        ocr_locator("任务列表悬浮金币栏OCR", r"^金币\s*[:：]\s*\d[\d,]*$", mode="regex",
+                    region=Rect(0, .06, .20, .10), confidence=.45),
     )
 
 
@@ -213,6 +234,7 @@ def kuaishou_spec() -> AppSpec:
             confidence=0.25,
             priority=20,
         ),
+        *_scrolled_task_header().locators,
         required=True,
         metadata={"ui_tree_source": tree_source},
     )
@@ -436,13 +458,13 @@ def kuaishou_spec() -> AppSpec:
                 metadata={"ui_tree_source": tree_source},
             ),
             task_marker=task_marker,
-            task_preserve=(_video_signin_entry(), text_target("快手保留签到弹层", "立即签到"),
+            task_preserve=(_video_signin_entry(task_row=False), text_target("快手保留签到弹层", "立即签到"),
                            _signin_success(), _chest_choice_marker()),
             task_ready=(target(
                 "快手任务内容已加载",
-                regex_locator("任务内容文字", r"日常任务|看广告得金币|刷广告视频赚金币|立即签到|看视频\s*1\s*分钟签到"),
+                regex_locator("任务内容文字", r"日常任务|看广告得金币|刷广告视频赚金币|到饭点领饭补|搜索看广告|搜索赚金币|看短剧领金币|每日种菜得金币|立即签到|看视频\s*1\s*分钟签到"),
                 ocr_locator(
-                    "任务内容OCR", r"日常任务|看广告得金币|刷广告视频赚金币|立即签到|看视频\s*1\s*分钟签到",
+                    "任务内容OCR", r"日常任务|看广告得金币|刷广告视频赚金币|到饭点领饭补|搜索看广告|搜索赚金币|看短剧领金币|每日种菜得金币|立即签到|看视频\s*1\s*分钟签到",
                     mode="regex", region=Rect(0.0, 0.23, 1.0, 0.9), confidence=0.4,
                 ),
                 metadata={"ui_tree_source": tree_source},
@@ -487,7 +509,7 @@ def kuaishou_spec() -> AppSpec:
                 "kuaishou.task",
                 package_name,
                 (task_marker,),
-                activity_patterns=(r"HomeActivity$", r"KwaiRnActivity$"),
+                activity_patterns=(r"HomeActivity$", r"KwaiRnActivity$", r"KwaiYodaWebViewActivity$"),
                 observation_profile=observation_profile,
             ),
         ),
@@ -770,6 +792,35 @@ def kuaishou_spec() -> AppSpec:
     )
 
 
+class KuaishouNavigationController(NavigationController):
+    """任务列表保留滚动位置时，先恢复签到、余额和宝箱所在区域。"""
+
+    @navigation_operation
+    def go_task_page(self, context: AppContext) -> bool:
+        if not NavigationController.go_task_page(self, context):
+            return False
+        sticky = _scrolled_task_header()
+        navigation = self.spec.navigation
+        for attempt in range(5):
+            observation = context.actions.observe_for(
+                (sticky, navigation.task_marker, *navigation.task_preserve), include_screenshot=True,
+            )
+            if observation is None or observation.activity.package_name != self.spec.identity.package_name:
+                return False
+            if self.find_preserved_layer(context, navigation.task_preserve, observation) is not None:
+                return True
+            if not context.actions.resolve_in(sticky, observation).found:
+                return context.actions.resolve_in(navigation.task_marker, observation).found
+            if attempt == 4:
+                return False
+            if not context.actions.swipe(SwipeGesture(Point(.50, .28), Point(.50, .84), .65)):
+                return False
+            context.emit("navigation.task.scroll_top", "恢复快手任务列表顶部",
+                         "任务列表保留了下翻位置，先恢复签到与余额区域", status="recovering")
+            context.timing.operation_delay()
+        return False
+
+
 @dataclass(frozen=True, slots=True)
 class KuaishouCheckInTask(CheckInTask):
     """一分钟视频签到需要完成观看并回到任务页核对，进入视频页不算成功。"""
@@ -792,6 +843,12 @@ class KuaishouCheckInTask(CheckInTask):
             else:
                 if not self._watch_signin_video(context, spec):
                     return StepOutcome.failure("签到观看未确认完成，保留待确认状态")
+                # 观看结束的浮标是返回签到领取的直接入口；先用明确完成态返回，
+                # 避免在慢设备上经首页标签重选后丢失这个前置任务的上下文。
+                completed = context.actions.wait_for_any((_video_signin_finished(),), timeout=0)
+                if completed is not None and completed[1].target is not None:
+                    if context.actions.tap_resolved(completed[1].target):
+                        context.timing.operation_delay()
             if not self.go_task_page(context):
                 return StepOutcome.failure("签到视频结束后未恢复任务页，保留待确认状态")
             # 视频是可恢复的前置导航，真正提交在随后出现的“立即签到”。
@@ -925,8 +982,11 @@ class KuaishouChestRewardTask:
         choice = _chest_choice_marker()
         popups = tuple(popup for popup in self.spec.navigation.task_intercepts if popup.marker is not None)
         expected = (choice, chest.success_target)
+        last_observation = None
         def wait_state(timeout):
             def evaluate(observation):
+                nonlocal last_observation
+                last_observation = observation
                 close = self.navigation.find_popup_close_in(context, popups, observation)
                 if close is not None:
                     return "popup", close
@@ -939,6 +999,12 @@ class KuaishouChestRewardTask:
                 (*expected, *(p.marker for p in popups), *(p.close_target for p in popups)),
                 evaluate, timeout=timeout,
             )
+        def unconfirmed(message):
+            artifacts = () if last_observation is None else context.diagnostics.capture(
+                "kuaishou-宝箱领取未确认", observation=last_observation,
+                metadata=context.diagnostic_metadata("daily", "领取时段奖励", message, 0),
+            )
+            return StepOutcome(WorkflowStatus.RETRYABLE_FAILURE, message, artifacts=artifacts)
         # 推广可能在导航验收后才出现；只有确认并关闭了干扰才允许补点一次。
         # 每次补点前先重新检查选择面板/冷却，不能重放已经领取的宝箱。
         result = wait_state(0)
@@ -956,7 +1022,7 @@ class KuaishouChestRewardTask:
             submitted = True
             result = wait_state(8)
             if result is None:
-                return StepOutcome.failure("点击宝箱后没有识别到选择面板或冷却回执")
+                return unconfirmed("点击宝箱后没有识别到选择面板或冷却回执")
             if result[0] != "popup":
                 break
         if result is None or result[0] == "popup":
@@ -973,8 +1039,12 @@ class KuaishouChestRewardTask:
             )
             if not context.actions.tap_target(direct, timeout=2):
                 return StepOutcome.failure("已识别宝箱选择面板，但没有找到直接领按钮")
-            if not context.actions.exists(chest.success_target, timeout=8):
-                return StepOutcome.failure("已直接领取宝箱，但冷却回执尚未确认")
+            def cooldown(observation):
+                nonlocal last_observation
+                last_observation = observation
+                return True if context.actions.resolve_in(chest.success_target, observation).found else None
+            if not context.actions.wait_until((chest.success_target,), cooldown, timeout=8):
+                return unconfirmed("已直接领取宝箱，但冷却回执尚未确认")
         context.record_reward("kuaishou_chest", "快手宝箱直接奖励已确认",
                               workflow_id="daily", step_id="领取时段奖励",
                               evidence_target_id=chest.success_target.target_id)
@@ -995,7 +1065,7 @@ def create_plugin() -> ComposedAppPlugin:
     """快手插件入口；导航恢复与失败退避统一由公共控制器管理。"""
 
     spec = kuaishou_spec()
-    navigation = NavigationController(spec)
+    navigation = KuaishouNavigationController(spec)
 
     tasks = create_daily_task_set(spec, navigation=navigation)
     tasks = replace(tasks, check_in=KuaishouCheckInTask(spec, navigation.go_task_page).run,

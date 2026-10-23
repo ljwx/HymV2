@@ -19,7 +19,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from hym.runtime.navigation_budget import navigation_operation
 
 from dataclasses import dataclass, replace
 
@@ -56,7 +55,8 @@ from hym.runtime.ads import AdStateMachine
 from hym.runtime.reward_policy import content_budget, run_optional_ad
 from hym.runtime.context import AppContext, DailyActionStatus
 from hym.runtime.navigation import NavigationController
-from hym.runtime.rewards import CheckInTask
+from hym.runtime.navigation_budget import navigation_operation
+from hym.runtime.rewards import BalanceTask, CheckInTask
 from hym.runtime.workflow import StepDefinition, StepOutcome
 
 
@@ -364,6 +364,19 @@ def fanqie_novel_spec() -> AppSpec:
             ),),
             stages=(
                 CheckInStageSpec(
+                    "领取免费签到金币",
+                    (target(
+                        "番茄小说签到免费基础金币",
+                        regex_locator("签到免费基础金币文本", r"^领\s*\d+\s*金币$",
+                                      region=Rect(.10, .60, .45, .68)),
+                        ocr_locator("签到免费基础金币局部OCR", r"^领\s*\d+\s*金币$", mode="regex",
+                                    region=Rect(.14, .625, .38, .650), confidence=.45, priority=79),
+                        ocr_locator("签到免费基础金币OCR", r"^领\s*\d+\s*金币$", mode="regex",
+                                    region=Rect(.10, .60, .45, .68), confidence=.65),
+                    ),),
+                    state_markers=(sign_in_panel.marker,), wait_seconds=2.0,
+                ),
+                CheckInStageSpec(
                     "打开每日签到面板",
                     (
                         target(
@@ -381,7 +394,7 @@ def fanqie_novel_spec() -> AppSpec:
                             ),
                             ocr_locator(
                                 "签到入口OCR",
-                                r"去签到|立即签到|签到领",
+                                r"去签到|立即签到|签到领金币",
                                 mode="regex",
                                 region=Rect(0.02, 0.10, 0.98, 0.55),
                                 confidence=0.35,
@@ -610,8 +623,44 @@ class FanqieNovelCheckInTask(CheckInTask):
     def _run_states(self, context, spec, checkpoint):
         # 福利中心首屏被阅读卡片占满，签到行可能在屏外；复用有限查找，
         # 查找只定位/滚动，真实提交与待确认动作仍由公共状态机限制。
-        self._find_check_in_row(context, spec)
+        self._find_check_in_row(context, spec, action_max_y=.70)
         return CheckInTask._run_states(self, context, spec, checkpoint)
+
+
+@dataclass(frozen=True, slots=True)
+class FanqieNovelBalancePageNavigator:
+    """福利中心标题始终可见；读金额前只恢复账户卡，不误读列表奖励。"""
+
+    spec: AppSpec
+    task_page: Callable[[AppContext], bool]
+
+    @navigation_operation
+    def __call__(self, context: AppContext) -> bool:
+        if not self.task_page(context):
+            return False
+        marker = self.spec.balance.page_marker
+        preserve = self.spec.navigation.task_preserve
+        for attempt in range(6):
+            observation = context.actions.observe_for(
+                (marker, self.spec.navigation.task_marker, *preserve), include_screenshot=True,
+            )
+            if observation is None or observation.activity.package_name != self.spec.identity.package_name:
+                return False
+            if context.actions.resolve_in(marker, observation).found:
+                return True
+            if any(context.actions.resolve_in(goal, observation).found for goal in preserve):
+                return True
+            if not context.actions.resolve_in(self.spec.navigation.task_marker, observation).found:
+                return False
+            if attempt == 5:
+                return True  # 由余额读取保留缺失标题的原始帧，不将导航成功视为余额成功。
+            if not context.actions.swipe(SwipeGesture(Point(.50, .28), Point(.50, .84), .65)):
+                return False
+            context.emit("navigation.task.scroll_top", "恢复福利中心账户卡",
+                         "余额采集前滚动回到账户区域", status="recovering",
+                         data={"attempt": attempt + 1})
+            context.timing.operation_delay()
+        return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -1096,7 +1145,8 @@ def create_plugin() -> ComposedAppPlugin:
         task_page_navigator=task_page,
         content_handler=FanqieNovelContentTask(spec, navigation).run,
     )
-    tasks = replace(tasks, check_in=FanqieNovelCheckInTask(spec, task_page).run)
+    tasks = replace(tasks, check_in=FanqieNovelCheckInTask(spec, task_page).run,
+                    balance=BalanceTask(spec, FanqieNovelBalancePageNavigator(spec, task_page)).run)
 
     def extra_steps(context: AppContext):
         return (

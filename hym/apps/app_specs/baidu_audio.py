@@ -42,7 +42,7 @@ from hym.core.models import AppIdentity, Point, Rect, SwipeGesture, SystemKey, U
 from hym.core.pages import ObservationProfile, PageSpec
 from hym.core.targets import TargetSpec
 from hym.runtime.ads import AdStateMachine
-from hym.runtime.context import AppContext
+from hym.runtime.context import AppContext, DailyActionStatus
 from hym.runtime.navigation import NavigationController
 from hym.runtime.rewards import CheckInTask
 from hym.runtime.reward_policy import run_optional_ad
@@ -172,6 +172,19 @@ class BaiduAudioTaskPageNavigator:
         observation = context.actions.observe_for((*protected, spec.video.feed_marker), include_screenshot=True)
         if observation is None or observation.activity.package_name != spec.identity.package_name:
             return
+        if spec.ad is not None and any(
+            context.actions.resolve_in(t, observation).found for t in spec.ad.start_markers
+        ):
+            # 此处正要恢复任务页；广告播放由独立状态机负责。明确广告页先返回，
+            # 随后的挽留交给已声明弹窗处理，避免把广告当成任务页继续等待。
+            close = navigation.find_popup_close_in(context, spec.navigation.task_intercepts, observation)
+            dismissed = (context.actions.tap_resolved(close) if close is not None
+                         else context.actions.press(SystemKey.BACK))
+            if dismissed:
+                context.emit("navigation.ad.back", "退出任务页前的广告干扰",
+                             "已确认广告页面，关闭或返回后继续恢复任务页", status="recovering")
+                context.timing.operation_delay()
+            return
         if any(context.actions.resolve_in(t, observation).found for t in protected):
             return
         if not context.actions.resolve_in(spec.video.feed_marker, observation).found:
@@ -228,6 +241,90 @@ class BaiduAudioCheckInTask(CheckInTask):
     def _run_states(self, context, spec, checkpoint):
         self._find_check_in_row(context, spec, action_max_y=.70)
         return CheckInTask._run_states(self, context, spec, checkpoint)
+
+
+@dataclass(frozen=True, slots=True)
+class BaiduAudioPendingRewardTask:
+    """领取已达标的文章/视频红包，提交后必须取得回执。"""
+
+    spec: AppSpec
+    task_page: BaiduAudioTaskPageNavigator
+
+    def run(self, context: AppContext) -> StepOutcome:
+        section = target(
+            "畅听看文章视频红包区",
+            text_locator("畅听内容红包标题文本", "看文章视频", contains=True),
+            ocr_locator("畅听内容红包标题OCR", "看文章视频", mode="contains",
+                        region=Rect(.03, .25, .72, .33), confidence=.45),
+        )
+        pending = tuple(target(
+            f"畅听第{index + 1}档内容红包待领取",
+            text_locator("内容红包待领取文本", "待领取",
+                         region=Rect(.065 + index * .148, .40, .205 + index * .148, .45)),
+            ocr_locator("内容红包待领取OCR", "待领取", mode="exact",
+                        region=Rect(.065 + index * .148, .40, .205 + index * .148, .45), confidence=.45),
+        ) for index in range(6))
+        receipt = target(
+            "畅听内容红包领取回执",
+            regex_locator("内容红包领取回执文本", r"^(?:金币到账|领取成功|恭喜获得)(?:\s*\d+\s*金币)?$"),
+            ocr_locator("内容红包领取回执OCR", r"^(?:金币到账|领取成功|恭喜获得)(?:\s*\d+\s*金币)?$",
+                        mode="regex", region=Rect(.10, .15, .90, .75), confidence=.65),
+        )
+        claimed = 0
+        for _ in range(min(6, max(1, int(context.option("pending_reward_claim_count", 3))))):
+            if not self.task_page(context):
+                return StepOutcome.failure("畅听内容红包领取前未恢复任务页")
+            preserve = self.spec.navigation.task_preserve
+            observation = context.actions.observe_for((section, *pending, *preserve), include_screenshot=True)
+            if (observation is None or observation.activity.package_name != self.spec.identity.package_name
+                    or any(context.actions.resolve_in(t, observation).found for t in preserve)
+                    or not context.actions.resolve_in(section, observation).found):
+                break
+            candidate = next(((index, resolved.target) for index, goal in enumerate(pending)
+                              if context.daily_action_status(f"content_reward:{index}") is DailyActionStatus.NOT_STARTED
+                              and (resolved := context.actions.resolve_in(goal, observation)).found
+                              and resolved.target is not None), None)
+            if candidate is None:
+                break
+            index, button = candidate
+            checkpoint = f"content_reward:{index}"
+            context.mark_daily_action(checkpoint, DailyActionStatus.PENDING_CONFIRMATION,
+                                      workflow_id="daily", step_id="领取内容红包")
+            if not context.actions.tap_resolved(button):
+                context.mark_daily_action(checkpoint, DailyActionStatus.UNCERTAIN)
+                return StepOutcome.unconfirmed("畅听内容红包点击结果不明，保留待确认记录")
+            last = None
+            def confirmed(current):
+                nonlocal last
+                last = current
+                if current.activity.package_name != self.spec.identity.package_name:
+                    return None
+                if self.spec.ad and any(context.actions.resolve_in(t, current).found for t in self.spec.ad.start_markers):
+                    return "ad"
+                return "receipt" if context.actions.resolve_in(receipt, current).found else None
+            state = context.actions.wait_until(
+                (receipt, *(() if self.spec.ad is None else self.spec.ad.start_markers)), confirmed, timeout=8,
+            )
+            if state != "receipt":
+                context.mark_daily_action(checkpoint, DailyActionStatus.UNCERTAIN)
+                artifacts = () if last is None else context.diagnostics.capture(
+                    "baidu_audio-内容红包未确认", observation=last,
+                    metadata=context.diagnostic_metadata("daily", "领取内容红包", "未取得领取回执", 0),
+                )
+                if state == "ad":
+                    context.actions.press(SystemKey.BACK)
+                return StepOutcome(WorkflowStatus.NO_PROGRESS,
+                                   "内容红包未取得领取回执，停止重复提交；广告留给独立预算处理",
+                                   {"claimed_count": claimed}, artifacts)
+            context.mark_daily_action(checkpoint, DailyActionStatus.CONFIRMED)
+            context.record_reward("baidu_audio_content_reward", "已达标内容红包已取得领取回执",
+                                  workflow_id="daily", step_id="领取内容红包",
+                                  evidence_target_id=receipt.target_id)
+            claimed += 1
+            context.actions.press(SystemKey.BACK)
+            context.timing.operation_delay()
+        return (StepOutcome.success("畅听已达标内容红包领取完成", claimed_count=claimed)
+                if claimed else StepOutcome.skipped("当前没有可提交的已达标内容红包"))
 
 
 def baidu_audio_spec() -> AppSpec:
@@ -467,6 +564,16 @@ def baidu_audio_spec() -> AppSpec:
         ),
         completion_wait_seconds=35.0,
     )
+    navigation_ad = PopupDismissSpec(
+        marker=ad.start_markers[0],  # 当前应用的明确激励广告 Activity。
+        close_target=target(
+            "百度畅听任务导航关闭可见广告",
+            *ad_close.locators,
+            regex_locator("畅听导航广告关闭叉号文本", r"^[×Xx✕✖]$", region=Rect(.88, .06, .97, .11)),
+            ocr_locator("畅听导航广告关闭叉号OCR", r"^[×Xx✕✖]$", mode="regex",
+                        region=Rect(.88, .06, .97, .11), confidence=.3),
+        ),
+    )
     return AppSpec(
         identity=AppIdentity(
             "baidu_audio",
@@ -486,7 +593,7 @@ def baidu_audio_spec() -> AppSpec:
             # 首次协议留给人工；营销挽留只能点取消，不点领取或同意。
             launch_intercepts=(update_popup, chest_choice, helper_prompt, treasure_campaign),
             home_intercepts=(update_popup, chest_choice, leave_prompt, boost_prompt, challenge_prompt, helper_prompt, treasure_campaign),
-            task_intercepts=(update_popup, chest_choice, leave_prompt, boost_prompt, challenge_prompt, helper_prompt, treasure_campaign),
+            task_intercepts=(navigation_ad, update_popup, chest_choice, leave_prompt, boost_prompt, challenge_prompt, helper_prompt, treasure_campaign),
             task_preserve=(signin_panel,),
             home_page=PageSpec(
                 "baidu_audio.main",
@@ -902,11 +1009,19 @@ def create_plugin() -> ComposedAppPlugin:
         tasks,
         check_in=BaiduAudioCheckInTask(spec, task_page).run,
     )
+    pending = BaiduAudioPendingRewardTask(spec, task_page)
     plugin = create_daily_plugin(
         spec,
         navigation=navigation,
         tasks=tasks,
+        ready_steps=lambda _: (StepDefinition(
+            "领取已有内容红包", "领取已有达标内容红包", pending.run,
+            task_scope=TaskScope.FULL_ONLY,
+        ),),
         extra_steps=lambda _: (StepDefinition(
+            "领取内容红包", "领取已达标内容红包", pending.run,
+            task_scope=TaskScope.FULL_ONLY,
+        ), StepDefinition(
             "领取弹窗附加广告", "领取弹窗附加广告", task_page.claim_coin_reward_ad,
             recovery=navigation.recover_home, task_scope=TaskScope.FULL_ONLY,
         ),),

@@ -1252,12 +1252,13 @@ class AppSpecLayoutTest(unittest.TestCase):
                 for locator in spec.check_in.success_targets[0].locators
             },
         )
-        self.assertEqual("观看视频完成签到", spec.check_in.stages[1].stage_id)
+        watch_stage = next(stage for stage in spec.check_in.stages if stage.stage_id == "观看视频完成签到")
+        self.assertTrue(watch_stage.ad_after_action)
         self.assertIn(
             "看视频签到OCR",
             {
                 locator.strategy_id
-                for locator in spec.check_in.stages[1].action_targets[0].locators
+                for locator in watch_stage.action_targets[0].locators
             },
         )
         self.assertIn(
@@ -1656,7 +1657,7 @@ class AppSpecLayoutTest(unittest.TestCase):
 
     def test_fanqie_novel_check_in_accepts_watch_video_claim_copy(self):
         spec = fanqie_novel_spec()
-        watch_stage = spec.check_in.stages[1]
+        watch_stage = next(stage for stage in spec.check_in.stages if stage.stage_id == "观看视频完成签到")
 
         self.assertIn(
             "看视频领签到奖励OCR",

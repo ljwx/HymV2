@@ -468,6 +468,9 @@ class NavigationController:
 
             while back_attempts < navigation.task_recovery_back_attempts:
                 back_attempts += 1
+                # 返回会改变现场；第一次恢复前保留真正未识别的页面，
+                # 后续超时沿用同一证据，避免日志只剩返回后的首页。
+                artifacts, evidence = capture_navigation_failure(context, operation="task_entry_before_back")
                 context.emit(
                     "navigation.page.back_recovery",
                     "返回恢复页面",
@@ -478,7 +481,9 @@ class NavigationController:
                     data={
                         "page_id": task_page.page_id,
                         "attempt": back_attempts,
+                        **evidence,
                     },
+                    artifacts=artifacts,
                 )
                 context.actions.press(SystemKey.BACK)
                 context.timing.operation_delay()
