@@ -1268,13 +1268,16 @@ def test_douyin_regular_signin_claim_requires_its_panel_title(panel_present, but
     assert context.action_records.read('check_in')['submission_attempts'] == 0
 
 
-def test_douyin_regular_signin_row_opens_its_panel_before_wallet_reward_row():
+@pytest.mark.parametrize('hidden_swipes', [0, 2])
+def test_douyin_regular_signin_row_opens_its_panel_before_wallet_reward_row(hidden_swipes):
     def nodes(s):
         if s.taps >= 2:
             return (label('done', '签到成功'),)
         if s.taps:
             return (label('panel', '连续签到赚大钱'),
                     replace(label('claim', '签到领40'), bounds=Rect(.35, .60, .55, .62)))
+        if len(s.swipe_gestures) < hidden_swipes:
+            return (label('wallet', '天天领金币'),)
         return (
             replace(label('regular', '签到'), bounds=Rect(.16, .535, .24, .555)),
             replace(label('entry', '去签到'), bounds=Rect(.80, .549, .92, .567)),
@@ -1292,6 +1295,7 @@ def test_douyin_regular_signin_row_opens_its_panel_before_wallet_reward_row():
         task.run(context)
     assert result.status is WorkflowStatus.SUCCESS
     assert session.taps == 2
+    assert len(session.swipe_gestures) == hidden_swipes
     assert tap.call_args_list[0].args[0].y < .60
     assert context.action_records.read('regular_check_in')['submission_attempts'] == 1
     assert context.action_records.read('check_in') == wallet
@@ -1307,6 +1311,42 @@ def test_douyin_unconfirmed_regular_signin_does_not_replay_or_change_wallet_reco
     task.run(context)
     assert session.taps == 1
     assert context.daily_action_status('regular_check_in') is DailyActionStatus.UNCERTAIN
+    assert context.action_records.read('check_in')['submission_attempts'] == 0
+
+
+@pytest.mark.parametrize('row_present', [False, True])
+def test_douyin_regular_signin_search_is_bounded_and_rejects_other_rows_button(row_present):
+    context, session, spec = setup(lambda _: (
+        *((replace(label('regular', '签到'), bounds=Rect(.16, .52, .24, .54)),) if row_present else ()),
+        replace(label('other-entry', '去签到'), bounds=Rect(.80, .70, .92, .72)),
+    ), spec_factory=douyin_spec)
+
+    result = DouyinRegularCheckInTask(spec, lambda _: True).run(context)
+
+    assert result.status is WorkflowStatus.SKIPPED
+    assert len(session.swipe_gestures) == (0 if row_present else 3)
+    assert session.taps == 0
+    assert context.action_records.read('regular_check_in')['submission_attempts'] == 0
+
+
+def test_douyin_regular_signin_restores_top_before_searching_a_remembered_list():
+    def nodes(s):
+        if not s.taps:
+            return (replace(label('top', '返回顶部'), bounds=Rect(.8, .06, .95, .10)),)
+        if s.taps == 1:
+            return (replace(label('row', '签到'), bounds=Rect(.16, .52, .24, .54)),
+                    replace(label('entry', '去签到'), bounds=Rect(.80, .52, .92, .54)))
+        if s.taps == 2:
+            return (label('panel', '连续签到赚大钱'),
+                    replace(label('claim', '签到领40'), bounds=Rect(.35, .60, .55, .62)))
+        return (label('receipt', '签到成功'),)
+    context, session, spec = setup(nodes, spec_factory=douyin_spec)
+
+    outcome = DouyinRegularCheckInTask(spec, lambda _: True).run(context)
+
+    assert outcome.status is WorkflowStatus.SUCCESS
+    assert session.swipe_gestures == []
+    assert context.action_records.read('regular_check_in')['submission_attempts'] == 1
     assert context.action_records.read('check_in')['submission_attempts'] == 0
 
 
@@ -1340,13 +1380,17 @@ def test_douyin_pending_regular_signin_reconciles_an_existing_receipt_without_su
     assert context.action_records.read('regular_check_in')['submission_attempts'] == attempts
 
 
-def test_douyin_dimmed_account_header_uses_a_precise_crop_without_closing_signin():
+@pytest.mark.parametrize('crop,bounds', [
+    (Rect(.50, .145, .635, .165), Rect(.50, .146, .63, .163)),
+    (Rect(.49, .125, .65, .15), Rect(.49, .1255, .636, .147)),
+])
+def test_douyin_dimmed_account_header_uses_a_precise_crop_without_closing_signin(crop, bounds):
     context, session, spec = setup(lambda _: (), spec_factory=douyin_spec)
     frame = ImageFrame(1, 1, b'\0\0\0', 'BGR')
 
     def recognize(image, region):
-        confidence = 1.0 if region == Rect(.50, .145, .635, .165) else .3
-        return (OcrText('现金收益', Rect(.50, .146, .63, .163), confidence, 'macos_vision'),)
+        confidence = 1.0 if region == crop else .3
+        return (OcrText('现金收益', bounds, confidence, 'macos_vision'),)
 
     locator = HybridLocator(context.random, ocr_engine=SimpleNamespace(recognize=recognize))
     observation = Observation(session.descriptor.device_id, session.activity, screenshot=frame)
@@ -1355,13 +1399,15 @@ def test_douyin_dimmed_account_header_uses_a_precise_crop_without_closing_signin
     assert session.observations == session.taps == session.backs == 0
 
 
-def test_fanqie_signin_prefers_the_free_left_choice_over_video_reward():
+@pytest.mark.parametrize('source', ['native', 'low_confidence_ocr'])
+def test_fanqie_signin_prefers_the_free_left_choice_over_video_reward(source):
     def nodes(s):
         if s.taps:
             return (label('done', '今日已签到'),)
         return (
             label('title', '今日签到可领'),
-            replace(label('free', '领 302 金币'), bounds=Rect(.16, .63, .37, .65)),
+            *((replace(label('free', '领 302 金币'), bounds=Rect(.16, .63, .37, .65)),)
+              if source == 'native' else ()),
             replace(label('ad', '看视频领687金币'), bounds=Rect(.52, .62, .87, .66)),
         )
 
@@ -1369,6 +1415,15 @@ def test_fanqie_signin_prefers_the_free_left_choice_over_video_reward():
                                     check_in_state_timeout_seconds=0)
     spec = replace(spec, navigation=replace(spec.navigation, task_intercepts=()),
                    check_in=replace(spec.check_in, close_target=None))
+    original = session.observe
+    def observe(request):
+        result = original(request)
+        if source == 'low_confidence_ocr' and not session.taps:
+            return replace(result, observation=replace(result.observation, ocr_texts=(
+                OcrText('领352 金币', Rect(.1597, .6284, .3746, .6494), .3, 'macos_vision'),
+            )))
+        return result
+    session.observe = observe
     with patch.object(session, 'tap', wraps=session.tap) as tap:
         result = CheckInTask(spec, lambda _: True).run(context)
 
@@ -1397,6 +1452,22 @@ def test_fanqie_balance_only_scrolls_known_task_content_and_preserves_reward_pan
     assert len(session.swipe_gestures) == (2 if page == 'scrolled' else 0)
     assert session.taps == session.backs == 0
     assert all(g.end.y > g.start.y for g in session.swipe_gestures)
+
+
+def test_fanqie_account_title_excludes_the_arrow_without_lowering_the_header_threshold():
+    context, session, spec = setup(lambda _: (), spec_factory=fanqie_novel_spec)
+    def recognize(image, region):
+        confidence = .5 if region == Rect(.38, .13, .56, .15) else .3
+        return (OcrText('现金收益（元）', Rect(.382, .133, .558, .148), confidence, 'macos_vision'),)
+    locator = HybridLocator(context.random, ocr_engine=SimpleNamespace(recognize=recognize))
+    observation = Observation(session.descriptor.device_id, session.activity,
+                              screenshot=ImageFrame(1, 1, b'\0\0\0', 'BGR'))
+
+    result = locator.resolve(spec.balance.page_marker, observation)
+
+    assert result.found
+    assert result.target.strategy_id == '现金收益标题排除箭头OCR'
+    assert session.taps == session.backs == 0
 
 
 def test_baidu_lite_task_tab_precedes_legacy_coin_coordinate_and_body_text():
@@ -1663,6 +1734,21 @@ def test_baidu_audio_sticky_task_header_avoids_reentering_or_back_recovery():
     assert context.daily_value('check_in') is None
 
 
+def test_audio_sticky_cash_crop_keeps_the_first_character_when_header_shifts_left():
+    context, session, spec = setup(lambda _: (), spec_factory=baidu_audio_spec)
+    def recognize(image, region):
+        if region is None or not (.055 <= region.top <= .065):
+            return ()
+        text = '现金：31.23' if region.left <= .307 else '见金：31.23'
+        return (OcrText(text, Rect(.3072, .0619, .5076, .0813), 1, 'macos_vision'),)
+    locator = HybridLocator(context.random, ocr_engine=SimpleNamespace(recognize=recognize))
+    observation = Observation(session.descriptor.device_id, session.activity,
+                              screenshot=ImageFrame(1, 1, b'\0\0\0', 'BGR'))
+
+    assert locator.resolve(spec.navigation.task_marker, observation).found
+    assert session.taps == session.backs == 0
+
+
 @pytest.mark.parametrize('protected', [False, True])
 @pytest.mark.parametrize('sticky', [False, True])
 def test_audio_reward_navigation_restores_scrolled_rewards_but_preserves_signin(protected, sticky):
@@ -1806,10 +1892,38 @@ def test_audio_player_source_returns_first_and_restarts_only_if_still_stuck(stuc
         navigator._restore_player_source(context)
         navigator._restore_player_source(context)
 
-    assert session.backs == 1
+    assert session.backs == (2 if stuck else 1)
     assert session.taps == 0
     assert restart.call_count == int(stuck)
     assert context.daily_value('check_in') is None
+
+
+def test_audio_can_return_from_a_later_player_after_using_its_one_restart():
+    context, session, spec = setup(lambda s: (
+        (label('episode', '第7集共115集'),) if not s.backs else
+        (replace(label('tab', '百度'), bounds=Rect(0, .92, .18, .98)),)
+    ), spec_factory=baidu_audio_spec)
+    context.step_progress('baidu_audio.player_restore')['restarted'] = True
+    navigator = BaiduAudioTaskPageNavigator(TaskPagePopupNavigator(NavigationController(spec), ()))
+
+    with patch.object(NavigationController, 'hard_restart_app') as restart:
+        navigator._restore_player_source(context)
+
+    assert session.backs == 1
+    assert session.taps == 0
+    restart.assert_not_called()
+
+
+def test_audio_does_not_scroll_another_apps_page_with_the_same_rewards_title():
+    context, session, spec = setup(lambda _: (label('task', '精选福利'),),
+                                    spec_factory=baidu_audio_spec)
+    session.activity = ActivityInfo('other.app', 'MainActivity')
+    navigator = BaiduAudioTaskPageNavigator(TaskPagePopupNavigator(NavigationController(spec), ()))
+
+    navigator._restore_rewards_header(context)
+
+    assert session.swipe_gestures == []
+    assert session.taps == session.backs == 0
 
 
 @pytest.mark.parametrize('protected', ['task', 'reward', 'ad', 'unknown'])
@@ -1987,6 +2101,42 @@ def test_fanqie_missing_signin_stops_after_bounded_search_without_submitting():
     assert len(session.swipe_gestures) == 2
     assert session.taps == 0
     assert context.action_records.read('check_in')['submission_attempts'] == 0
+
+
+def test_fanqie_postpones_the_preview_update_without_tapping_install():
+    context, session, spec = setup(lambda s: () if s.taps else (
+        label('title', '新版本邀请你来抢先体验'),
+        replace(label('later', '以后再说'), bounds=Rect(.20, .70, .40, .74)),
+        replace(label('install', '优先体验'), bounds=Rect(.60, .70, .80, .74)),
+    ), spec_factory=fanqie_novel_spec)
+    with patch.object(session, 'tap', wraps=session.tap) as tap:
+        assert NavigationController(spec).dismiss_launch(context) == 1
+    assert session.taps == 1
+    assert tap.call_args.args[0].x < .5
+    assert session.backs == 0
+    for phase in (spec.navigation.home_intercepts, spec.navigation.task_intercepts):
+        assert any(p.marker.target_id == '番茄小说抢先体验更新提示' for p in phase if p.marker)
+
+
+def test_fanqie_restores_a_remembered_lower_list_before_searching_for_signin():
+    context, session, spec = setup(lambda s: (
+        (label('page', '福利中心'), label('lower', '支付宝庄园逛逛')) if s.phase == 0 else
+        (label('page', '福利中心'), label('header', '现金收益')) if s.phase == 1 else
+        (label('entry', '去签到'),) if s.phase == 2 else
+        (label('submit', '看视频签到'),) if s.phase == 3 else
+        (label('done', '今日已签到'),)
+    ), spec_factory=fanqie_novel_spec, check_in_state_timeout_seconds=0)
+    spec = replace(spec, check_in=replace(spec.check_in, pre_ad_attempts=0, close_target=None,
+        stages=tuple(replace(stage, ad_after_action=False) for stage in spec.check_in.stages)))
+
+    outcome = FanqieNovelCheckInTask(spec, lambda _: True).run(context)
+
+    assert outcome.status is WorkflowStatus.SUCCESS
+    assert len(session.swipe_gestures) == 2
+    assert session.swipe_gestures[0].end.y > session.swipe_gestures[0].start.y
+    assert session.swipe_gestures[1].end.y < session.swipe_gestures[1].start.y
+    assert session.taps == 2
+    assert context.action_records.read('check_in')['submission_attempts'] == 1
 
 
 def test_pending_fanqie_signin_is_not_confirmed_when_entry_disappears():
@@ -2664,6 +2814,55 @@ def test_known_interference_is_closed_even_when_signin_is_visible_behind_it():
     assert session.backs == 0
 
 
+@pytest.mark.parametrize('title', ['朋友推荐', '可能认识的人'])
+def test_kuaishou_closes_friend_recommendation_without_following_anyone(title):
+    def nodes(s):
+        if not s.taps:
+            return TASK + (label('popup', title), label('follow', '关注'), label('contacts', '查看'))
+        return TASK
+    context, session, spec = setup(nodes)
+    popup = next(p for p in spec.navigation.task_intercepts
+                 if p.marker.target_id == '快手朋友推荐弹窗')
+    observation = context.actions.observe_for((popup.marker, popup.close_target), include_screenshot=False)
+
+    result = NavigationController.dismiss_popup_in(context, (popup,), observation)
+
+    assert (result is not None) is (title == '朋友推荐')
+    assert session.taps == (1 if title == '朋友推荐' else 0)
+    assert session.backs == 0
+    assert context.action_records.read('check_in')['submission_attempts'] == 0
+
+
+def test_video_checks_canvas_popup_before_counting_background_feed_and_reuses_frame():
+    context, session, spec = setup(lambda _: (), content_count_min=2, content_count_max=2)
+    session.activity = ActivityInfo(spec.identity.package_name, 'HomeActivity')
+    frame = ImageFrame(1, 1, b'\0\0\0', 'BGR')
+    original = session.observe
+
+    def observe(request):
+        result = original(request)
+        if request.include_screenshot:
+            return replace(result, observation=replace(result.observation, screenshot=frame))
+        return result
+
+    def recognize(image, region):
+        if not session.taps and region == Rect(.25, .15, .75, .30):
+            return (OcrText('朋友推荐', Rect(.39, .20, .61, .23), 1, 'vision'),)
+        return ()
+
+    session.observe = observe
+    context.actions = ActionController(context, HybridLocator(
+        context.random, ocr_engine=SimpleNamespace(recognize=recognize),
+    ))
+    with patch.object(NavigationController, 'go_home', return_value=True):
+        result = VideoContentTask(spec.identity, spec.video, NavigationController(spec)).run(context)
+
+    assert result.outputs['viewed'] == 1
+    assert session.taps == 1
+    assert session.backs == 0
+    assert session.screenshots == 2
+
+
 def test_video_signin_uses_remaining_countdown_instead_of_fixed_sleep():
     context, session, spec = setup(lambda s: ())
     started = session.clock.now()
@@ -2714,6 +2913,37 @@ def test_kuaishou_task_row_signin_requires_the_explicit_today_prerequisite(capti
         assert KuaishouCheckInTask(spec, lambda _: True)._find_check_in_row(context, spec.check_in)
         assert session.swipe_gestures == []
     assert session.taps == 0
+
+
+def test_kuaishou_new_chest_taps_the_icon_above_its_noninteractive_caption():
+    context, session, spec = setup(lambda _: ())
+    observation = Observation(session.descriptor.device_id, session.activity, ocr_texts=(
+        OcrText('点击领967', Rect(.7906, .8954, .9520, .9114), 1, 'macos_vision'),
+    ))
+
+    result = context.actions.resolve_in(spec.duration_reward.reward_target, observation)
+
+    assert result.found
+    assert .78 < result.target.point.x < .96
+    assert .827 < result.target.point.y < .888
+    assert session.taps == session.backs == 0
+
+
+@pytest.mark.parametrize('title,y', [('翻倍任务开启', .37), ('翻信任务开启', .3925)])
+def test_kuaishou_boost_popup_close_tracks_its_title_in_both_device_layouts(title, y):
+    context, session, spec = setup(lambda _: ())
+    popup = next(p for p in spec.navigation.task_intercepts
+                 if p.marker.target_id == '快手翻倍任务推广弹窗')
+    observation = Observation(session.descriptor.device_id, session.activity, ocr_texts=(
+        OcrText(title, Rect(.331, y - .014, .667, y + .014), .5, 'macos_vision'),
+    ))
+
+    close = NavigationController.find_popup_close_in(context, (popup,), observation)
+
+    assert close is not None
+    assert abs(close.point.x - .904) < .005
+    assert abs(close.point.y - (y - .187)) < .005
+    assert session.taps == session.backs == 0
 
 
 @pytest.mark.parametrize('popup_stuck', [False, True])

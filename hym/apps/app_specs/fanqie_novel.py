@@ -243,6 +243,8 @@ def fanqie_novel_spec() -> AppSpec:
         ocr_locator("现金收益OCR", "现金收益", confidence=0.45, priority=81),
         ocr_locator("现金收益标题局部OCR", "现金收益", mode="contains",
                     region=Rect(.36, .12, .62, .16), confidence=.45, priority=79),
+        ocr_locator("现金收益标题排除箭头OCR", "现金收益", mode="contains",
+                    region=Rect(.38, .13, .56, .15), confidence=.45, priority=79),
         required=True,
     )
     reader_marker = target(
@@ -326,6 +328,20 @@ def fanqie_novel_spec() -> AppSpec:
         extra_rounds_max=2,
     )
 
+    update_popup = PopupDismissSpec(
+        marker=target(
+            "番茄小说抢先体验更新提示",
+            text_locator("抢先体验更新标题文本", "新版本邀请你来抢先体验"),
+            ocr_locator("抢先体验更新标题OCR", "新版本邀请你来抢先体验", mode="exact",
+                        region=Rect(.22, .52, .78, .55), confidence=.45),
+        ),
+        close_target=target(
+            "番茄小说暂不更新",
+            text_locator("更新以后再说文本", "以后再说", region=Rect(.18, .69, .43, .75)),
+            ocr_locator("更新以后再说OCR", "以后再说", mode="exact",
+                        region=Rect(.18, .69, .43, .75), confidence=.45),
+        ),
+    )
     return AppSpec(
         identity=AppIdentity("fanqie_novel", package_name, "番茄免费小说", "1.0.0"),
         display_name="番茄免费小说",
@@ -334,9 +350,9 @@ def fanqie_novel_spec() -> AppSpec:
             home_tab=home_tab,
             task_entry=task_entry,
             task_marker=task_marker,
-            launch_intercepts=(meal_promotion, _reservation_popup()),
-            home_intercepts=(sign_in_panel, meal_promotion, _reservation_popup()),
-            task_intercepts=(_jump_game_popup(), meal_promotion, _reservation_popup()),
+            launch_intercepts=(update_popup, meal_promotion, _reservation_popup()),
+            home_intercepts=(update_popup, sign_in_panel, meal_promotion, _reservation_popup()),
+            task_intercepts=(update_popup, _jump_game_popup(), meal_promotion, _reservation_popup()),
             task_preserve=(sign_in_panel.marker, _reading_reward_panel(), _chest_choice_panel()),
             reselect_home_tab=False,
             home_page=PageSpec(
@@ -370,7 +386,8 @@ def fanqie_novel_spec() -> AppSpec:
                         regex_locator("签到免费基础金币文本", r"^领\s*\d+\s*金币$",
                                       region=Rect(.10, .60, .45, .68)),
                         ocr_locator("签到免费基础金币局部OCR", r"^领\s*\d+\s*金币$", mode="regex",
-                                    region=Rect(.14, .625, .38, .650), confidence=.45, priority=79),
+                                    # 真机橙色文字稳定返回 .3；标题已独立确认，只放宽左侧免费档。
+                                    region=Rect(.14, .62, .43, .655), confidence=.3, priority=79),
                         ocr_locator("签到免费基础金币OCR", r"^领\s*\d+\s*金币$", mode="regex",
                                     region=Rect(.10, .60, .45, .68), confidence=.65),
                     ),),
@@ -621,6 +638,29 @@ class FanqieNovelCheckInTask(CheckInTask):
         return CheckInTask.run(replace(self, app_spec=scoped_spec), context)
 
     def _run_states(self, context, spec, checkpoint):
+        # 只有明确看见福利列表下部、且没有签到状态/预期面板时才恢复起点。
+        # 空白加载页和待确认回执不能触发盲目回顶，更不能绕过公共提交状态机。
+        lower_list = target(
+            "番茄小说福利列表下部",
+            regex_locator("福利列表下部任务文本", r"支付宝庄园逛逛|添加我的爱车|红包10连开"),
+            ocr_locator("福利列表下部任务OCR", r"支付宝庄园逛逛|添加我的爱车|红包10连开",
+                        mode="regex", region=Rect(.05, .20, .65, .92), confidence=.65),
+        )
+        goals = (lower_list, self.app_spec.navigation.task_marker,
+                 self.app_spec.balance.page_marker, *self.app_spec.navigation.task_preserve)
+        goals += tuple(spec.success_targets) + tuple(spec.not_done_targets) + tuple(
+            goal for stage in spec.stages for goal in (*stage.state_markers, *stage.action_targets)
+        )
+        observation = context.actions.observe_for(goals, include_screenshot=True)
+        if (observation is not None
+                and observation.activity.package_name == self.app_spec.identity.package_name
+                and self._match_state(context, spec, spec.stages, observation, committed=False) is None
+                and not any(context.actions.resolve_in(goal, observation).found
+                            for goal in self.app_spec.navigation.task_preserve)
+                and context.actions.resolve_in(self.app_spec.navigation.task_marker, observation).found
+                and context.actions.resolve_in(lower_list, observation).found
+                and not context.actions.resolve_in(self.app_spec.balance.page_marker, observation).found):
+            FanqieNovelBalancePageNavigator(self.app_spec, self.go_task_page).restore_header(context)
         # 福利中心首屏被阅读卡片占满，签到行可能在屏外；复用有限查找，
         # 查找只定位/滚动，真实提交与待确认动作仍由公共状态机限制。
         self._find_check_in_row(context, spec, action_max_y=.70)
@@ -638,6 +678,10 @@ class FanqieNovelBalancePageNavigator:
     def __call__(self, context: AppContext) -> bool:
         if not self.task_page(context):
             return False
+        return self.restore_header(context)
+
+    @navigation_operation
+    def restore_header(self, context: AppContext) -> bool:
         marker = self.spec.balance.page_marker
         preserve = self.spec.navigation.task_preserve
         for attempt in range(6):
@@ -657,7 +701,7 @@ class FanqieNovelBalancePageNavigator:
             if not context.actions.swipe(SwipeGesture(Point(.50, .28), Point(.50, .84), .65)):
                 return False
             context.emit("navigation.task.scroll_top", "恢复福利中心账户卡",
-                         "余额采集前滚动回到账户区域", status="recovering",
+                         "滚动回到福利中心账户区域", status="recovering",
                          data={"attempt": attempt + 1})
             context.timing.operation_delay()
         return True

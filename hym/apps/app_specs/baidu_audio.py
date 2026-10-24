@@ -112,6 +112,14 @@ class BaiduAudioWorkflowBuilder:
         return StepOutcome.failure("账号未登录，已停止百度畅听版本轮任务", retryable=False)
 
 
+def _scrolled_rewards_header() -> TargetSpec:
+    return target(
+        "百度畅听任务列表已下翻",
+        ocr_locator("畅听悬浮现金栏OCR", r"^现金\s*[:：]\s*\d+(?:\.\d+)?$",
+                    mode="regex", region=Rect(.30, .059, .57, .086), confidence=.45),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class BaiduAudioTaskPageNavigator:
     """Enter once, clear task-page campaigns, then use normal recovery if needed."""
@@ -132,17 +140,14 @@ class BaiduAudioTaskPageNavigator:
 
     def _restore_rewards_header(self, context: AppContext) -> None:
         """固定区域红包定位前，先退出任务列表的悬浮收益栏状态。"""
-        sticky = target(
-            "百度畅听任务列表已下翻",
-            ocr_locator("任务列表悬浮现金栏", r"^现金\s*[:：]\s*\d+(?:\.\d+)?$",
-                        mode="regex", region=Rect(.32, .059, .57, .086), confidence=.45),
-        )
+        sticky = _scrolled_rewards_header()
         preserve = self.base.navigation.spec.navigation.task_preserve
         header = balance_header("百度畅听版")
         task_marker = self.base.navigation.spec.navigation.task_marker
         for _ in range(3):
             observation = context.actions.observe_for((sticky, header, task_marker, *preserve), include_screenshot=True)
-            if observation is None:
+            if (observation is None
+                    or observation.activity.package_name != self.base.navigation.spec.identity.package_name):
                 return
             if any(context.actions.resolve_in(t, observation).found for t in preserve):
                 return
@@ -163,7 +168,7 @@ class BaiduAudioTaskPageNavigator:
         spec = navigation.spec
         progress = context.step_progress("baidu_audio.player_restore")
         retry_after = context.step_progress("navigation.task").get("retry_after", 0)
-        if (spec.video is None or progress.get("restarted")
+        if (spec.video is None
                 or context.timing.clock.now().timestamp() < retry_after):
             return
         protected = (spec.navigation.home_marker, spec.navigation.task_marker, *spec.navigation.task_preserve) + tuple(
@@ -196,6 +201,8 @@ class BaiduAudioTaskPageNavigator:
             (spec.navigation.home_marker, spec.navigation.task_marker), timeout=2.0,
         ) is not None:
             return
+        if progress.get("restarted"):
+            return  # 一次重启额度只限制重启；后续已识别播放器仍允许正常返回。
         progress["restarted"] = True
         context.emit(
             "navigation.player.restart", "播放器返回恢复",
@@ -462,11 +469,7 @@ def baidu_audio_spec() -> AppSpec:
         ocr_locator("畅听精选福利OCR", "精选福利", confidence=0.45, priority=81),
         ocr_locator("畅听明日签到OCR", "明日签到", confidence=0.45, priority=82),
         # 列表滚动后，收益卡变成顶部悬浮栏；仍在同一任务页，无需返回重进。
-        ocr_locator(
-            "畅听悬浮现金栏OCR", r"^现金\s*[:：]\s*\d+(?:\.\d+)?$",
-            mode="regex", region=Rect(0.32, 0.059, 0.57, 0.086),
-            confidence=0.45, priority=83,
-        ),
+        *(replace(locator, priority=83) for locator in _scrolled_rewards_header().locators),
         required=True,
     )
     signin_panel = target(

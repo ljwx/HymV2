@@ -319,6 +319,16 @@ class VideoContentTask:
                     feed_found = observation is not None and context.actions.resolve_in(
                         self.spec.feed_marker, observation,
                     ).found
+            popup_markers = tuple(p.marker for p in self.navigation.spec.navigation.home_intercepts
+                                  if p.marker is not None)
+            if (observation is not None and observation.screenshot is None
+                    and context.actions.needs_screenshot(popup_markers)):
+                # 原生视频容器可能位于画布弹窗背后；分类前补一次画面排除遮挡，
+                # 后续广告分类继续复用，不能等分类已结束才拿到这张截图。
+                observation = context.actions.with_screenshot(observation)
+                feed_found = observation is not None and context.actions.resolve_in(
+                    self.spec.feed_marker, observation,
+                ).found
             if observation is not None:
                 # 弹窗下可能仍有视频容器；先用同一次观察排除已知遮挡。
                 # 视频流正常时只处理有明确弹窗标记的分支。

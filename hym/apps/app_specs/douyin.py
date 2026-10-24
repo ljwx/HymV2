@@ -119,6 +119,18 @@ def _regular_signin_claim():
     )
 
 
+def _restore_task_list_top(context):
+    """需从顶部定位的任务共用恢复入口，不穿透常规签到弹窗。"""
+    top, panel = _return_to_top(), _regular_signin_panel()
+    observation = context.actions.observe_for((top, panel), include_screenshot=True)
+    if (observation is None or observation.activity.package_name != context.app.package_name
+            or context.actions.resolve_in(panel, observation).found):
+        return
+    resolved = context.actions.resolve_in(top, observation)
+    if resolved.target is not None and context.actions.tap_resolved(resolved.target):
+        context.wait_for_page(.5)
+
+
 def douyin_spec() -> AppSpec:
     package_name = "com.ss.android.ugc.aweme.lite"
     prefix = "com.ss.android.ugc.aweme.lite:id/"
@@ -742,6 +754,8 @@ def douyin_spec() -> AppSpec:
                             region=Rect(.08, .12, .73, .165), confidence=.45),
                 ocr_locator("遮罩下账户现金标题局部OCR", "现金收益", mode="exact",
                             region=Rect(.50, .145, .635, .165), confidence=.45, priority=79),
+                ocr_locator("旧设备账户现金标题局部OCR", "现金收益", mode="exact",
+                            region=Rect(.49, .125, .65, .15), confidence=.65),
             ),
         ),
         withdrawal=WithdrawalSpec(
@@ -896,27 +910,45 @@ class DouyinRegularCheckInTask:
         if status is not DailyActionStatus.NOT_STARTED:
             # 已提交只读核对回执，不能因下一轮启动就再次点击领取。
             return self._confirm(context)
+        _restore_task_list_top(context)
         panel, claim = _regular_signin_panel(), _regular_signin_claim()
         row = target(
             "抖音常规签到任务行",
-            text_locator("常规签到行标题文本", "签到", region=Rect(.12, .45, .41, .92)),
+            text_locator("常规签到行标题文本", "签到", region=Rect(.12, .12, .41, .92)),
             ocr_locator("常规签到行标题OCR", "签到", mode="exact",
-                        region=Rect(.12, .45, .41, .92), confidence=.65),
+                        region=Rect(.12, .12, .41, .92), confidence=.65),
         )
         entry = target(
             "抖音常规签到行去签到",
-            text_locator("常规签到行去签到文本", "去签到", region=Rect(.70, .45, .98, .75)),
+            text_locator("常规签到行去签到文本", "去签到", region=Rect(.70, .12, .98, .92)),
             ocr_locator("常规签到行去签到OCR", "去签到", mode="exact",
-                        region=Rect(.70, .45, .98, .75), confidence=.65),
+                        region=Rect(.70, .12, .98, .92), confidence=.65),
         )
-        observation = context.actions.observe_for((panel, claim, row, entry), include_screenshot=True)
+        observation = None
+        search_swipes = max(0, min(3, int(context.option("regular_check_in_search_swipes", 3))))
+        for attempt in range(search_swipes + 1):
+            observation = context.actions.observe_for((panel, claim, row, entry), include_screenshot=True)
+            if observation is None or observation.activity.package_name != self.spec.identity.package_name:
+                break
+            if (context.actions.resolve_in(panel, observation).found
+                    or context.actions.resolve_in(row, observation).found):
+                break
+            if attempt == search_swipes or not context.actions.swipe_up():
+                break
+            context.timing.operation_delay()
         if observation is None or observation.activity.package_name != self.spec.identity.package_name:
             return StepOutcome.unconfirmed("常规签到页面尚未确认")
         if not context.actions.resolve_in(panel, observation).found:
             if not context.actions.resolve_in(row, observation).found:
-                return StepOutcome.skipped("当前没有常规签到入口")
+                artifacts = context.diagnostics.capture(
+                    "douyin-常规签到入口未找到", observation=observation,
+                    metadata=context.diagnostic_metadata("daily", "领取常规签到", "有限查找未找到签到任务行", 0),
+                )
+                return StepOutcome(WorkflowStatus.SKIPPED, "当前没有常规签到入口", artifacts=artifacts)
             button = context.actions.resolve_in(entry, observation)
-            if not button.found or button.target is None:
+            row_result = context.actions.resolve_in(row, observation)
+            if (not button.found or button.target is None or row_result.target is None
+                    or abs(button.target.point.y - row_result.target.point.y) > .04):
                 return StepOutcome.skipped("当前常规签到行没有去签到按钮")
             if not context.actions.tap_resolved(button.target):
                 return StepOutcome.failure("常规签到面板打开失败")
@@ -929,6 +961,18 @@ class DouyinRegularCheckInTask:
         button = context.actions.resolve_in(claim, observation)
         if not button.found or button.target is None:
             return StepOutcome.unconfirmed("常规签到面板没有明确领取按钮")
+        artifacts = context.diagnostics.capture(
+            "douyin-常规签到提交前", observation=observation,
+            metadata={**context.diagnostic_metadata("daily", "领取常规签到", "领取按钮已定位", 0),
+                      "strategy_id": button.target.strategy_id,
+                      "point": {"x": button.target.point.x, "y": button.target.point.y},
+                      "evidence": button.target.evidence},
+        )
+        context.emit("reward.check_in.submitting", "提交常规签到", "常规签到按钮已定位，提交一次后核对回执",
+                     workflow_id="daily", step_id="领取常规签到", status="pending_confirmation",
+                     data={"action_id": action, "strategy_id": button.target.strategy_id,
+                           "point": {"x": button.target.point.x, "y": button.target.point.y},
+                           "evidence": button.target.evidence}, artifacts=artifacts)
         context.mark_daily_action(action, DailyActionStatus.PENDING_CONFIRMATION,
                                   workflow_id="daily", step_id="领取常规签到")
         if not context.actions.tap_resolved(button.target):
@@ -1001,8 +1045,7 @@ class DouyinBalancePageNavigator:
     def __call__(self, context: AppContext) -> bool:
         if not self.task_page(context):
             return False
-        if context.actions.tap_target(_return_to_top(), timeout=0):
-            context.wait_for_page(.5)
+        _restore_task_list_top(context)
         return True
 
 
@@ -1015,6 +1058,7 @@ class DouyinPendingWatchRewardTask:
     def run(self, context: AppContext) -> StepOutcome:
         if not self.go_task_page(context):
             return StepOutcome.failure("领取看视频奖励时无法进入任务页")
+        _restore_task_list_top(context)
         claim = target(
             "抖音新人看视频待领奖励",
             text_locator(

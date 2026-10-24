@@ -394,11 +394,18 @@ def kuaishou_spec() -> AppSpec:
         marker=target(
             "快手翻倍任务推广弹窗",
             text_locator("翻倍任务标题文本", "翻倍任务开启", region=Rect(.12, .32, .90, .46)),
-            ocr_locator("翻倍任务标题OCR", "翻倍任务开启", mode="exact",
+            ocr_locator("翻倍任务标题OCR", r"^翻[倍信]任务开启$", mode="regex",
                         region=Rect(.12, .32, .90, .46), confidence=.45),
         ),
         close_target=target(
             "快手关闭翻倍任务推广",
+            LocatorSpec(
+                "翻倍任务标题上方关闭OCR", LocatorKind.ANCHOR_OFFSET,
+                r"^翻[倍信]任务开启$", region=Rect(.12, .32, .90, .46), min_confidence=.45,
+                options={"anchor_kind": LocatorKind.OCR_TEXT.value,
+                         "anchor_options": {"mode": "regex"},
+                         "offset_x": .405, "offset_y": -.187},
+            ),
             coordinate_locator("翻倍任务右上角关闭", Point(.904, .181), priority=90),
         ),
     )
@@ -431,6 +438,24 @@ def kuaishou_spec() -> AppSpec:
                 Point(0.28, 0.665),
                 priority=90,
             ),
+            metadata={"ui_tree_source": tree_source},
+        ),
+    )
+
+    friend_recommendation_popup = PopupDismissSpec(
+        marker=target(
+            "快手朋友推荐弹窗",
+            text_locator("朋友推荐标题文本", "朋友推荐"),
+            ocr_locator("朋友推荐标题OCR", "朋友推荐", mode="exact",
+                        region=Rect(.25, .15, .75, .30), confidence=.65),
+            metadata={"ui_tree_source": tree_source},
+        ),
+        close_target=target(
+            "快手关闭朋友推荐",
+            regex_locator("朋友推荐关闭文本", r"^[×Xx✕✖]$", region=Rect(.75, .12, .94, .32)),
+            ocr_locator("朋友推荐关闭OCR", r"^[×Xx✕✖]$", mode="regex",
+                        region=Rect(.75, .12, .94, .32), confidence=.3),
+            coordinate_locator("朋友推荐右上角关闭", Point(.844, .213), priority=90),
             metadata={"ui_tree_source": tree_source},
         ),
     )
@@ -469,7 +494,7 @@ def kuaishou_spec() -> AppSpec:
                 ),
                 metadata={"ui_tree_source": tree_source},
             ),),
-            task_intercepts=(location_service_popup, invite_popup, cash_invite_popup,
+            task_intercepts=(friend_recommendation_popup, location_service_popup, invite_popup, cash_invite_popup,
                              coin_pool_popup, doubled_task_popup, _chest_receipt_popup()),
             launch_dismiss=(
                 target(
@@ -478,7 +503,7 @@ def kuaishou_spec() -> AppSpec:
                     metadata={"ui_tree_source": tree_source},
                 ),
             ),
-            launch_intercepts=(location_service_popup, invite_popup, cash_invite_popup, coin_pool_popup,
+            launch_intercepts=(friend_recommendation_popup, location_service_popup, invite_popup, cash_invite_popup, coin_pool_popup,
                                doubled_task_popup),
             home_intercepts=(
                 PopupDismissSpec(
@@ -489,6 +514,7 @@ def kuaishou_spec() -> AppSpec:
                     )
                 ),
                 location_service_popup,
+                friend_recommendation_popup,
                 invite_popup,
                 cash_invite_popup,
                 coin_pool_popup,
@@ -500,7 +526,8 @@ def kuaishou_spec() -> AppSpec:
                 package_name,
                 # 作者主页也会保留底栏容器，必须同时看到“首页”标签才算首页。
                 (home_marker, home_tab),
-                forbidden_markers=(task_marker, invite_popup.marker, cash_invite_marker),
+                forbidden_markers=(task_marker, friend_recommendation_popup.marker,
+                                   invite_popup.marker, cash_invite_marker),
                 activity_patterns=(r"HomeActivity$",),
                 minimum_markers=2,
                 observation_profile=observation_profile,
@@ -664,9 +691,18 @@ def kuaishou_spec() -> AppSpec:
                     r"^(?:点可领|点击领)\s*\d+(?:\s*金币)?$",
                     region=Rect(0.70, 0.70, 1.0, 1.0),
                 ),
+                LocatorSpec(
+                    "宝箱领取提示上方图标OCR", LocatorKind.ANCHOR_OFFSET,
+                    r"^点击领\s*\d+(?:\s*金币)?$", priority=19,
+                    region=Rect(.70, .70, 1, .95), min_confidence=.65,
+                    options={"anchor_kind": LocatorKind.OCR_TEXT.value,
+                             "anchor_options": {"mode": "regex"},
+                             "offset_x": 0, "offset_y": -.04},
+                ),
                 ocr_locator(
                     "右下角宝箱可领取OCR",
-                    r"^(?:点可领|点击领)\s*\d+(?:\s*金币)?$",
+                    # 新版“点击领”只是一行提示，实际点击其上方宝箱图标。
+                    r"^点可领\s*\d+(?:\s*金币)?$",
                     mode="regex",
                     region=Rect(0.70, 0.70, 1.0, 1.0),
                     confidence=0.45,

@@ -1618,6 +1618,7 @@ class AppSpecLayoutTest(unittest.TestCase):
 
     def test_douyin_pending_watch_reward_confirms_with_visual_observation(self):
         actions = SimpleNamespace(
+            observe_for=MagicMock(return_value=None),
             tap_target=MagicMock(return_value=True),
             wait_for_any=MagicMock(return_value=(object(), object())),
         )
