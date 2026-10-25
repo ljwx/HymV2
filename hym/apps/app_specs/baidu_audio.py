@@ -575,6 +575,9 @@ def baidu_audio_spec() -> AppSpec:
             regex_locator("畅听导航广告关闭叉号文本", r"^[×Xx✕✖]$", region=Rect(.88, .06, .97, .11)),
             ocr_locator("畅听导航广告关闭叉号OCR", r"^[×Xx✕✖]$", mode="regex",
                         region=Rect(.88, .06, .97, .11), confidence=.3),
+            # 黑底广告的孤立叉号在较宽裁剪下 Vision 可能返回空；保留可见符号证据。
+            ocr_locator("畅听导航广告关闭叉号局部OCR", r"^[×Xx✕✖]$", mode="regex",
+                        region=Rect(.90, .07, .96, .10), confidence=.3),
         ),
     )
     return AppSpec(

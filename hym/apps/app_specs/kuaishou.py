@@ -694,7 +694,7 @@ def kuaishou_spec() -> AppSpec:
                 LocatorSpec(
                     "宝箱领取提示上方图标OCR", LocatorKind.ANCHOR_OFFSET,
                     r"^点击领\s*\d+(?:\s*金币)?$", priority=19,
-                    region=Rect(.70, .70, 1, .95), min_confidence=.65,
+                    region=Rect(.70, .70, 1, 1), min_confidence=.65,
                     options={"anchor_kind": LocatorKind.OCR_TEXT.value,
                              "anchor_options": {"mode": "regex"},
                              "offset_x": 0, "offset_y": -.04},
@@ -1019,20 +1019,30 @@ class KuaishouChestRewardTask:
         popups = tuple(popup for popup in self.spec.navigation.task_intercepts if popup.marker is not None)
         expected = (choice, chest.success_target)
         last_observation = None
-        def wait_state(timeout):
+        def wait_state(timeout, *, closing=None):
             def evaluate(observation):
                 nonlocal last_observation
                 last_observation = observation
+                if observation.activity.package_name != self.spec.identity.package_name:
+                    return None
                 close = self.navigation.find_popup_close_in(context, popups, observation)
                 if close is not None:
+                    if close.target_id == closing:
+                        return None  # 关闭动作已经发出，等待旧遮罩消失，不能再点一次。
                     return "popup", close
+                if (observation.screenshot is None and not observation.ocr_texts
+                        and context.actions.needs_screenshot(tuple(p.marker for p in popups))):
+                    return None
                 for goal in expected:
                     resolved = context.actions.resolve_in(goal, observation)
                     if resolved.found:
                         return goal.target_id, resolved.target
+                if closing and context.actions.resolve_in(self.spec.navigation.task_marker, observation).found:
+                    return "task_ready", None
                 return None
             return context.actions.wait_until(
-                (*expected, *(p.marker for p in popups), *(p.close_target for p in popups)),
+                (*expected, *(p.marker for p in popups), *(p.close_target for p in popups),
+                 self.spec.navigation.task_marker),
                 evaluate, timeout=timeout,
             )
         def unconfirmed(message):
@@ -1050,7 +1060,11 @@ class KuaishouChestRewardTask:
                 if not context.actions.tap_resolved(result[1]):
                     return StepOutcome.failure("快手宝箱被推广遮挡，关闭失败")
                 self.navigation.emit_popup_dismissed(context, result[1].target_id)
-                result = wait_state(0)
+                result = wait_state(4, closing=result[1].target_id)
+                if result is None:
+                    return unconfirmed("关闭宝箱推广后未确认页面恢复，停止重复点击")
+                if result[0] == "task_ready":
+                    result = None
             if result is not None:
                 break
             if not context.actions.tap_target(chest.reward_target, timeout=2):
@@ -1062,7 +1076,7 @@ class KuaishouChestRewardTask:
             if result[0] != "popup":
                 break
         if result is None or result[0] == "popup":
-            return StepOutcome.failure("快手宝箱仍被推广遮挡，停止重复点击")
+            return unconfirmed("快手宝箱仍被推广遮挡，停止重复点击")
         choose_direct = result[0] == choice.target_id
         if not choose_direct and not submitted:
             return StepOutcome.skipped("快手宝箱仍在冷却，当前没有新领取")

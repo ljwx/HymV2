@@ -65,6 +65,9 @@ class StubActions:
     def observe_for(self, targets, *, include_screenshot):
         return self.observe(include_ui_tree=True, include_screenshot=include_screenshot)
 
+    def with_screenshot(self, observation):
+        return self.observe(include_ui_tree=False, include_screenshot=True)
+
     def wait_until(self, targets, predicate, *, timeout):
         return predicate(self.observe_for(targets, include_screenshot=False))
 
@@ -750,6 +753,7 @@ class NavigationEfficiencyTest(unittest.TestCase):
         actions = StubActions(
             [
                 set(),  # 只读 Activity，提前识别全屏剧集来源页。
+                set(),  # 浏览前补视觉检查，尚未进入视频流。
                 {
                     plugin.spec.navigation.home_marker.target_id,
                     plugin.spec.navigation.home_tab.target_id,
@@ -757,8 +761,8 @@ class NavigationEfficiencyTest(unittest.TestCase):
                 {popup.marker.target_id, popup.close_target.target_id},
                 {plugin.spec.video.feed_marker.target_id},
             ],
-            packages=[plugin.spec.identity.package_name] * 4,
-            activities=["MainActivity", "MainActivity", "VideoTabActivity", "MainActivity"],
+            packages=[plugin.spec.identity.package_name] * 5,
+            activities=["MainActivity", "MainActivity", "MainActivity", "VideoTabActivity", "MainActivity"],
         )
 
         self.assertTrue(navigation.go_home(_context(actions), select_tab=True))

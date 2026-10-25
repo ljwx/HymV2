@@ -363,6 +363,20 @@ def douyin_spec() -> AppSpec:
             coordinate_locator("优惠券底部关闭坐标", Point(.50, .742)),
         ),
     )
+    group_coupon_popup = PopupDismissSpec(
+        marker=target(
+            "抖音团购超值券弹窗",
+            text_locator("团购超值券标题文本", "恭喜获得团购超值券"),
+            ocr_locator("团购超值券标题OCR", r"^恭喜获[得碍]团购超值券$", mode="regex",
+                        region=Rect(.08, .16, .94, .23), confidence=.45),
+        ),
+        close_target=target(
+            "抖音关闭团购超值券",
+            ocr_locator("团购超值券底部关闭OCR", r"^[×Xx✕✖]$", mode="regex",
+                        region=Rect(.40, .72, .60, .82), confidence=.3),
+            coordinate_locator("团购超值券底部关闭坐标", Point(.50, .773)),
+        ),
+    )
 
     return AppSpec(
         identity=AppIdentity("douyin", package_name, "抖音极速版", "1.0.0"),
@@ -372,9 +386,9 @@ def douyin_spec() -> AppSpec:
             home_tab,
             task_entry,
             task_marker,
-            launch_intercepts=(dismiss_update,),
-            home_intercepts=(dismiss_update, coupon_popup),
-            task_intercepts=(coupon_popup, PopupDismissSpec(
+            launch_intercepts=(dismiss_update, group_coupon_popup),
+            home_intercepts=(dismiss_update, coupon_popup, group_coupon_popup),
+            task_intercepts=(coupon_popup, group_coupon_popup, PopupDismissSpec(
                 marker=target(
                     "抖音广告累计奖励评价弹窗",
                     text_locator("累计获得奖励标题文本", "恭喜累计获得奖励"),
@@ -720,23 +734,25 @@ def douyin_spec() -> AppSpec:
                         "抖音现金余额",
                         regex_locator(
                             "顶部现金数字文本",
-                            r"^\d+(?:\.\d+)?$",
+                            r"^\d+\.\d{2}$",
                             region=Rect(0.42, 0.14, 0.72, 0.21),
                             priority=30,
                         ),
                         ocr_locator(
                             "顶部现金数字OCR",
-                            r"^\d+(?:\.\d+)?$",
+                            r"^\d+\.\d{2}$",
                             mode="regex",
                             region=Rect(0.42, 0.14, 0.72, 0.21),
-                            confidence=0.45,
+                            # 粗体 3 会被 Vision 以 .5 置信度读成 5；不将弱识别当成账户金额。
+                            confidence=0.65,
                         ),
                         ocr_locator(
                             "顶部现金数字局部OCR",
-                            r"^\d+(?:\.\d+)?$",
+                            # 账户现金固定显示两位小数；遮挡后只剩“35”不能当作 35 元。
+                            r"^\d+\.\d{2}$",
                             mode="regex",
                             region=Rect(0.47, 0.15, 0.73, 0.20),
-                            confidence=0.45,
+                            confidence=0.65,
                             priority=79,
                         ),
                     ),

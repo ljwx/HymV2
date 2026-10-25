@@ -33,14 +33,19 @@ def summarize(events, business_date, timezone="Asia/Shanghai"):
         evidence = event.get("data", {}).get("field_evidence", {})
         invalid_fields = [key for key, value in evidence.items()
                           if event["app_id"] in {"douyin", "baidu_lite", "baidu_audio"}
-                          and re.fullmatch(r"\d[\d,]*(?:\.\d+)?", str(value.get("text", "")).strip()) is None]
+                          and re.fullmatch(
+                              r"\d+\.\d{2}" if event["app_id"] == "douyin" and key == "cash"
+                              else r"\d[\d,]*(?:\.\d+)?",
+                              str(value.get("text", "")).strip(),
+                          ) is None]
         if invalid_fields:
             excluded_balances.append({"event_id": event["event_id"], "device": event["device_id"],
                                       "app": event["app_id"], "invalid_fields": invalid_fields,
-                                      "reason": "余额原始文字含日期、天数或其他非金额文案"})
-            continue
+                                      "reason": "余额原始文字不符合金额格式，可能含遮挡、日期或任务文案"})
         wallet = "baidu_shared" if event["app_id"] in {"baidu_lite", "baidu_audio"} else event["app_id"]
         for asset in event.get("data", {}).get("balances", ()):
+            if asset.get("asset_key") in invalid_fields:
+                continue  # 按字段排除坏值，仍保留同帧中有独立原文的有效资产。
             if type(asset.get("amount_minor")) is not int or type(asset.get("scale")) is not int:
                 continue
             key = event["device_id"], wallet, asset["asset_key"], asset["scale"], asset["unit"]
@@ -55,21 +60,23 @@ def summarize(events, business_date, timezone="Asia/Shanghai"):
         signin = [row for row in rows if row["event_type"] in {
             "reward.check_in.recorded", "reward.check_in.reconciled",
         }]
-        signin_confirmed = False
+        signin_states = {"check_in": False}
         for row in rows:
+            action = row.get("data", {}).get("action_id", "check_in")
             if row["event_type"] in {"reward.check_in.recorded", "reward.check_in.reconciled"}:
-                signin_confirmed = True
+                signin_states[action] = True
             elif row["event_type"] == "reward.check_in.cache_invalidated":
-                signin_confirmed = False
+                signin_states[action] = False
             elif (row["event_type"] == "action.checkpoint.changed"
-                  and row.get("data", {}).get("action_id") == "check_in"):
-                signin_confirmed = row["data"].get("action_status") == "confirmed"
+                  and action in {"check_in", "regular_check_in"}):
+                signin_states[action] = row["data"].get("action_status") == "confirmed"
         app_rows.append({
             "device": device, "app": app,
             "run_statuses": dict(Counter(row.get("status") for row in rows if row["event_type"] == "app.finished")),
             "runtime_seconds": round(sum(row.get("data", {}).get("duration_ms", 0)
                                          for row in rows if row["event_type"] == "app.finished") / 1000, 2),
-            "signin_confirmed": signin_confirmed, "signin_evidence": signin,
+            "signin_confirmed": signin_states["check_in"], "signin_actions": signin_states,
+            "signin_evidence": signin,
             "claim_receipts": dict(Counter(row.get("data", {}).get("reward_type", "unknown") for row in receipts)),
             "claim_event_ids": [row["event_id"] for row in receipts],
         })

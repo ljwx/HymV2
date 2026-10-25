@@ -1817,6 +1817,35 @@ def test_baidu_lite_hidden_native_footer_cannot_skip_fullscreen_source_recovery(
     assert native_home.call_count == int(stuck)  # 已取得可见底栏时不再读一次慢树。
 
 
+@pytest.mark.parametrize('blocker', [None, 'task', 'signin', 'ad', 'foreign', 'changed'])
+def test_baidu_lite_content_accepts_visible_immersive_feed_without_home_footer(blocker):
+    context, session, spec = setup(lambda _: (), spec_factory=baidu_lite_spec)
+    from hym.apps.app_specs.baidu_lite import _signin_panel
+    spec = replace(spec, navigation=replace(spec.navigation,
+        home_intercepts=(*spec.navigation.home_intercepts, _signin_panel())))
+    session.activity = ActivityInfo('com.other' if blocker == 'foreign' else spec.identity.package_name,
+                                    'MainActivity')
+    texts = [OcrText('全屏观看', Rect(.38, .58, .62, .62), 1, 'vision')]
+    if blocker == 'task':
+        texts.append(OcrText('金币收益', Rect(.08, .12, .25, .15), 1, 'vision'))
+    elif blocker == 'signin':
+        texts.append(OcrText('领取今日奖励', Rect(.28, .67, .72, .72), 1, 'vision'))
+    elif blocker == 'ad':
+        texts.append(OcrText('18s后可领144金币', Rect(.02, .07, .36, .10), 1, 'vision'))
+    original = session.observe
+    def observe(request):
+        result = original(request)
+        activity = (ActivityInfo('com.other', 'MainActivity')
+                    if blocker == 'changed' and session.observations > 1 else result.observation.activity)
+        return replace(result, observation=replace(result.observation, ocr_texts=tuple(texts), activity=activity))
+    with patch.object(session, 'observe', side_effect=observe), patch.object(
+        NavigationController, 'go_home', return_value=False,
+    ) as base:
+        assert BaiduLiteNavigationController(spec).go_home(context, select_tab=True) is (blocker is None)
+    assert base.call_count == int(blocker is not None)
+    assert session.taps == session.backs == 0
+
+
 @pytest.mark.parametrize('receipt', [True, False])
 def test_fanqie_reading_reward_claims_free_option_and_never_repeats_pending_submit(receipt):
     from hym.apps.app_specs.fanqie_novel import FanqieNovelReadingRewardTask
@@ -1972,6 +2001,25 @@ def test_audio_task_navigation_closes_only_its_own_ads_visible_top_right_cross(p
 
     assert session.taps == int(page == 'own_ad')
     assert session.backs == int(page == 'wrong_position')
+
+
+def test_audio_navigation_closes_canvas_ad_when_the_wider_cross_crop_is_empty():
+    context, session, spec = setup(lambda _: (), spec_factory=baidu_audio_spec)
+    session.activity = ActivityInfo(spec.identity.package_name, 'NadRewardVideoActivityV2')
+    cross = OcrText('×', Rect(.915, .078, .945, .095), .3, 'vision')
+    context.actions.locator = HybridLocator(context.random, ocr_engine=SimpleNamespace(
+        recognize=lambda frame, region: (cross,) if region == Rect(.90, .07, .96, .10) else (),
+    ))
+    navigator = BaiduAudioTaskPageNavigator(TaskPagePopupNavigator(NavigationController(spec), ()))
+    original = session.observe
+    def observe(request):
+        result = original(request)
+        return replace(result, observation=replace(result.observation,
+            screenshot=ImageFrame(1, 1, b'123') if request.include_screenshot else None))
+    with patch.object(session, 'observe', side_effect=observe):
+        navigator._restore_player_source(context)
+    assert session.taps == 1
+    assert session.backs == 0
 
 
 @pytest.mark.parametrize('result_page', ['receipt', 'unknown', 'ad', 'preserved', 'wrong_section'])
@@ -2418,6 +2466,77 @@ def test_kuaishou_existing_chest_cooldown_is_not_counted_as_another_claim():
     assert outcome.status is WorkflowStatus.SKIPPED
     assert session.taps == 0
     assert not any(e.event_type == 'reward.claim.confirmed' for e in context.events.events)
+
+
+@pytest.mark.parametrize('after_close', ['ready', 'receipt', 'stuck'])
+def test_kuaishou_chest_waits_for_dismissal_before_reading_or_replaying(after_close):
+    def nodes(s):
+        closing = s.taps == 2 and (after_close == 'stuck'
+            or (s.clock.now() - s.action_at).total_seconds() < 2)
+        if s.taps == 1 or closing:
+            return TASK + (replace(label('promotion', '翻倍任务开启'), bounds=Rect(.2, .36, .8, .40)),)
+        if s.taps >= (2 if after_close == 'receipt' else 3):
+            return TASK + (replace(label('cooldown', '00:55领69'), bounds=Rect(.8, .88, .98, .93)),)
+        return TASK + (replace(label('chest', '点击领69'), bounds=Rect(.8, .88, .98, .93)),)
+    context, session, spec = setup(nodes)
+    context.diagnostics.capture = Mock(return_value=())
+
+    outcome = KuaishouChestRewardTask(spec, NavigationController(spec)).run(context)
+
+    assert outcome.status is (WorkflowStatus.RETRYABLE_FAILURE if after_close == 'stuck' else WorkflowStatus.SUCCESS)
+    assert session.taps == (3 if after_close == 'ready' else 2)
+    assert sum(e.event_type == 'reward.claim.confirmed' for e in context.events.events) == int(after_close != 'stuck')
+    assert context.diagnostics.capture.call_count == int(after_close == 'stuck')
+
+
+def test_kuaishou_chest_checks_canvas_overlay_before_accepting_background_cooldown():
+    context, session, spec = setup(lambda _: TASK + (
+        replace(label('cooldown', '00:55领69'), bounds=Rect(.8, .88, .98, .93)),
+    ))
+    promotion = OcrText('翻倍任务开启', Rect(.2, .36, .8, .40), 1, 'vision')
+    context.actions.locator = HybridLocator(context.random, ocr_engine=SimpleNamespace(
+        recognize=lambda frame, region: () if session.taps else (promotion,),
+    ))
+    navigation = NavigationController(spec)
+    with patch.object(NavigationController, 'go_task_page', return_value=True), patch.object(
+        context.actions, 'with_screenshot', side_effect=lambda observation: replace(
+            observation, screenshot=ImageFrame(1, 1, b'123')),
+    ):
+        outcome = KuaishouChestRewardTask(spec, navigation).run(context)
+    assert outcome.status is WorkflowStatus.SKIPPED
+    assert session.taps == 1  # 仅关闭推广，不把背后的已有冷却当作新领取。
+    assert not any(e.event_type == 'reward.claim.confirmed' for e in context.events.events)
+
+
+@pytest.mark.parametrize('title', ['恭喜获得团购超值券', '恭喜获碍团购超值券', '连续签到赚大钱'])
+def test_douyin_group_coupon_is_dismissed_without_accepting_it_or_closing_signin(title):
+    context, session, spec = setup(lambda _: (), spec_factory=douyin_spec)
+    observation = Observation(context.device_id, session.activity, ocr_texts=(
+        OcrText(title, Rect(.10, .17, .92, .22), 1, 'vision'),
+        OcrText('立即使用', Rect(.33, .60, .67, .64), 1, 'vision'),
+        OcrText('×', Rect(.47, .75, .53, .79), 1, 'vision'),
+    ))
+    for popups in (spec.navigation.launch_intercepts, spec.navigation.home_intercepts,
+                   spec.navigation.task_intercepts):
+        close = NavigationController.find_popup_close_in(context, popups, observation)
+        if title != '连续签到赚大钱':
+            assert close is not None and close.target_id == '抖音关闭团购超值券'
+            assert .74 < close.point.y < .80
+        else:
+            assert close is None
+    assert session.taps == session.backs == 0
+
+
+@pytest.mark.parametrize('cash,confidence,accepted', [('35', 1, False), ('16.35', 1, True),
+                                                    ('5.55', .5, False)])
+def test_douyin_cash_requires_the_complete_two_decimal_account_amount(cash, confidence, accepted):
+    context, session, spec = setup(lambda _: (), spec_factory=douyin_spec)
+    observation = Observation(context.device_id, session.activity, ocr_texts=(
+        OcrText(cash, Rect(.49, .16, .70, .19), confidence, 'vision'),
+    ))
+    cash_target = next(asset.target for asset in spec.balance.assets if asset.asset_key == 'cash')
+    assert context.actions.resolve_in(cash_target, observation).found is accepted
+    assert session.observations == session.taps == 0
 
 
 def test_kuaishou_dismisses_confirmed_chest_receipt_on_task_navigation():
@@ -2915,17 +3034,18 @@ def test_kuaishou_task_row_signin_requires_the_explicit_today_prerequisite(capti
     assert session.taps == 0
 
 
-def test_kuaishou_new_chest_taps_the_icon_above_its_noninteractive_caption():
+@pytest.mark.parametrize('caption_y', [.9034, .9604])
+def test_kuaishou_new_chest_taps_the_icon_above_its_noninteractive_caption(caption_y):
     context, session, spec = setup(lambda _: ())
     observation = Observation(session.descriptor.device_id, session.activity, ocr_texts=(
-        OcrText('点击领967', Rect(.7906, .8954, .9520, .9114), 1, 'macos_vision'),
+        OcrText('点击领967', Rect(.7906, caption_y - .008, .9520, caption_y + .008), 1, 'macos_vision'),
     ))
 
     result = context.actions.resolve_in(spec.duration_reward.reward_target, observation)
 
     assert result.found
     assert .78 < result.target.point.x < .96
-    assert .827 < result.target.point.y < .888
+    assert abs(result.target.point.y - (caption_y - .04)) < .001
     assert session.taps == session.backs == 0
 
 

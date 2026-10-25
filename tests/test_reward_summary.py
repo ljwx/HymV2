@@ -73,6 +73,20 @@ def test_invalidated_signin_cache_is_not_reported_as_current_success():
     assert summarize([stale, invalidated, pending, reconciled], DAY)['apps'][0]['signin_confirmed']
 
 
+def test_regular_signin_and_wallet_signin_keep_independent_completion_states():
+    regular = event('regular', 'reward.check_in.recorded', 'douyin',
+                    data={'action_id': 'regular_check_in'})
+    wallet = event('wallet', 'reward.check_in.recorded', 'douyin', time='02:00:00')
+    invalidated = event('invalid', 'reward.check_in.cache_invalidated', 'douyin', time='03:00:00')
+
+    result = summarize([regular], DAY)['apps'][0]
+    assert result['signin_actions'] == {'check_in': False, 'regular_check_in': True}
+    assert not result['signin_confirmed']
+    assert summarize([regular, wallet], DAY)['apps'][0]['signin_confirmed']
+    result = summarize([regular, wallet, invalidated], DAY)['apps'][0]
+    assert result['signin_actions'] == {'check_in': False, 'regular_check_in': True}
+
+
 @pytest.mark.parametrize('app,raw', [('douyin', '距10月29日签：'),
                                     ('baidu_audio', '看满20分钟，最高得'),
                                     ('baidu_lite', '43200金币')])
@@ -89,3 +103,24 @@ def test_non_amount_misread_is_excluded_without_changing_the_original_event(app,
     assert result['excluded_balances'][0]['event_id'] == 'wrong'
     assert result['excluded_balances'][0]['invalid_fields'] == ['coin']
     assert wrong['data']['balances'][0]['amount_minor'] == 10
+
+
+def test_douyin_cash_suffix_is_excluded_without_discarding_valid_coin_evidence():
+    start = event('step', 'step.started', 'douyin', step_run_id='baseline', step_id='记录运行前余额')
+    wrong = snapshot('obscured', 96, 'douyin', step_run_id='baseline')
+    wrong['data']['balances'].append(dict(asset_key='cash', amount_minor=3500, scale=2, unit='元'))
+    wrong['data']['field_evidence'] = {'coin': {'text': '96'}, 'cash': {'text': '35'}}
+    valid = snapshot('unobscured', 3014, 'douyin', time='02:00:00')
+    valid['data']['balances'].append(dict(asset_key='cash', amount_minor=1635, scale=2, unit='元'))
+    valid['data']['field_evidence'] = {'coin': {'text': '3014'}, 'cash': {'text': '16.35'}}
+
+    result = summarize([start, wrong, valid], DAY)
+
+    assert result['excluded_balances'][0]['invalid_fields'] == ['cash']
+    cash = next(w for w in result['wallets'] if w['asset'] == 'cash')
+    coin = next(w for w in result['wallets'] if w['asset'] == 'coin')
+    assert cash['baseline'] is None and cash['observed_change_minor'] is None
+    assert cash['latest']['amount_minor'] == 1635
+    assert coin['baseline']['event_id'] == 'obscured'
+    assert coin['observed_change_minor'] == 2918
+    assert wrong['data']['balances'][1]['amount_minor'] == 3500

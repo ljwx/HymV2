@@ -766,6 +766,23 @@ class BaiduLiteNavigationController(NavigationController):
                              package_name=self.spec.identity.package_name),
         )
         current = context.actions.observe(include_ui_tree=False, include_screenshot=False)
+        if (select_tab and current is not None
+                and current.activity.package_name == self.spec.identity.package_name
+                and self.spec.video is not None):
+            # 浏览的目标就是视频流；沉浸播放时没有主页底栏也可以继续看。
+            # 回任务页仍走下方来源恢复，不把播放器底部“选集”当成主页标签。
+            visual = context.actions.with_screenshot(current)
+            blockers = (self.spec.navigation.task_marker, *self.spec.navigation.task_preserve,
+                        *(p.marker for p in self.spec.navigation.home_intercepts if p.marker is not None),
+                        *(() if self.spec.ad is None else self.spec.ad.start_markers))
+            if (visual is not None
+                    and visual.activity.package_name == self.spec.identity.package_name
+                    and context.actions.resolve_in(self.spec.video.feed_marker, visual).found
+                    and not any(context.actions.resolve_in(marker, visual).found for marker in blockers)):
+                context.emit("navigation.video.resumed", "继续已有视频流",
+                             "当前已在视频流，继续浏览", workflow_id="daily", status="success",
+                             data={"observation_id": visual.observation_id})
+                return True
         fullscreen = current is not None and context.actions.resolve_in(collection, current).found
         if (not select_tab and current is not None and not fullscreen
                 and current.activity.package_name == self.spec.identity.package_name
