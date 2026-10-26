@@ -177,6 +177,27 @@ def _signin_success():
     )
 
 
+def _signin_receipt_popup():
+    """签到凭据交给签到任务；领取其他奖励前才清理这个结果层。"""
+    return PopupDismissSpec(
+        marker=target(
+            "快手签到结果弹层",
+            text_locator("签到结果明日文案", "明日签到可领", region=Rect(.20, .28, .80, .44)),
+            ocr_locator("签到结果明日文案OCR", "明日签到可领", mode="exact",
+                        region=Rect(.20, .28, .80, .44), confidence=.65),
+        ),
+        close_target=target(
+            "快手关闭签到结果",
+            layout_locator("签到结果关闭结构", IMAGE, position=(.92, .195),
+                           size=(.071, .031), position_tolerance=.025, size_tolerance=.6),
+            ocr_locator("签到结果关闭局部OCR", r"^[×Xx✕✖]$", mode="regex",
+                        region=Rect(.90, .185, .95, .205), confidence=.3),
+            # 只在明日领取文案确认结果弹层存在时使用。
+            coordinate_locator("签到结果右上关闭", Point(.929, .195)),
+        ),
+    )
+
+
 def _scrolled_task_header():
     return target(
         "快手任务列表悬浮收益栏",
@@ -242,6 +263,8 @@ def kuaishou_spec() -> AppSpec:
         "快手任务弹窗关闭",
         image_locator("任务页关闭图片", "kuaishou/task_tab_page_close_icon.png"),
         layout_locator("任务页关闭结构", IMAGE, position=(0.92, 0.1921), size=(0.0708, 0.0314)),
+        ocr_locator("签到结果关闭局部OCR", r"^[×Xx✕✖]$", mode="regex",
+                    region=Rect(.90, .185, .95, .205), confidence=.3),
         metadata={"ui_tree_source": tree_source},
     )
     # 每轮奖励到账后按返回；只在奖励挽留弹窗内随机续看，达到上限后点右上角关闭
@@ -1016,7 +1039,10 @@ class KuaishouChestRewardTask:
         if not self.navigation.go_task_page(context):
             return StepOutcome.failure("领取快手宝箱时无法进入任务页")
         choice = _chest_choice_marker()
-        popups = tuple(popup for popup in self.spec.navigation.task_intercepts if popup.marker is not None)
+        # 通用任务导航保留签到结果供签到核验；宝箱不能穿透这个保留层。
+        popups = (_signin_receipt_popup(), *(
+            popup for popup in self.spec.navigation.task_intercepts if popup.marker is not None
+        ))
         expected = (choice, chest.success_target)
         last_observation = None
         def wait_state(timeout, *, closing=None):

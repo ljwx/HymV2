@@ -10,7 +10,7 @@ from hym.runtime.navigation_budget import navigation_operation
 from dataclasses import dataclass, replace
 
 from hym.apps.app_specs.common import TaskPagePopupNavigator, text_target
-from hym.apps.app_specs.baidu_common import balance_header, chest_choice_popup
+from hym.apps.app_specs.baidu_common import BaiduContentRewardTask, balance_header, chest_choice_popup, restore_rewards_header, scrolled_rewards_header
 from hym.apps.daily import DailyWorkflowBuilder
 from hym.apps.plugin import ComposedAppPlugin, create_daily_plugin, create_daily_task_set
 from hym.apps.specs import (
@@ -113,11 +113,7 @@ class BaiduAudioWorkflowBuilder:
 
 
 def _scrolled_rewards_header() -> TargetSpec:
-    return target(
-        "百度畅听任务列表已下翻",
-        ocr_locator("畅听悬浮现金栏OCR", r"^现金\s*[:：]\s*\d+(?:\.\d+)?$",
-                    mode="regex", region=Rect(.30, .059, .57, .086), confidence=.45),
-    )
+    return scrolled_rewards_header("百度畅听版")
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,28 +136,7 @@ class BaiduAudioTaskPageNavigator:
 
     def _restore_rewards_header(self, context: AppContext) -> None:
         """固定区域红包定位前，先退出任务列表的悬浮收益栏状态。"""
-        sticky = _scrolled_rewards_header()
-        preserve = self.base.navigation.spec.navigation.task_preserve
-        header = balance_header("百度畅听版")
-        task_marker = self.base.navigation.spec.navigation.task_marker
-        for _ in range(3):
-            observation = context.actions.observe_for((sticky, header, task_marker, *preserve), include_screenshot=True)
-            if (observation is None
-                    or observation.activity.package_name != self.base.navigation.spec.identity.package_name):
-                return
-            if any(context.actions.resolve_in(t, observation).found for t in preserve):
-                return
-            if context.actions.resolve_in(header, observation).found:
-                return
-            if not (context.actions.resolve_in(sticky, observation).found
-                    or context.actions.resolve_in(task_marker, observation).found):
-                return
-            if not context.actions.swipe(SwipeGesture(Point(.50, .28), Point(.50, .84), .65)):
-                return
-            context.emit("navigation.task.scroll_top", "恢复奖励列表顶部",
-                         "任务列表处于下翻位置，先恢复红包与签到所在区域",
-                         workflow_id="daily", status="recovering")
-            context.timing.operation_delay()
+        restore_rewards_header(context, self.base.navigation.spec)
 
     def _restore_player_source(self, context: AppContext) -> None:
         navigation = self.base.navigation
@@ -258,80 +233,7 @@ class BaiduAudioPendingRewardTask:
     task_page: BaiduAudioTaskPageNavigator
 
     def run(self, context: AppContext) -> StepOutcome:
-        section = target(
-            "畅听看文章视频红包区",
-            text_locator("畅听内容红包标题文本", "看文章视频", contains=True),
-            ocr_locator("畅听内容红包标题OCR", "看文章视频", mode="contains",
-                        region=Rect(.03, .25, .72, .33), confidence=.45),
-        )
-        pending = tuple(target(
-            f"畅听第{index + 1}档内容红包待领取",
-            text_locator("内容红包待领取文本", "待领取",
-                         region=Rect(.065 + index * .148, .40, .205 + index * .148, .45)),
-            ocr_locator("内容红包待领取OCR", "待领取", mode="exact",
-                        region=Rect(.065 + index * .148, .40, .205 + index * .148, .45), confidence=.45),
-        ) for index in range(6))
-        receipt = target(
-            "畅听内容红包领取回执",
-            regex_locator("内容红包领取回执文本", r"^(?:金币到账|领取成功|恭喜获得)(?:\s*\d+\s*金币)?$"),
-            ocr_locator("内容红包领取回执OCR", r"^(?:金币到账|领取成功|恭喜获得)(?:\s*\d+\s*金币)?$",
-                        mode="regex", region=Rect(.10, .15, .90, .75), confidence=.65),
-        )
-        claimed = 0
-        for _ in range(min(6, max(1, int(context.option("pending_reward_claim_count", 3))))):
-            if not self.task_page(context):
-                return StepOutcome.failure("畅听内容红包领取前未恢复任务页")
-            preserve = self.spec.navigation.task_preserve
-            observation = context.actions.observe_for((section, *pending, *preserve), include_screenshot=True)
-            if (observation is None or observation.activity.package_name != self.spec.identity.package_name
-                    or any(context.actions.resolve_in(t, observation).found for t in preserve)
-                    or not context.actions.resolve_in(section, observation).found):
-                break
-            candidate = next(((index, resolved.target) for index, goal in enumerate(pending)
-                              if context.daily_action_status(f"content_reward:{index}") is DailyActionStatus.NOT_STARTED
-                              and (resolved := context.actions.resolve_in(goal, observation)).found
-                              and resolved.target is not None), None)
-            if candidate is None:
-                break
-            index, button = candidate
-            checkpoint = f"content_reward:{index}"
-            context.mark_daily_action(checkpoint, DailyActionStatus.PENDING_CONFIRMATION,
-                                      workflow_id="daily", step_id="领取内容红包")
-            if not context.actions.tap_resolved(button):
-                context.mark_daily_action(checkpoint, DailyActionStatus.UNCERTAIN)
-                return StepOutcome.unconfirmed("畅听内容红包点击结果不明，保留待确认记录")
-            last = None
-            def confirmed(current):
-                nonlocal last
-                last = current
-                if current.activity.package_name != self.spec.identity.package_name:
-                    return None
-                if self.spec.ad and any(context.actions.resolve_in(t, current).found for t in self.spec.ad.start_markers):
-                    return "ad"
-                return "receipt" if context.actions.resolve_in(receipt, current).found else None
-            state = context.actions.wait_until(
-                (receipt, *(() if self.spec.ad is None else self.spec.ad.start_markers)), confirmed, timeout=8,
-            )
-            if state != "receipt":
-                context.mark_daily_action(checkpoint, DailyActionStatus.UNCERTAIN)
-                artifacts = () if last is None else context.diagnostics.capture(
-                    "baidu_audio-内容红包未确认", observation=last,
-                    metadata=context.diagnostic_metadata("daily", "领取内容红包", "未取得领取回执", 0),
-                )
-                if state == "ad":
-                    context.actions.press(SystemKey.BACK)
-                return StepOutcome(WorkflowStatus.NO_PROGRESS,
-                                   "内容红包未取得领取回执，停止重复提交；广告留给独立预算处理",
-                                   {"claimed_count": claimed}, artifacts)
-            context.mark_daily_action(checkpoint, DailyActionStatus.CONFIRMED)
-            context.record_reward("baidu_audio_content_reward", "已达标内容红包已取得领取回执",
-                                  workflow_id="daily", step_id="领取内容红包",
-                                  evidence_target_id=receipt.target_id)
-            claimed += 1
-            context.actions.press(SystemKey.BACK)
-            context.timing.operation_delay()
-        return (StepOutcome.success("畅听已达标内容红包领取完成", claimed_count=claimed)
-                if claimed else StepOutcome.skipped("当前没有可提交的已达标内容红包"))
+        return BaiduContentRewardTask(self.spec, self.task_page).run(context)
 
 
 def baidu_audio_spec() -> AppSpec:
@@ -567,6 +469,11 @@ def baidu_audio_spec() -> AppSpec:
         ),
         completion_wait_seconds=35.0,
     )
+    navigation_ad_exit = PopupDismissSpec(
+        marker=ad.start_markers[0],
+        # 挽留层覆盖广告时先明确放弃；再次点背景叉号只会重复关闭/弹出挽留。
+        close_target=ad.exit_prompt_close_targets[0],
+    )
     navigation_ad = PopupDismissSpec(
         marker=ad.start_markers[0],  # 当前应用的明确激励广告 Activity。
         close_target=target(
@@ -598,8 +505,8 @@ def baidu_audio_spec() -> AppSpec:
             select_home_tab_before_task=False,
             # 首次协议留给人工；营销挽留只能点取消，不点领取或同意。
             launch_intercepts=(update_popup, chest_choice, helper_prompt, treasure_campaign),
-            home_intercepts=(update_popup, chest_choice, leave_prompt, boost_prompt, challenge_prompt, helper_prompt, treasure_campaign),
-            task_intercepts=(navigation_ad, update_popup, chest_choice, leave_prompt, boost_prompt, challenge_prompt, helper_prompt, treasure_campaign),
+            home_intercepts=(navigation_ad_exit, navigation_ad, update_popup, chest_choice, leave_prompt, boost_prompt, challenge_prompt, helper_prompt, treasure_campaign),
+            task_intercepts=(navigation_ad_exit, navigation_ad, update_popup, chest_choice, leave_prompt, boost_prompt, challenge_prompt, helper_prompt, treasure_campaign),
             task_preserve=(signin_panel,),
             home_page=PageSpec(
                 "baidu_audio.main",

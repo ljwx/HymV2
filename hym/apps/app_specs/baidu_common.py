@@ -1,9 +1,132 @@
-"""百度奖励页面共用的干扰声明。"""
-from dataclasses import replace
+"""百度奖励页面共用的干扰、列表恢复与领取确认。"""
+from dataclasses import dataclass, replace
+from collections.abc import Callable
 
-from hym.apps.specs import PopupDismissSpec
-from hym.apps.targets import coordinate_locator, desc_locator, ocr_locator, target, text_locator
-from hym.core.models import Point, Rect
+from hym.apps.specs import AppSpec, PopupDismissSpec
+from hym.apps.targets import coordinate_locator, desc_locator, ocr_locator, regex_locator, target, text_locator
+from hym.core.models import Point, Rect, SwipeGesture, SystemKey, WorkflowStatus
+from hym.runtime.context import AppContext, DailyActionStatus
+from hym.runtime.workflow import StepOutcome
+
+
+@dataclass(frozen=True, slots=True)
+class BaiduContentRewardTask:
+    """只提交当前内容区已达标档位，账本与到账回执共同防止重复领取。"""
+
+    spec: AppSpec
+    task_page: Callable[[AppContext], bool]
+
+    def run(self, context: AppContext) -> StepOutcome:
+        section = target(
+            "百度看文章视频红包区",
+            text_locator("内容红包标题文本", "看文章视频", contains=True),
+            ocr_locator("内容红包标题OCR", "看文章视频", mode="contains",
+                        region=Rect(.03, .25, .72, .33), confidence=.45),
+        )
+        pending = tuple(target(
+            f"百度第{index + 1}档内容红包待领取",
+            text_locator("内容红包待领取文本", "待领取",
+                         region=Rect(.065 + index * .148, .40, .205 + index * .148, .45)),
+            ocr_locator("内容红包待领取OCR", "待领取", mode="exact",
+                        region=Rect(.065 + index * .148, .40, .205 + index * .148, .45), confidence=.45),
+        ) for index in range(6))
+        receipt = target(
+            "百度内容红包领取回执",
+            regex_locator("内容红包领取回执文本", r"^(?:金币到账|领取成功|恭喜获得)(?:\s*\d+\s*金币)?$"),
+            ocr_locator("内容红包领取回执OCR", r"^(?:金币到账|领取成功|恭喜获得)(?:\s*\d+\s*金币)?$",
+                        mode="regex", region=Rect(.10, .15, .90, .75), confidence=.65),
+        )
+        claimed = 0
+        for _ in range(min(6, max(1, int(context.option("pending_reward_claim_count", 3))))):
+            if not self.task_page(context):
+                if claimed:
+                    return StepOutcome(WorkflowStatus.PARTIAL, "已领取部分内容红包，后续任务页恢复失败",
+                                       {"claimed_count": claimed})
+                return StepOutcome.failure("内容红包领取前未恢复任务页")
+            preserve = self.spec.navigation.task_preserve
+            observation = context.actions.observe_for((section, *pending, *preserve), include_screenshot=True)
+            if (observation is None or observation.activity.package_name != self.spec.identity.package_name
+                    or any(context.actions.resolve_in(t, observation).found for t in preserve)
+                    or not context.actions.resolve_in(section, observation).found):
+                break
+            candidate = next(((index, resolved.target) for index, goal in enumerate(pending)
+                              if context.daily_action_status(f"content_reward:{index}") is DailyActionStatus.NOT_STARTED
+                              and (resolved := context.actions.resolve_in(goal, observation)).found
+                              and resolved.target is not None), None)
+            if candidate is None:
+                break
+            index, button = candidate
+            checkpoint = f"content_reward:{index}"
+            context.mark_daily_action(checkpoint, DailyActionStatus.PENDING_CONFIRMATION,
+                                      workflow_id="daily", step_id="领取内容红包")
+            if not context.actions.tap_resolved(button):
+                context.mark_daily_action(checkpoint, DailyActionStatus.UNCERTAIN)
+                return StepOutcome.unconfirmed("内容红包点击结果不明，保留待确认记录")
+            last = None
+            def confirmed(current):
+                nonlocal last
+                last = current
+                if current.activity.package_name != self.spec.identity.package_name:
+                    return None
+                if self.spec.ad and any(context.actions.resolve_in(t, current).found for t in self.spec.ad.start_markers):
+                    return "ad"
+                return "receipt" if context.actions.resolve_in(receipt, current).found else None
+            state = context.actions.wait_until(
+                (receipt, *(() if self.spec.ad is None else self.spec.ad.start_markers)), confirmed, timeout=8,
+            )
+            if state != "receipt":
+                context.mark_daily_action(checkpoint, DailyActionStatus.UNCERTAIN)
+                artifacts = () if last is None else context.diagnostics.capture(
+                    f"{self.spec.identity.app_id}-内容红包未确认", observation=last,
+                    metadata=context.diagnostic_metadata("daily", "领取内容红包", "未取得领取回执", 0),
+                )
+                if state == "ad":
+                    context.actions.press(SystemKey.BACK)
+                return StepOutcome(WorkflowStatus.NO_PROGRESS,
+                                   "内容红包未取得领取回执，停止重复提交；广告留给独立预算处理",
+                                   {"claimed_count": claimed}, artifacts)
+            context.mark_daily_action(checkpoint, DailyActionStatus.CONFIRMED)
+            context.record_reward(f"{self.spec.identity.app_id}_content_reward", "已达标内容红包已取得领取回执",
+                                  workflow_id="daily", step_id="领取内容红包",
+                                  evidence_target_id=receipt.target_id)
+            claimed += 1
+            context.actions.press(SystemKey.BACK)
+            context.timing.operation_delay()
+        return (StepOutcome.success("已达标内容红包领取完成", claimed_count=claimed)
+                if claimed else StepOutcome.skipped("当前没有可提交的已达标内容红包"))
+
+
+def scrolled_rewards_header(display_name: str):
+    return target(
+        f"{display_name}任务列表已下翻",
+        ocr_locator("悬浮现金栏OCR", r"^现金\s*[:：]\s*\d+(?:\.\d+)?$",
+                    mode="regex", region=Rect(.30, .059, .57, .086), confidence=.45),
+    )
+
+
+def restore_rewards_header(context, spec, *, scrolled_only=False):
+    """在同一任务页滑回账户卡片，不把列表下翻误当成导航失败。"""
+    sticky = scrolled_rewards_header(spec.display_name)
+    preserve = spec.navigation.task_preserve
+    header = balance_header(spec.display_name)
+    task_marker = spec.navigation.task_marker
+    for _ in range(3):
+        observation = context.actions.observe_for((sticky, header, task_marker, *preserve), include_screenshot=True)
+        if observation is None or observation.activity.package_name != spec.identity.package_name:
+            return
+        if any(context.actions.resolve_in(t, observation).found for t in preserve):
+            return
+        if context.actions.resolve_in(header, observation).found:
+            return
+        scrolled = context.actions.resolve_in(sticky, observation).found
+        if not scrolled and (scrolled_only or not context.actions.resolve_in(task_marker, observation).found):
+            return
+        if not context.actions.swipe(SwipeGesture(Point(.50, .28), Point(.50, .84), .65)):
+            return
+        context.emit("navigation.task.scroll_top", "恢复奖励列表顶部",
+                     "任务列表处于下翻位置，先恢复红包与签到所在区域",
+                     workflow_id="daily", status="recovering")
+        context.timing.operation_delay()
 
 
 def balance_header(display_name: str):

@@ -458,29 +458,27 @@ class AppSpecLayoutTest(unittest.TestCase):
         self.assertEqual("广告退出失败", outcome.outputs["ad_message"])
 
     def test_baidu_pending_reward_distinguishes_navigation_failure_from_empty_list(self):
-        for pages, has_reward, expected, taps, presses in (
-            ((False,), True, WorkflowStatus.RETRYABLE_FAILURE, 0, 0),
-            ((True,), False, WorkflowStatus.SKIPPED, 1, 0),
-            ((True, False), True, WorkflowStatus.PARTIAL, 1, 1),
+        for ready, expected in (
+            (False, WorkflowStatus.RETRYABLE_FAILURE),
+            (True, WorkflowStatus.SKIPPED),
         ):
-            with self.subTest(pages=pages, has_reward=has_reward):
-                navigator = MagicMock(side_effect=pages)
+            with self.subTest(ready=ready):
+                navigator = MagicMock(return_value=ready)
+                navigator.navigation.spec = baidu_lite_spec()
                 actions = SimpleNamespace(
-                    tap_target=MagicMock(return_value=has_reward), press=MagicMock(),
+                    observe_for=MagicMock(return_value=None), tap_resolved=MagicMock(), press=MagicMock(),
                 )
                 context = SimpleNamespace(
-                    actions=actions, sample_count=MagicMock(return_value=2),
+                    actions=actions, option=lambda key, default: default,
                     timing=SimpleNamespace(operation_delay=MagicMock()),
                 )
 
                 outcome = BaiduPendingRewardTask(navigator).run(context)
 
                 self.assertEqual(expected, outcome.status)
-                self.assertEqual(taps, actions.tap_target.call_count)
-                self.assertEqual(presses, actions.press.call_count)
-                self.assertEqual(len(pages), navigator.call_count)
-                if expected is WorkflowStatus.PARTIAL:
-                    self.assertEqual(1, outcome.outputs["claimed_count"])
+                actions.tap_resolved.assert_not_called()
+                actions.press.assert_not_called()
+                navigator.assert_called_once()
 
     def test_baidu_lite_closes_observed_post_ad_reward_popup(self):
         spec = baidu_lite_spec()

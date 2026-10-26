@@ -19,6 +19,7 @@
 任务与限制：
 - 签到每天最多完成一次，并按当前页面动态匹配新版面板、旧版进度条或确认领取页。
 - “去签到”和旧版“进度条”只负责打开下一层，不算领取；“主动签到/立即签到领”才是提交动作。
+- “今日预约明日领奖”推广只关闭；预约入口不属于签到，也不能作为到账凭据。
 - 命中“已签到N天”或“打开签到提醒按钮”才确认完成。提交后状态不明时当天不重复领取。
 - 余额从任务页顶部识别金币和现金；两个字段都命中后每天记录一次，失败时不写完成状态。
 - 时段奖励匹配“开宝箱得金币”或右下角“领N”，兼容到账提示和“获得开宝箱奖励”弹窗，可继续看奖励广告。
@@ -377,6 +378,21 @@ def douyin_spec() -> AppSpec:
             coordinate_locator("团购超值券底部关闭坐标", Point(.50, .773)),
         ),
     )
+    reservation_popup = PopupDismissSpec(
+        marker=target(
+            "抖音预约礼包弹窗",
+            regex_locator("预约礼包标题文本", r"今日\s*预约\s*明日\s*领奖",
+                          region=Rect(.05, .20, .95, .45)),
+            ocr_locator("预约礼包标题OCR", r"今日\s*预约\s*明日\s*领奖", mode="regex",
+                        region=Rect(.08, .25, .92, .35), confidence=.3),
+        ),
+        close_target=target(
+            "抖音关闭预约礼包",
+            ocr_locator("预约礼包底部关闭OCR", r"^[×Xx✕✖]$", mode="regex",
+                        region=Rect(.42, .77, .58, .84), confidence=.3),
+            coordinate_locator("预约礼包底部关闭坐标", Point(.50, .81)),
+        ),
+    )
 
     return AppSpec(
         identity=AppIdentity("douyin", package_name, "抖音极速版", "1.0.0"),
@@ -386,9 +402,9 @@ def douyin_spec() -> AppSpec:
             home_tab,
             task_entry,
             task_marker,
-            launch_intercepts=(dismiss_update, group_coupon_popup),
-            home_intercepts=(dismiss_update, coupon_popup, group_coupon_popup),
-            task_intercepts=(coupon_popup, group_coupon_popup, PopupDismissSpec(
+            launch_intercepts=(dismiss_update, group_coupon_popup, reservation_popup),
+            home_intercepts=(dismiss_update, coupon_popup, group_coupon_popup, reservation_popup),
+            task_intercepts=(coupon_popup, group_coupon_popup, reservation_popup, PopupDismissSpec(
                 marker=target(
                     "抖音广告累计奖励评价弹窗",
                     text_locator("累计获得奖励标题文本", "恭喜累计获得奖励"),
@@ -431,35 +447,6 @@ def douyin_spec() -> AppSpec:
                     (_return_to_top(),),
                     commit_action=False,
                     wait_seconds=2.0,
-                ),
-                CheckInStageSpec(
-                    "领取预约礼包",
-                    (
-                        target(
-                            "抖音立即预约领金币",
-                            ocr_locator(
-                                "立即预约领金币OCR",
-                                "立即预约领金币",
-                                mode="exact",
-                                region=Rect(0.10, 0.65, 0.90, 0.82),
-                                confidence=0.40,
-                            ),
-                        ),
-                    ),
-                    state_markers=(
-                        target(
-                            "抖音预约礼包弹窗",
-                            ocr_locator(
-                                "预约礼包标题OCR",
-                                "今日预约 明日领奖",
-                                mode="contains",
-                                region=Rect(0.05, 0.20, 0.95, 0.45),
-                                confidence=0.25,
-                            ),
-                        ),
-                    ),
-                    commit_action=False,
-                    wait_seconds=3.0,
                 ),
                 CheckInStageSpec(
                     "提交新人签到",

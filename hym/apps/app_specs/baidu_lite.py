@@ -21,7 +21,7 @@ from hym.runtime.navigation_budget import navigation_operation
 from dataclasses import dataclass, replace
 
 from hym.apps.app_specs.common import TaskPagePopupNavigator, text_target
-from hym.apps.app_specs.baidu_common import balance_header, chest_choice_popup
+from hym.apps.app_specs.baidu_common import BaiduContentRewardTask, balance_header, chest_choice_popup, restore_rewards_header, scrolled_rewards_header
 from hym.apps.plugin import (
     ComposedAppPlugin,
     create_daily_plugin,
@@ -162,6 +162,7 @@ def baidu_lite_spec() -> AppSpec:
         ocr_locator("现金收益OCR", "现金收益", mode="contains", confidence=0.45, priority=81),
         ocr_locator("精选福利OCR", "精选福利", mode="contains", confidence=0.45, priority=81),
         ocr_locator("每日福利OCR", "每日福利", mode="contains", confidence=0.45, priority=82),
+        *(replace(locator, priority=83) for locator in scrolled_rewards_header("百度极速版").locators),
         required=True,
     )
     ad_close = target(
@@ -229,7 +230,12 @@ def baidu_lite_spec() -> AppSpec:
             ),
         ),
         exit_prompt_close_targets=(
-            text_target("百度极速版广告残忍离开", "残忍离开"),
+            target(
+                "百度极速版广告残忍离开",
+                text_locator("极速版残忍离开文本", "残忍离开"),
+                ocr_locator("极速版残忍离开OCR", "残忍离开",
+                            region=Rect(.25, .58, .75, .76), confidence=.4),
+            ),
         ),
         completion_wait_seconds=60.0,
     )
@@ -257,12 +263,27 @@ def baidu_lite_spec() -> AppSpec:
                 "版本更新Activity", r"com\.baidu\.searchbox\.update\.UpdateDialogActivity$",
                 package_name=package_name,
             ),
+            regex_locator("内嵌版本更新标题文本", r"^[Vv]?\s*\d+(?:\.\d+)+\s*升级[啦了]$",
+                          region=Rect(.20, .43, .80, .51)),
+            ocr_locator("内嵌版本更新标题OCR", r"^[Vv]?\s*\d+(?:\.\d+)+\s*升级[啦了]$", mode="regex",
+                        region=Rect(.20, .43, .80, .51), confidence=.65),
         ),
         close_target=target(
             "百度极速版取消版本更新",
             desc_locator("版本更新关闭描述", "关闭"),
             text_locator("版本更新关闭文本", "关闭"),
+            ocr_locator("版本更新底部关闭局部OCR", r"^[×Xx✕✖]$", mode="regex",
+                        region=Rect(.47, .76, .53, .78), confidence=.3),
         ),
+    )
+    # 去任务页时广告是干扰；主动观看仍由独立广告状态机与预算管理。
+    navigation_ad = PopupDismissSpec(
+        marker=ad.start_markers[0],
+        close_target=target("百度极速版导航退出广告", *ad_close.locators, *ad_close_fallback.locators),
+    )
+    navigation_ad_exit = PopupDismissSpec(
+        marker=ad.start_markers[0],
+        close_target=ad.exit_prompt_close_targets[0],
     )
     return AppSpec(
         identity=AppIdentity(
@@ -281,8 +302,8 @@ def baidu_lite_spec() -> AppSpec:
             task_marker=task_marker,
             launch_intercepts=(tutorial, update_popup, chest_choice),
             # 该弹窗也会在浏览途中出现，不能只在进入视频页时检查一次。
-            home_intercepts=(tutorial, continuous_watch_popup, update_popup, chest_choice),
-            task_intercepts=(update_popup, chest_choice),
+            home_intercepts=(tutorial, continuous_watch_popup, update_popup, navigation_ad_exit, navigation_ad, chest_choice),
+            task_intercepts=(update_popup, navigation_ad_exit, navigation_ad, chest_choice),
             task_preserve=(_signin_panel().marker,),
             reselect_home_tab=True,
             select_home_tab_before_task=False,
@@ -709,54 +730,22 @@ class BaiduPendingRewardTask:
     task_page: TaskPagePopupNavigator
 
     def run(self, context: AppContext) -> StepOutcome:
-        pending = target(
-            "百度极速版已达标内容红包",
-            text_locator(
-                "内容红包待领取文本",
-                "待领取",
-                region=Rect(0.05, 0.52, 0.52, 0.68),
-            ),
-            ocr_locator(
-                "内容红包待领取OCR",
-                "待领取",
-                mode="exact",
-                region=Rect(0.05, 0.52, 0.52, 0.68),
-                confidence=0.45,
-            ),
-        )
-        claimed = 0
-        claim_limit = context.sample_count(
-            "pending_reward_claim_count",
-            1,
-            2,
-            default_center=1.4,
-            default_stddev=0.3,
-        )
-        for _ in range(claim_limit):
-            if not self.task_page(context):
-                if claimed:
-                    return StepOutcome(
-                        WorkflowStatus.PARTIAL,
-                        "已领取部分内容红包，后续任务页恢复失败",
-                        {"claimed_count": claimed},
-                    )
-                return StepOutcome.failure("领取内容红包时无法进入任务页，尚未确认是否存在待领取奖励")
-            if not context.actions.tap_target(pending, timeout=1.5):
-                break
-            claimed += 1
-            context.timing.operation_delay()
-            context.actions.press(SystemKey.BACK)
-            context.timing.operation_delay()
-        if claimed == 0:
-            return StepOutcome.skipped("当前没有已达标的内容红包")
-        return StepOutcome.success("已达标内容红包领取完成", claimed_count=claimed)
+        return BaiduContentRewardTask(self.task_page.navigation.spec, self.task_page).run(context)
 
 
 @dataclass(frozen=True, slots=True)
 class BaiduLiteNavigationController(NavigationController):
-    """进入视频流后关闭只提示次日奖励的遮挡层。"""
+    """恢复视频来源页与任务列表位置，复用公共导航和预算。"""
 
     video_popups: tuple[PopupDismissSpec, ...] = ()
+
+    @navigation_operation
+    def go_task_page(self, context: AppContext) -> bool:
+        restore_rewards_header(context, self.spec, scrolled_only=True)
+        if not NavigationController.go_task_page(self, context):
+            return False
+        restore_rewards_header(context, self.spec, scrolled_only=True)
+        return True
 
     @navigation_operation
     def go_home(self, context: AppContext, *, select_tab: bool = False) -> bool:

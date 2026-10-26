@@ -127,6 +127,7 @@ class NavigationController:
                 )
             if observation is None:
                 break
+            observation = self._with_popup_close_evidence(context, launch_intercepts, observation)
             target_id = self.dismiss_optional_permission(context, observation)
             if target_id is None:
                 target_id = self.tap_first_in(context, navigation.launch_dismiss, observation)
@@ -196,6 +197,12 @@ class NavigationController:
                     continue
                 if observation.activity.package_name in _LAUNCHER_PACKAGES and observation.screenshot is None:
                     observation = context.actions.with_screenshot(observation) or observation
+                enriched = self._with_popup_close_evidence(context, home_intercepts, observation)
+                if enriched is not observation:
+                    observation = enriched
+                    page_result = context.actions.match_page(
+                        home_page, observation=observation, visual_fallback=False,
+                    )
                 closed = self.dismiss_popup_in(
                     context, tuple(p for p in home_intercepts if p.marker is not None), observation,
                 )
@@ -574,6 +581,12 @@ class NavigationController:
             if observation is not None:
                 if observation.activity.package_name in _LAUNCHER_PACKAGES and observation.screenshot is None:
                     observation = context.actions.with_screenshot(observation) or observation
+                enriched = self._with_popup_close_evidence(context, popups, observation)
+                if enriched is not observation:
+                    observation = enriched
+                    page_result = context.actions.match_page(
+                        task_page, observation=observation, visual_fallback=False,
+                    )
                 # 明确的干扰优先处理，不能被背后的签到按钮掩盖。
                 close = self.find_popup_close_in(context, popups, observation)
                 if (close is None and observation.screenshot is None
@@ -731,6 +744,22 @@ class NavigationController:
                     continue
             return target.target_id
         return None
+
+    def _with_popup_close_evidence(
+        self, context: AppContext, popups: Sequence[PopupDismissSpec], observation: Observation,
+    ) -> Observation:
+        """已知上层弹窗的关闭键需要画面时，先补证据，再尝试后面的关闭规则。"""
+        if observation.screenshot is not None or self._foreground_left_app(observation):
+            return observation
+        for popup in popups:
+            if popup.marker is None or not context.actions.resolve_in(popup.marker, observation).found:
+                continue
+            if context.actions.resolve_in(popup.close_target, observation).found:
+                return observation
+            if context.actions.needs_screenshot((popup.close_target,)):
+                # 仅补截图，不重读树、不重新开启等待预算；纯帧内查找仍无设备读取。
+                return context.actions.with_screenshot(observation) or observation
+        return observation
 
     @staticmethod
     def find_popup_close_in(
