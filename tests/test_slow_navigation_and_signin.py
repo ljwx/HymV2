@@ -7,7 +7,7 @@ import pytest
 
 from hym.apps.app_specs.common import TaskPagePopupNavigator, text_target
 from hym.apps.app_specs.kuaishou import KuaishouCheckInTask, KuaishouChestRewardTask, KuaishouNavigationController, kuaishou_spec
-from hym.apps.app_specs.fanqie_novel import FanqieNovelBalancePageNavigator, FanqieNovelCheckInTask, FanqieNovelMealSubsidyTask, fanqie_novel_spec, _chest_choice_panel, _jump_game_popup, _sign_in_panel
+from hym.apps.app_specs.fanqie_novel import FanqieNovelBalancePageNavigator, FanqieNovelCheckInTask, FanqieNovelContentTask, FanqieNovelMealSubsidyTask, fanqie_novel_spec, _chest_choice_panel, _jump_game_popup, _sign_in_panel
 from hym.apps.app_specs.hema_theater import HemaCheckInPageNavigator, HemaCheckInTask, HemaNavigationController, hema_theater_spec
 from hym.apps.app_specs.douyin import DouyinBalancePageNavigator, DouyinPendingWatchRewardTask, DouyinRegularCheckInTask, douyin_spec
 from hym.apps.app_specs.baidu_audio import BaiduAudioCheckInTask, BaiduAudioPendingRewardTask, BaiduAudioTaskPageNavigator, BaiduAudioWorkflowBuilder, baidu_audio_spec
@@ -1758,6 +1758,37 @@ def test_novel_chest_title_crop_excludes_dimmed_background_text():
     observation = Observation(context.device_id, session.activity, screenshot=ImageFrame(1, 1, b'\0\0\0'))
     assert context.actions.resolve_in(_chest_choice_panel(), observation).found
     assert session.observations == session.taps == 0
+
+
+@pytest.mark.parametrize('scene', ['ready', 'late_coupon', 'persistent_coupon', 'unknown', 'foreign'])
+def test_novel_retries_reading_entry_only_after_closing_a_known_late_popup(scene):
+    coupon = replace(label('coupon', '番茄送你惊喜电商券'), bounds=Rect(.25, .33, .75, .36))
+    reader = label('reader', '章节正文')
+    def nodes(s):
+        if scene == 'ready' or scene == 'late_coupon' and s.phase >= 3:
+            return (reader,)
+        return () if scene == 'unknown' else (coupon,)
+    context, session, spec = setup(nodes, spec_factory=fanqie_novel_spec)
+    spec = replace(spec, content=replace(spec.news, detail_marker=text_target('reader', '章节正文')))
+    if scene == 'foreign':
+        session.activity = ActivityInfo('other.app', 'MainActivity')
+    tapped = []
+    original = session.tap
+    def tap(point, duration):
+        tapped.append(point)
+        return original(point, duration)
+    session.tap = tap
+    with patch.object(NavigationController, 'go_home', return_value=True) as home:
+        result = FanqieNovelContentTask(spec, NavigationController(spec)).run(context)
+
+    assert (result.status is WorkflowStatus.SUCCESS) == (scene in {'ready', 'late_coupon'})
+    expected_taps = 3 if scene in {'late_coupon', 'persistent_coupon'} else 1
+    assert session.taps == expected_taps
+    assert home.call_count == (2 if expected_taps == 3 else 1)
+    if expected_taps == 3:
+        assert tapped[1] == Point(.50, .75)
+    assert session.backs == int(scene in {'ready', 'late_coupon'})
+    assert context.daily_value('check_in') is None
 
 
 @pytest.mark.parametrize('promotion_text', ['恭喜获得预约礼包', '送你10个红包'])

@@ -155,6 +155,24 @@ def _sign_in_panel() -> PopupDismissSpec:
     )
 
 
+def _shopping_coupon_popup() -> PopupDismissSpec:
+    return PopupDismissSpec(
+        marker=target(
+            "番茄小说惊喜电商券弹窗",
+            text_locator("惊喜电商券标题文本", "番茄送你惊喜电商券",
+                         region=Rect(.22, .32, .80, .37)),
+            ocr_locator("惊喜电商券标题OCR", "番茄送你惊喜电商券", mode="exact",
+                        region=Rect(.22, .32, .80, .37), confidence=.5),
+        ),
+        close_target=target(
+            "番茄小说关闭惊喜电商券",
+            ocr_locator("惊喜电商券底部关闭OCR", r"^[×Xx✕✖]$", mode="regex",
+                        region=Rect(.43, .72, .57, .78), confidence=.3),
+            coordinate_locator("惊喜电商券底部关闭坐标", Point(.50, .75)),
+        ),
+    )
+
+
 def fanqie_novel_spec() -> AppSpec:
     package_name = "com.dragon.read"
     prefix = f"{package_name}:id/"
@@ -350,9 +368,9 @@ def fanqie_novel_spec() -> AppSpec:
             home_tab=home_tab,
             task_entry=task_entry,
             task_marker=task_marker,
-            launch_intercepts=(update_popup, meal_promotion, _reservation_popup()),
-            home_intercepts=(update_popup, sign_in_panel, meal_promotion, _reservation_popup()),
-            task_intercepts=(update_popup, _jump_game_popup(), meal_promotion, _reservation_popup()),
+            launch_intercepts=(update_popup, meal_promotion, _reservation_popup(), _shopping_coupon_popup()),
+            home_intercepts=(update_popup, sign_in_panel, meal_promotion, _reservation_popup(), _shopping_coupon_popup()),
+            task_intercepts=(update_popup, _jump_game_popup(), meal_promotion, _reservation_popup(), _shopping_coupon_popup()),
             task_preserve=(sign_in_panel.marker, _reading_reward_panel(), _chest_choice_panel()),
             reselect_home_tab=False,
             home_page=PageSpec(
@@ -561,16 +579,22 @@ class FanqieNovelContentTask:
         if not resumed_reader and not self.navigation.go_home(context, select_tab=True):
             return StepOutcome.failure("无法进入番茄小说书城")
         if not resumed_reader:
-            if not context.actions.tap_target(content.feed_item, timeout=2.0):
-                return StepOutcome.failure("没有找到可阅读的书籍")
-            context.timing.operation_delay()
-            start_reading = text_target("番茄小说开始阅读提示", "左滑开始阅读", contains=True)
-            if context.actions.exists(start_reading, timeout=1.5):
-                if not self._turn_page(context):
-                    return StepOutcome.failure("阅读引导横滑失败")
+            for entry_attempt in range(2):
+                if not context.actions.tap_target(content.feed_item, timeout=2.0):
+                    return StepOutcome.failure("没有找到可阅读的书籍")
                 context.timing.operation_delay()
-            if not context.actions.exists(content.detail_marker, timeout=3.0):
-                return StepOutcome.failure("进入书籍后没有识别到阅读页")
+                start_reading = text_target("番茄小说开始阅读提示", "左滑开始阅读", contains=True)
+                if context.actions.exists(start_reading, timeout=1.5):
+                    if not self._turn_page(context):
+                        return StepOutcome.failure("阅读引导横滑失败")
+                    context.timing.operation_delay()
+                if context.actions.exists(content.detail_marker, timeout=3.0):
+                    break
+                # 已知推广可能在书城验收后才出现；只有明确关闭遮挡才重进一次。
+                if entry_attempt or not self._dismiss_late_home_popup(context):
+                    return StepOutcome.failure("进入书籍后没有识别到阅读页")
+                if not self.navigation.go_home(context, select_tab=True):
+                    return StepOutcome.failure("关闭阅读入口遮挡后未恢复书城")
 
         audio_mode = context.actions.exists(audio_reader, timeout=1.0)
 
@@ -607,6 +631,19 @@ class FanqieNovelContentTask:
             message if completed >= pages else incomplete_reason,
             {"pages": completed, "requested_pages": pages, "audio_mode": audio_mode},
         )
+
+    def _dismiss_late_home_popup(self, context: AppContext) -> bool:
+        popups = self.spec.navigation.home_intercepts
+        markers = tuple(p.marker for p in popups if p.marker is not None)
+        observation = context.actions.observe_for(markers, include_screenshot=True)
+        if observation is None or observation.activity.package_name != self.spec.identity.package_name:
+            return False
+        closed = self.navigation.dismiss_popup_in(context, popups, observation)
+        if not closed:
+            return False
+        self.navigation.emit_popup_dismissed(context, closed)
+        context.timing.operation_delay()
+        return True
 
     @staticmethod
     def _turn_page(context: AppContext) -> bool:
