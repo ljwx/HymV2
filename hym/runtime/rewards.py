@@ -660,28 +660,41 @@ class BalanceTask:
                 )
                 return StepOutcome(outcome.status, outcome.message, outcome.outputs, artifacts)
 
-        values: list[dict[str, object]] = []
-        field_evidence: dict[str, object] = {}
-        missing: list[str] = []
-        for asset in assets:
-            result = context.actions.resolve_in(asset.target, observation)
-            evidence = result.target.evidence if result.found and result.target is not None else None
-            amount_minor = _amount_minor(evidence, asset.scale)
-            if amount_minor is None:
-                missing.append(asset.asset_label)
-                continue
-            values.append(
-                {
-                    "asset_key": asset.asset_key,
-                    "asset_label": asset.asset_label,
-                    "amount_minor": amount_minor,
-                    "scale": asset.scale,
-                    "unit": asset.unit,
+        def read_fields(current):
+            values, field_evidence, missing = [], {}, []
+            for asset in assets:
+                result = context.actions.resolve_in(asset.target, current)
+                evidence = result.target.evidence if result.found and result.target is not None else None
+                amount_minor = _amount_minor(evidence, asset.scale)
+                if amount_minor is None:
+                    missing.append(asset.asset_label)
+                    continue
+                values.append({
+                    "asset_key": asset.asset_key, "asset_label": asset.asset_label,
+                    "amount_minor": amount_minor, "scale": asset.scale, "unit": asset.unit,
+                })
+                field_evidence[asset.asset_key] = {
+                    "text": evidence, "strategy_id": result.target.strategy_id,
                 }
-            )
-            field_evidence[asset.asset_key] = {
-                "text": evidence, "strategy_id": result.target.strategy_id,
-            }
+            return values, field_evidence, missing
+
+        values, field_evidence, missing = read_fields(observation)
+        if missing:
+            # 金额翻动动画可能暂时叠字；仅缺字段时复用控件等待，正常命中不多读。
+            # 每次整帧重读全部字段，不能把不同帧的金币与现金拼成一次余额。
+            last_observation = observation
+            def fields_ready(current):
+                nonlocal last_observation, values, field_evidence, missing
+                if current.activity.package_name != self.app_spec.identity.package_name:
+                    return False  # 已离开本 App，停止等待，不把另一页面金额记入余额。
+                if (current.screenshot is None
+                        or page_marker is not None and not context.actions.resolve_in(page_marker, current).found):
+                    return None
+                last_observation = current
+                values, field_evidence, missing = read_fields(current)
+                return current if not missing else None
+            context.actions.wait_until(targets, fields_ready, timeout=3.0, visual_interval=.5)
+            observation = last_observation
         data = {
             "business_date": context.business_date.isoformat(),
             "balances": values,

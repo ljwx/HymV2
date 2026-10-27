@@ -527,7 +527,7 @@ def baidu_lite_spec() -> AppSpec:
 
 @dataclass(frozen=True, slots=True)
 class BaiduCheckInNavigator:
-    """签到位于任务页下方，仅签到任务按需滚动一次。"""
+    """签到位于任务页下方，复用有界查找，不把一次滑动当成已找到。"""
 
     spec: AppSpec
     task_page: TaskPagePopupNavigator
@@ -547,23 +547,13 @@ class BaiduCheckInNavigator:
             include_screenshot=context.actions.needs_screenshot(targets),
         ) is None:
             return False
-        matched = context.actions.resolve_many(
-            targets,
-            include_screenshot=context.actions.needs_screenshot(targets),
-        )
-        openers = {target.target_id for stage in check_in.stages
-                   if not stage.commit_action and stage.reopen_for_confirmation
-                   for target in stage.action_targets}
-        if matched is not None and (
-            matched[0].target_id not in openers or matched[1].target.point.y <= .70
-        ):
-            return True
-        # 右下悬浮宝箱的触摸范围会覆盖靠下的签到按钮；先移动任务行再定位。
-        moved = (context.actions.swipe(SwipeGesture(Point(.50, .60), Point(.50, .42), .70))
-                 if matched is not None else context.actions.swipe_up())
-        if not moved:
-            return False
-        context.timing.operation_delay()
+        scoped = replace(self.spec, navigation=replace(
+            self.spec.navigation,
+            task_intercepts=(*self.spec.navigation.task_intercepts, *self.task_page.popups),
+        ))
+        # 每次滚动后重新定位，已出现的提交面板立即交给签到状态机。
+        # 查找失败仍由状态机保留当前判断帧，不能伪造签到完成。
+        CheckInTask(scoped, self.task_page)._find_check_in_row(context, check_in, action_max_y=.70)
         return True
 
 
@@ -755,15 +745,15 @@ class BaiduLiteNavigationController(NavigationController):
                              package_name=self.spec.identity.package_name),
         )
         current = context.actions.observe(include_ui_tree=False, include_screenshot=False)
+        blockers = (self.spec.navigation.task_marker, *self.spec.navigation.task_preserve,
+                    *(p.marker for p in self.spec.navigation.home_intercepts if p.marker is not None),
+                    *(() if self.spec.ad is None else self.spec.ad.start_markers))
         if (select_tab and current is not None
                 and current.activity.package_name == self.spec.identity.package_name
                 and self.spec.video is not None):
             # 浏览的目标就是视频流；沉浸播放时没有主页底栏也可以继续看。
             # 回任务页仍走下方来源恢复，不把播放器底部“选集”当成主页标签。
             visual = context.actions.with_screenshot(current)
-            blockers = (self.spec.navigation.task_marker, *self.spec.navigation.task_preserve,
-                        *(p.marker for p in self.spec.navigation.home_intercepts if p.marker is not None),
-                        *(() if self.spec.ad is None else self.spec.ad.start_markers))
             if (visual is not None
                     and visual.activity.package_name == self.spec.identity.package_name
                     and context.actions.resolve_in(self.spec.video.feed_marker, visual).found
@@ -822,13 +812,13 @@ class BaiduLiteNavigationController(NavigationController):
             )
             context.timing.operation_delay()
         reached = NavigationController.go_home(self, context, select_tab=select_tab)
-        if not reached or not select_tab:
+        if not select_tab:
             return reached
 
         self._dismiss_video_popup(context)
         video = self.spec.video
         if video is None:
-            return True
+            return reached
         video_page = PageSpec(
             "baidu_lite.video",
             self.spec.identity.package_name,
@@ -839,12 +829,15 @@ class BaiduLiteNavigationController(NavigationController):
                 (video.feed_marker,),
                 lambda observation: observation if context.actions.match_page(
                     video_page, observation=observation, visual_fallback=False,
-                ).matched else None,
+                ).matched and not any(context.actions.resolve_in(marker, observation).found
+                                      for marker in blockers) else None,
                 timeout=max(0.0, float(context.option("page_ready_timeout_seconds", 12.0))),
             ) is not None
 
         if wait_video():
             return True
+        if not reached:
+            return False
 
         # 仅在真实底栏仍存在时补点；播放器底部同一坐标可能是“选集”。
         home_tab = self.spec.navigation.home_tab

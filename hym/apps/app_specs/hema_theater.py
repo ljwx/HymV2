@@ -481,6 +481,22 @@ def hema_theater_spec() -> AppSpec:
             coordinate_locator("待领取奖励关闭坐标", Point(0.855, 0.235)),
         ),
     )
+    limited_offer = PopupDismissSpec(
+        marker=target(
+            "河马剧场广告限时福利遮挡",
+            regex_locator("限时福利标题文本", r"恭喜获得限时福利|点击宝箱\s*解锁福利"),
+            ocr_locator("限时福利标题OCR", r"恭喜获得限时福利|点击宝箱\s*解锁福利", mode="regex",
+                        region=Rect(.08, .22, .92, .38), confidence=.4),
+            ocr_locator("限时福利宝箱副标题OCR", r"点击宝箱\s*解锁福利", mode="regex",
+                        region=Rect(.20, .32, .80, .37), confidence=.4, priority=81),
+        ),
+        close_target=target(
+            "河马剧场放弃广告限时福利",
+            text_locator("放弃福利文本", "放弃福利"),
+            ocr_locator("放弃福利OCR", "放弃福利", mode="exact",
+                        region=Rect(.20, .72, .80, .84), confidence=.4),
+        ),
+    )
     return AppSpec(
         identity=AppIdentity("hema_theater", package_name, "河马剧场", "3.11.1"),
         display_name="河马剧场",
@@ -492,7 +508,7 @@ def hema_theater_spec() -> AppSpec:
             task_preserve=(signin_panel,),
             launch_intercepts=(youth_mode, pending_reward),
             # 播放器是正常内容页面，不能作为弹窗交给视频循环关闭。
-            home_intercepts=(youth_mode, pending_reward),
+            home_intercepts=(youth_mode, pending_reward, limited_offer),
             reselect_home_tab=False,
             select_home_tab_before_task=False,
             home_page=PageSpec(

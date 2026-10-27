@@ -12,7 +12,7 @@ from hym.apps.app_specs.hema_theater import HemaCheckInPageNavigator, HemaCheckI
 from hym.apps.app_specs.douyin import DouyinBalancePageNavigator, DouyinPendingWatchRewardTask, DouyinRegularCheckInTask, douyin_spec
 from hym.apps.app_specs.baidu_audio import BaiduAudioCheckInTask, BaiduAudioPendingRewardTask, BaiduAudioTaskPageNavigator, BaiduAudioWorkflowBuilder, baidu_audio_spec
 from hym.apps.app_specs.baidu_lite import BaiduCheckInNavigator, BaiduChestRewardTask, BaiduLiteNavigationController, BaiduPendingRewardTask, baidu_lite_spec
-from hym.apps.specs import AdSpec, CheckInStageSpec, InteractionSpec, PopupDismissSpec
+from hym.apps.specs import AdSpec, BalanceAssetSpec, CheckInStageSpec, InteractionSpec, PopupDismissSpec
 from hym.apps.targets import ocr_locator, target, text_locator
 from hym.core.config import AppRunSettings, BehaviorSettings
 from hym.core.events import InMemoryEventSink
@@ -92,6 +92,48 @@ def setup(nodes, *, spec_factory=kuaishou_spec, **options):
     )
     context.actions = ActionController(context, HybridLocator(random))
     return context, session, spec
+
+
+@pytest.mark.parametrize('mode', ['ready', 'animation', 'missing', 'disjoint', 'foreign'])
+def test_balance_waits_only_for_incomplete_fields_and_records_one_complete_frame(mode):
+    context, session, spec = setup(lambda _: (label('page', '账户'),), record_balance_each_run=True)
+    assets = (
+        BalanceAssetSpec('coin', '金币', target('coin', ocr_locator(
+            'coin OCR', r'^\d+$', mode='regex', region=Rect(.05, .10, .40, .30))), unit='金币'),
+        BalanceAssetSpec('cash', '现金', target('cash', ocr_locator(
+            'cash OCR', r'^\d+\.\d{2}$', mode='regex', region=Rect(.55, .10, .95, .30))), scale=2, unit='元'),
+    )
+    spec = replace(spec, balance=replace(spec.balance, assets=assets, page_marker=text_target('account', '账户')))
+    context.actions.locator = HybridLocator(context.random, ocr_engine=SimpleNamespace(recognize=lambda *_: ()))
+    original = session.observe
+    def observe(request):
+        result = original(request)
+        if not request.include_screenshot:
+            return result
+        index = session.screenshots
+        if mode == 'foreign' and index > 1:
+            session.activity = ActivityInfo('other.app', 'MainActivity')
+        complete = mode == 'ready' or mode in {'animation', 'foreign'} and index > 1
+        texts = []
+        if not (mode == 'disjoint' and index > 1):
+            texts.append(OcrText('123' if index == 1 else '124', Rect(.1, .15, .3, .2), 1, 'test'))
+        if complete or mode == 'disjoint' and index > 1:
+            texts.append(OcrText('4.56', Rect(.6, .15, .8, .2), 1, 'test'))
+        return replace(result, observation=replace(result.observation,
+            activity=session.activity, screenshot=ImageFrame(1, 1, b'123'), ocr_texts=tuple(texts)))
+    session.observe = observe
+
+    outcome = BalanceTask(spec, lambda _: True).run(context)
+
+    success = mode in {'ready', 'animation'}
+    assert (outcome.status is WorkflowStatus.SUCCESS) == success
+    balances = [e for e in context.events.events if e.event_type == 'reward.balance.recorded']
+    assert len(balances) == int(success)
+    if success:
+        assert [v['amount_minor'] for v in balances[0].data['balances']] == [123 if mode == 'ready' else 124, 456]
+    if mode == 'ready':
+        assert session.screenshots == 1
+    assert session.taps == session.backs == 0
 
 
 def test_unknown_submitted_signin_defers_repeated_reads_and_accepts_late_receipt():
@@ -1587,6 +1629,27 @@ def test_hema_screen_back_is_gated_by_fullscreen_episode_without_overlays(scene,
     assert session.taps == expected_taps
     if scene == 'overlay':
         assert session.clock.sleeps == []
+
+
+@pytest.mark.parametrize('scene', ['home', 'task', 'unrelated'])
+def test_hema_navigation_declines_only_the_known_ad_limited_offer(scene):
+    def nodes(s):
+        page = ((label('task', '福利中心'),) if scene == 'task' else (
+            replace(label('recommend', '推荐'), bounds=Rect(.2, .05, .4, .10)),
+            replace(label('home', '首页'), bounds=Rect(.02, .93, .15, .97)),
+        ))
+        if s.phase:
+            return page
+        return (*page, label('offer', '其他奖励' if scene == 'unrelated' else '恭喜获得限时福利'),
+                label('decline', '放弃福利'))
+    context, session, spec = setup(nodes, spec_factory=hema_theater_spec)
+    navigation = HemaNavigationController(spec)
+
+    assert (navigation.go_task_page(context) if scene == 'task' else navigation.go_home(context))
+
+    assert session.taps == int(scene != 'unrelated')
+    assert session.backs == 0
+    assert context.daily_value('check_in') is None
 
 
 def test_hema_episode_ocr_excludes_back_arrow_before_using_player_return():
@@ -3706,15 +3769,43 @@ def test_baidu_search_moves_low_signin_opener_away_from_floating_chest(spec_fact
 @pytest.mark.parametrize('initial_y, expected_swipes', ((.78, 1), (.45, 0)))
 def test_lite_signin_navigator_moves_only_a_low_opener(initial_y, expected_swipes):
     context, session, spec = setup(lambda s: (
+        label('task', '精选福利'),
         replace(label('open', '去签到'), bounds=Rect(.78, (.45 if s.phase else initial_y) - .01,
                                                       .89, (.45 if s.phase else initial_y) + .01)),
     ), spec_factory=baidu_lite_spec)
 
-    assert BaiduCheckInNavigator(spec, Mock(return_value=True))(context)
+    assert BaiduCheckInNavigator(spec, Mock(return_value=True, popups=()))(context)
     assert session.phase == expected_swipes
     assert session.taps == 0
     assert all(gesture.start.y - gesture.end.y <= .25 and gesture.duration_seconds >= .60
                for gesture in session.swipe_gestures)
+
+
+@pytest.mark.parametrize('reveal_after', [0, 1, 2])
+def test_lite_signin_navigator_rechecks_each_scroll_until_the_row_is_visible(reveal_after):
+    context, session, spec = setup(lambda s: (
+        (label('task', '精选福利'), replace(label('open', '去签到'), bounds=Rect(.75, .45, .95, .49)))
+        if s.phase >= reveal_after else (label('task', '精选福利'), label('reminder', '提醒签到'))
+    ), spec_factory=baidu_lite_spec)
+
+    assert BaiduCheckInNavigator(spec, Mock(return_value=True, popups=()))(context)
+
+    assert len(session.swipe_gestures) == reveal_after
+    assert session.taps == session.backs == 0
+    assert context.action_records.read('check_in')['submission_attempts'] == 0
+
+
+@pytest.mark.parametrize('known_page', [True, False])
+def test_lite_signin_navigator_search_is_bounded_and_preserves_unknown_pages(known_page):
+    context, session, spec = setup(lambda _: (
+        label('task', '精选福利' if known_page else '其他页面'), label('reminder', '提醒签到'),
+    ), spec_factory=baidu_lite_spec)
+
+    assert BaiduCheckInNavigator(spec, Mock(return_value=True, popups=()))(context)
+
+    assert len(session.swipe_gestures) == (2 if known_page else 0)
+    assert session.taps == session.backs == 0
+    assert context.daily_value('check_in') is None
 
 
 @pytest.mark.parametrize('spec_factory', (baidu_lite_spec, baidu_audio_spec))
@@ -3900,6 +3991,23 @@ def test_lite_missing_video_and_bottom_tab_does_not_tap_blind_coordinates():
     with patch.object(NavigationController, 'go_home', return_value=True):
         assert not BaiduLiteNavigationController(spec).go_home(context, select_tab=True)
     assert session.taps == 0
+
+
+@pytest.mark.parametrize('state', ['video', 'signin', 'foreign', 'missing'])
+def test_lite_checks_actual_video_destination_after_home_footer_was_not_reached(state):
+    context, session, spec = setup(lambda _: (), spec_factory=baidu_lite_spec,
+                                    page_ready_timeout_seconds=1)
+    def enter_player(*args, **kwargs):
+        session.nodes = lambda _: () if state == 'missing' else (
+            label('player', '全屏观看'),
+            *((label('signin', '今日签到+888金币'),) if state == 'signin' else ()),
+        )
+        if state == 'foreign':
+            session.activity = ActivityInfo('other.app', 'MainActivity')
+        return False
+    with patch.object(NavigationController, 'go_home', side_effect=enter_player):
+        assert BaiduLiteNavigationController(spec).go_home(context, select_tab=True) is (state == 'video')
+    assert session.taps == session.backs == 0
 
 
 def test_task_page_ad_row_cannot_start_reward_timer_for_priority_apps():
