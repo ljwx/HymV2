@@ -274,12 +274,9 @@ class AppSpecLayoutTest(unittest.TestCase):
     def test_baidu_audio_task_entry_uses_verified_bottom_bar(self):
         spec = baidu_audio_spec()
 
-        locator = next(
-            item
-            for item in spec.navigation.task_entry.locators
-            if item.strategy_id == "畅听领现金底栏坐标"
-        )
-        self.assertEqual((0.50, 0.96), locator.options["point"])
+        self.assertFalse(any(item.kind is LocatorKind.COORDINATE for item in spec.navigation.task_entry.locators))
+        self.assertIn("畅听领现金底栏OCR", {item.strategy_id for item in spec.navigation.task_entry.locators})
+        self.assertFalse(any(item.query == "任务" for item in spec.navigation.task_entry.locators))
 
     def test_baidu_audio_does_not_repeat_failed_navigation_with_fixed_sleeps(self):
         task_page = MagicMock(return_value=True)

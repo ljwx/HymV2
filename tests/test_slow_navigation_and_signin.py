@@ -2176,6 +2176,111 @@ def test_audio_can_return_from_a_later_player_after_using_its_one_restart():
     restart.assert_not_called()
 
 
+@pytest.mark.parametrize('scene', ['task_tab', 'cash_tab', 'player', 'wrong_position'])
+def test_audio_task_entry_requires_a_visible_bottom_tab(scene):
+    context, session, spec = setup(lambda _: (), spec_factory=baidu_audio_spec)
+    bounds = Rect(.47, .98, .53, .995) if scene != 'wrong_position' else Rect(.47, .70, .53, .73)
+    texts = () if scene == 'player' else (
+        OcrText('领现金' if scene == 'cash_tab' else '任务', bounds, 1, 'vision'),
+    )
+    observation = Observation(session.descriptor.device_id, session.activity, ocr_texts=texts)
+    context.actions.locator = HybridLocator(context.random, ocr_engine=SimpleNamespace(recognize=lambda *_: ()))
+    resolved = context.actions.resolve_in(spec.navigation.task_entry, observation)
+
+    assert resolved.found is (scene == 'cash_tab')
+    if resolved.found:
+        assert resolved.target.point == bounds.center
+
+
+@pytest.mark.parametrize('scene', ['short_drama', 'cash_home', 'reward', 'foreign', 'unrelated'])
+def test_audio_returns_to_baidu_before_using_shared_wallet_entry(scene):
+    def nodes(s):
+        source = replace(label('source', '百度'), bounds=Rect(.03, .97, .15, .995))
+        if s.taps or scene == 'cash_home':
+            return (source, replace(label('cash', '领现金'), bounds=Rect(.45, .97, .55, .995)))
+        result = (source, replace(label('task', '任务'), bounds=Rect(.47, .97, .53, .995)))
+        if scene != 'unrelated':
+            result += (label('player', '全屏观看'),)
+        if scene == 'reward':
+            result += (label('reward', '金币到账'),)
+        return result
+    context, session, spec = setup(nodes, spec_factory=baidu_audio_spec)
+    if scene == 'foreign':
+        session.activity = ActivityInfo('other.app', 'MainActivity')
+    popups = (PopupDismissSpec(text_target('close', '关闭'), text_target('reward', '金币到账')),)
+    navigator = BaiduAudioTaskPageNavigator(TaskPagePopupNavigator(NavigationController(spec), popups))
+    with patch.object(NavigationController, 'hard_restart_app') as restart:
+        navigator._restore_player_source(context)
+        navigator._restore_player_source(context)
+    assert session.taps == int(scene == 'short_drama')
+    assert session.backs == 0
+    restart.assert_not_called()
+
+
+def test_audio_restores_cash_source_after_returning_from_the_player():
+    def nodes(s):
+        if not s.backs:
+            return (label('player', '全屏观看'),)
+        source = replace(label('source', '百度'), bounds=Rect(.03, .97, .15, .995))
+        if not s.taps:
+            return (source, label('player', '全屏观看'),
+                    replace(label('task', '任务'), bounds=Rect(.47, .97, .53, .995)))
+        return (source, replace(label('cash', '领现金'), bounds=Rect(.45, .97, .55, .995)))
+    context, session, spec = setup(nodes, spec_factory=baidu_audio_spec)
+    navigator = BaiduAudioTaskPageNavigator(TaskPagePopupNavigator(NavigationController(spec), ()))
+    with patch.object(NavigationController, 'hard_restart_app') as restart:
+        navigator._restore_player_source(context)
+    assert session.backs == session.taps == 1
+    restart.assert_not_called()
+
+
+@pytest.mark.parametrize('stuck', [True, False])
+def test_audio_rechecks_source_after_ignored_tab_click_and_stops_after_one_correction(stuck):
+    def nodes(s):
+        source = replace(label('source', '百度'), bounds=Rect(.03, .97, .15, .995))
+        if s.taps >= 2 and not stuck:
+            return (source, replace(label('cash', '领现金'), bounds=Rect(.45, .97, .55, .995)))
+        return (source, label('player', '全屏观看'),
+                replace(label('task', '任务'), bounds=Rect(.47, .97, .53, .995)))
+    context, session, spec = setup(nodes, spec_factory=baidu_audio_spec)
+    navigator = BaiduAudioTaskPageNavigator(TaskPagePopupNavigator(NavigationController(spec), ()))
+    with patch.object(NavigationController, 'hard_restart_app') as restart:
+        navigator._restore_player_source(context)
+    assert restart.call_count == int(stuck)
+    assert session.taps == 2
+    assert session.backs == 0
+    assert any(e.event_type == 'navigation.task.source_restored' for e in context.events.events) is not stuck
+    assert any(e.event_type == 'navigation.task.source_unconfirmed' for e in context.events.events) is stuck
+
+
+def test_audio_source_stall_shares_the_player_restart_allowance():
+    context, session, spec = setup(lambda _: (
+        replace(label('source', '百度'), bounds=Rect(.03, .97, .15, .995)),
+        label('player', '全屏观看'),
+        replace(label('task', '任务'), bounds=Rect(.47, .97, .53, .995)),
+    ), spec_factory=baidu_audio_spec)
+    context.step_progress('baidu_audio.player_restore')['restarted'] = True
+    navigator = BaiduAudioTaskPageNavigator(TaskPagePopupNavigator(NavigationController(spec), ()))
+    with patch.object(NavigationController, 'hard_restart_app') as restart:
+        navigator._restore_player_source(context)
+    assert session.taps == 2
+    restart.assert_not_called()
+
+
+def test_audio_source_tab_taps_its_icon_only_when_the_footer_label_is_visible():
+    from hym.apps.app_specs.baidu_audio import _BAIDU_SOURCE_TAB
+    context, session, spec = setup(lambda _: (), spec_factory=baidu_audio_spec)
+    context.actions.locator = HybridLocator(context.random, ocr_engine=SimpleNamespace(recognize=lambda *_: ()))
+    bounds = Rect(.087, .983, .137, .995)
+    for text, expected in [('百度', True), ('任务', False)]:
+        observation = Observation(session.descriptor.device_id, session.activity,
+                                  ocr_texts=(OcrText(text, bounds, 1, 'vision'),))
+        result = context.actions.resolve_in(_BAIDU_SOURCE_TAB, observation)
+        assert result.found is expected
+        if expected:
+            assert result.target.point == Point(bounds.center.x, bounds.center.y - .024)
+
+
 def test_audio_does_not_scroll_another_apps_page_with_the_same_rewards_title():
     context, session, spec = setup(lambda _: (label('task', '精选福利'),),
                                     spec_factory=baidu_audio_spec)
@@ -2263,7 +2368,8 @@ def test_audio_navigation_declines_ad_retention_before_clicking_its_background_c
             leave = replace(label('leave', '残忍离开'), bounds=Rect(.266, .714, .424, .734))
             return (cross, leave) if s.taps == 1 and native_retention else (cross,)
         if s.taps == 2:
-            return (replace(label('home', '百度'), bounds=Rect(.02, .94, .2, .99)),)
+            return (replace(label('home', '百度'), bounds=Rect(.02, .94, .2, .99)),
+                    replace(label('entry', '领现金'), bounds=Rect(.45, .95, .55, .97)))
         return (label('task', '金币收益'),)
     context, session, spec = setup(nodes, spec_factory=baidu_audio_spec)
     session.activity = ActivityInfo(spec.identity.package_name, 'NadRewardVideoActivityV2')
@@ -3745,7 +3851,8 @@ def test_baidu_delayed_update_dialog_is_closed_before_navigating_to_tasks(spec_f
         if s.taps == 1:
             return (
                 replace(label('home', '百度'), bounds=Rect(.02, .95, .20, .99)),
-                replace(label('tasks', '任务'), bounds=Rect(.45, .95, .55, .99)),
+                replace(label('tasks', '领现金' if spec_factory is baidu_audio_spec else '任务'),
+                        bounds=Rect(.45, .95, .55, .99)),
             )
         return (label('task-title', '金币收益'),)
     context, session, spec = setup(nodes, spec_factory=spec_factory,

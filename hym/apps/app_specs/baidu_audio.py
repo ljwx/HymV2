@@ -40,7 +40,7 @@ from hym.core.control import TaskScope
 from hym.core.events import EventLevel
 from hym.core.models import AppIdentity, Point, Rect, SwipeGesture, SystemKey, UiTreeSource, WorkflowStatus
 from hym.core.pages import ObservationProfile, PageSpec
-from hym.core.targets import TargetSpec
+from hym.core.targets import LocatorKind, LocatorSpec, TargetSpec
 from hym.runtime.ads import AdStateMachine
 from hym.runtime.context import AppContext, DailyActionStatus
 from hym.runtime.navigation import NavigationController
@@ -65,6 +65,20 @@ _LOGIN_REQUIRED = target(
     text_locator("畅听登录秒提现文本", "登录秒提现", region=Rect(.15, .10, .85, .20)),
     ocr_locator("畅听登录秒提现OCR", "登录秒提现", mode="exact",
                 region=Rect(.15, .10, .85, .20), confidence=.4),
+)
+
+_SHORT_DRAMA_TASK_TAB = target(
+    "百度畅听短剧页任务底栏",
+    text_locator("短剧任务底栏文本", "任务", region=Rect(.37, .94, .63, 1)),
+    ocr_locator("短剧任务底栏OCR", "任务", mode="exact", region=Rect(.37, .94, .63, 1), confidence=.4),
+)
+_BAIDU_SOURCE_TAB = target(
+    "百度畅听奖励来源百度底栏",
+    *(LocatorSpec(
+        f"奖励来源百度图标{kind.value}", LocatorKind.ANCHOR_OFFSET, "百度",
+        region=Rect(0, .94, .20, 1), min_confidence=.4,
+        options={"anchor_kind": kind.value, "anchor_options": {"mode": "exact"}, "offset_y": -.024},
+    ) for kind in (LocatorKind.UI_TEXT, LocatorKind.OCR_TEXT)),
 )
 
 
@@ -141,7 +155,6 @@ class BaiduAudioTaskPageNavigator:
     def _restore_player_source(self, context: AppContext) -> None:
         navigation = self.base.navigation
         spec = navigation.spec
-        progress = context.step_progress("baidu_audio.player_restore")
         retry_after = context.step_progress("navigation.task").get("retry_after", 0)
         if (spec.video is None
                 or context.timing.clock.now().timestamp() < retry_after):
@@ -169,26 +182,67 @@ class BaiduAudioTaskPageNavigator:
                              "已确认广告页面，关闭或返回后继续恢复任务页", status="recovering")
                 context.timing.operation_delay()
             return
-        if any(context.actions.resolve_in(t, observation).found for t in protected):
+        if context.actions.resolve_in(spec.navigation.home_marker, observation).found:
+            self._restore_cash_source(context, observation, protected[1:])
+            return
+        if any(context.actions.resolve_in(t, observation).found for t in protected[1:]):
             return
         if not context.actions.resolve_in(spec.video.feed_marker, observation).found:
             return
         # 只在明确的无底栏播放器中恢复来源页，奖励弹层和广告不进入重启分支。
         if not context.actions.press(SystemKey.BACK):
             return
-        if context.actions.wait_for_any(
-            (spec.navigation.home_marker, spec.navigation.task_marker), timeout=2.0,
-        ) is not None:
-            return
-        if progress.get("restarted"):
-            return  # 一次重启额度只限制重启；后续已识别播放器仍允许正常返回。
-        progress["restarted"] = True
-        context.emit(
-            "navigation.player.restart", "播放器返回恢复",
-            "播放器返回后仍未恢复底栏，本轮仅重启一次应用再进入任务页",
-            workflow_id="daily", status="recovering",
+        source_markers = (spec.navigation.home_marker, spec.navigation.task_marker)
+        source_observation = context.actions.wait_until(
+            source_markers,
+            lambda current: current if any(context.actions.resolve_in(t, current).found for t in source_markers) else None,
+            timeout=2.0,
         )
-        navigation.hard_restart_app(context)
+        if source_observation is not None:
+            self._restore_cash_source(context, source_observation, protected[1:])
+            return
+        self._restart_player_once(context, "播放器返回后仍未恢复底栏")
+
+    def _restore_cash_source(self, context, observation, protected) -> None:
+        """播放器返回底栏后也确认入口归属，不能沿用返回前的页面判断。"""
+        spec = self.base.navigation.spec
+        def still_source(current):
+            return (current is not None and current.activity.package_name == spec.identity.package_name
+                    and spec.video is not None
+                    and context.actions.resolve_in(spec.navigation.home_marker, current).found
+                    and context.actions.resolve_in(spec.video.feed_marker, current).found
+                    and context.actions.resolve_in(_SHORT_DRAMA_TASK_TAB, current).found
+                    and not any(context.actions.resolve_in(t, current).found for t in protected))
+        for _ in range(2):
+            if not still_source(observation):
+                return
+            source = context.actions.resolve_in(_BAIDU_SOURCE_TAB, observation)
+            if not source.found or source.target is None or not context.actions.tap_resolved(source.target):
+                return
+            last = None
+            def ready(current):
+                nonlocal last
+                last = current
+                return current if (current.activity.package_name == spec.identity.package_name
+                                   and context.actions.resolve_in(spec.navigation.task_entry, current).found) else None
+            if context.actions.wait_until((spec.navigation.task_entry,), ready, timeout=3) is not None:
+                context.emit("navigation.task.source_restored", "恢复领现金来源底栏",
+                             "已确认百度领现金入口，可继续进入共享钱包", status="recovering")
+                return
+            observation = last  # 未切换时只在新一帧仍为同一来源页才补点一次。
+        context.emit("navigation.task.source_unconfirmed", "领现金来源尚未确认",
+                     "已点击百度底栏，但尚未识别到领现金入口，不记为恢复成功", status="unconfirmed")
+        if still_source(observation):
+            self._restart_player_once(context, "已确认短剧来源页底栏两次点击后仍未切换")
+
+    def _restart_player_once(self, context, reason) -> None:
+        progress = context.step_progress("baidu_audio.player_restore")
+        if progress.get("restarted"):
+            return
+        progress["restarted"] = True
+        context.emit("navigation.player.restart", "播放器返回恢复",
+                     f"{reason}，本轮仅重启一次应用再进入任务页", workflow_id="daily", status="recovering")
+        self.base.navigation.hard_restart_app(context)
 
     def claim_coin_reward_ad(self, context: AppContext) -> StepOutcome:
         target = self.coin_reward_ad_target
@@ -366,9 +420,7 @@ def baidu_audio_spec() -> AppSpec:
     task_entry = target(
         "百度畅听版领现金入口",
         text_locator("畅听领现金底栏文本", "领现金", region=Rect(0.37, 0.90, 0.63, 1.0)),
-        text_locator("畅听任务底栏文本", "任务", region=Rect(0.37, 0.90, 0.63, 1.0), priority=21),
         ocr_locator("畅听领现金底栏OCR", "领现金", mode="exact", region=Rect(0.37, 0.90, 0.63, 1.0), confidence=0.4),
-        coordinate_locator("畅听领现金底栏坐标", Point(0.50, 0.96)),
         required=True,
     )
     task_marker = target(
