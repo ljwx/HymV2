@@ -2133,6 +2133,33 @@ def test_audio_restores_collection_player_when_episode_footer_changes(scene):
     assert session.taps == 0
 
 
+@pytest.mark.parametrize('scene', ['player', 'foreign', 'unknown', 'ad', 'activity_unavailable'])
+def test_audio_recovers_known_player_when_visual_capture_is_unavailable(scene):
+    context, session, spec = setup(lambda _: (), spec_factory=baidu_audio_spec)
+    activity = {
+        'unknown': 'MainActivity',
+        'ad': 'NadRewardVideoActivityV2',
+    }.get(scene, 'com.baidu.searchbox.video.collectionflow.CollectionFlowActivity')
+    session.activity = ActivityInfo('other.app' if scene == 'foreign' else spec.identity.package_name, activity)
+    original = session.observe
+    def observe(request):
+        if request.include_ui_tree or request.include_screenshot or scene == 'activity_unavailable':
+            return ObservationResult(ActionStatus.UNAVAILABLE, message='screencap returned no image')
+        return original(request)
+    navigator = BaiduAudioTaskPageNavigator(TaskPagePopupNavigator(NavigationController(spec), ()))
+    with patch.object(session, 'observe', side_effect=observe), patch.object(
+        NavigationController, 'hard_restart_app',
+    ) as restart:
+        navigator._restore_player_source(context)
+        navigator._restore_player_source(context)
+
+    # 看不见广告时只允许返回，不将其当成播放器重启；未知或外部 Activity 不操作。
+    assert session.backs == (2 if scene in {'player', 'ad'} else 0)
+    assert restart.call_count == int(scene == 'player')
+    assert session.taps == 0
+    assert context.daily_value('check_in') is None
+
+
 def test_audio_can_return_from_a_later_player_after_using_its_one_restart():
     context, session, spec = setup(lambda s: (
         (label('episode', '第7集共115集'),) if not s.backs else

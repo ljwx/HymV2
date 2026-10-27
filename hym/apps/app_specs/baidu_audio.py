@@ -150,6 +150,10 @@ class BaiduAudioTaskPageNavigator:
             p.marker for p in (*self.base.popups, *spec.navigation.home_intercepts) if p.marker is not None
         ) + (() if spec.ad is None else spec.ad.start_markers)
         observation = context.actions.observe_for((*protected, spec.video.feed_marker), include_screenshot=True)
+        if observation is None:
+            # 部分播放器会让 screencap 返回空数据，但前台 Activity 仍可读取。
+            # 只退回 Activity 观察；下方仍须命中本应用的播放器标识，不能凭空点坐标。
+            observation = context.actions.observe(include_ui_tree=False, include_screenshot=False)
         if observation is None or observation.activity.package_name != spec.identity.package_name:
             return
         if spec.ad is not None and any(
