@@ -352,6 +352,8 @@ def baidu_audio_spec() -> AppSpec:
         text_locator("畅听选集文本", "选集", contains=True, priority=22),
         ocr_locator("畅听全屏观看OCR", "全屏观看", confidence=0.45, priority=80),
         ocr_locator("畅听选集下一集OCR", r"选集|下一集", mode="regex", region=Rect(0.0, 0.80, 0.85, 0.94), confidence=0.4),
+        ocr_locator("畅听底部选集更新OCR", r"选集\s*[·•・]?\s*更新至\s*\d+\s*集",
+                    mode="regex", region=Rect(.20, .93, .78, 1.0), confidence=.4),
         required=True,
     )
     task_entry = target(

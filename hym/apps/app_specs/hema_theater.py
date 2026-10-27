@@ -497,6 +497,23 @@ def hema_theater_spec() -> AppSpec:
                         region=Rect(.20, .72, .80, .84), confidence=.4),
         ),
     )
+    faster_reward = PopupDismissSpec(
+        marker=target(
+            "河马剧场广告更快拿奖遮挡",
+            text_locator("更快拿奖标题文本", "15秒更快拿奖",
+                         region=Rect(.15, .27, .85, .35)),
+            ocr_locator("更快拿奖标题OCR", "15秒更快拿奖", mode="exact",
+                        region=Rect(.15, .27, .85, .35), confidence=.5),
+        ),
+        close_target=target(
+            "河马剧场关闭更快拿奖广告",
+            replace(desc_locator("更快拿奖广告关闭描述", "关闭"), region=Rect(.86, .08, .96, .13)),
+            ocr_locator("更快拿奖广告关闭OCR", r"^[×Xx✕✖]$", mode="regex",
+                        region=Rect(.86, .08, .96, .13), confidence=.3),
+            # 广告叉号在现场截图中不被 OCR 识别；只在精确标题命中后使用。
+            coordinate_locator("更快拿奖广告右上关闭坐标", Point(.91, .102)),
+        ),
+    )
     return AppSpec(
         identity=AppIdentity("hema_theater", package_name, "河马剧场", "3.11.1"),
         display_name="河马剧场",
@@ -508,7 +525,7 @@ def hema_theater_spec() -> AppSpec:
             task_preserve=(signin_panel,),
             launch_intercepts=(youth_mode, pending_reward),
             # 播放器是正常内容页面，不能作为弹窗交给视频循环关闭。
-            home_intercepts=(youth_mode, pending_reward, limited_offer),
+            home_intercepts=(youth_mode, pending_reward, limited_offer, faster_reward),
             reselect_home_tab=False,
             select_home_tab_before_task=False,
             home_page=PageSpec(

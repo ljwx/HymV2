@@ -1670,6 +1670,34 @@ def test_hema_navigation_declines_only_the_known_ad_limited_offer(scene):
     assert context.daily_value('check_in') is None
 
 
+@pytest.mark.parametrize('scene', ['home', 'task', 'unrelated'])
+def test_hema_navigation_closes_faster_reward_ad_without_accepting_the_offer(scene):
+    def nodes(s):
+        page = ((label('task', '福利中心'),) if scene == 'task' else (
+            replace(label('recommend', '推荐'), bounds=Rect(.2, .05, .4, .10)),
+            replace(label('home', '首页'), bounds=Rect(.02, .93, .15, .97)),
+        ))
+        if s.phase:
+            return page
+        title = replace(label('offer', '其他奖励' if scene == 'unrelated' else '15秒更快拿奖'),
+                        bounds=Rect(.2, .29, .8, .33))
+        return (*page, title, label('accept', '我要更快拿奖'))
+    context, session, spec = setup(nodes, spec_factory=hema_theater_spec)
+    tapped = []
+    original = session.tap
+    def tap(point, duration):
+        tapped.append(point)
+        return original(point, duration)
+    session.tap = tap
+    navigation = HemaNavigationController(spec)
+
+    assert (navigation.go_task_page(context) if scene == 'task' else navigation.go_home(context))
+
+    assert tapped == ([] if scene == 'unrelated' else [Point(.91, .102)])
+    assert session.backs == 0
+    assert context.daily_value('check_in') is None
+
+
 def test_hema_episode_ocr_excludes_back_arrow_before_using_player_return():
     context, session, spec = setup(lambda _: (), spec_factory=hema_theater_spec)
     session.activity = ActivityInfo(spec.identity.package_name, 'NewPlayDetailActivity')
@@ -2027,6 +2055,34 @@ def test_audio_player_source_returns_first_and_restarts_only_if_still_stuck(stuc
     assert session.taps == 0
     assert restart.call_count == int(stuck)
     assert context.daily_value('check_in') is None
+
+
+@pytest.mark.parametrize('scene', ['player', 'wrong_position', 'unrelated', 'foreign', 'reward'])
+def test_audio_restores_new_player_with_bottom_episode_selector(scene):
+    context, session, spec = setup(lambda _: (), spec_factory=baidu_audio_spec)
+    if scene == 'foreign':
+        session.activity = ActivityInfo('other.app', 'PlayerActivity')
+    bounds = Rect(.21, .955, .63, .978) if scene != 'wrong_position' else Rect(.21, .7, .63, .73)
+    selector = OcrText('选集•更新至125集' if scene != 'unrelated' else '更新至125集', bounds, .5, 'test')
+    original = session.observe
+    def observe(request):
+        result = original(request)
+        texts = ((OcrText('金币到账', Rect(.3, .4, .6, .45), 1, 'test'), selector)
+                 if scene == 'reward' else (selector,))
+        return replace(result, observation=replace(result.observation,
+            screenshot=ImageFrame(1, 1, b'123') if request.include_screenshot else None,
+            ocr_texts=texts))
+    session.observe = observe
+    context.actions.locator = HybridLocator(context.random, ocr_engine=SimpleNamespace(recognize=lambda *_: ()))
+    popups = (PopupDismissSpec(text_target('close', '关闭'), text_target('reward', '金币到账')),)
+    navigator = BaiduAudioTaskPageNavigator(TaskPagePopupNavigator(NavigationController(spec), popups))
+
+    with patch.object(NavigationController, 'hard_restart_app') as restart:
+        navigator._restore_player_source(context)
+
+    assert session.backs == int(scene == 'player')
+    assert restart.call_count == int(scene == 'player')
+    assert session.taps == 0
 
 
 def test_audio_can_return_from_a_later_player_after_using_its_one_restart():
