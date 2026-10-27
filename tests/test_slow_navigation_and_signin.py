@@ -7,7 +7,7 @@ import pytest
 
 from hym.apps.app_specs.common import TaskPagePopupNavigator, text_target
 from hym.apps.app_specs.kuaishou import KuaishouCheckInTask, KuaishouChestRewardTask, KuaishouNavigationController, kuaishou_spec
-from hym.apps.app_specs.fanqie_novel import FanqieNovelBalancePageNavigator, FanqieNovelCheckInTask, fanqie_novel_spec, _chest_choice_panel, _jump_game_popup, _sign_in_panel
+from hym.apps.app_specs.fanqie_novel import FanqieNovelBalancePageNavigator, FanqieNovelCheckInTask, FanqieNovelMealSubsidyTask, fanqie_novel_spec, _chest_choice_panel, _jump_game_popup, _sign_in_panel
 from hym.apps.app_specs.hema_theater import HemaCheckInPageNavigator, HemaCheckInTask, HemaNavigationController, hema_theater_spec
 from hym.apps.app_specs.douyin import DouyinBalancePageNavigator, DouyinPendingWatchRewardTask, DouyinRegularCheckInTask, douyin_spec
 from hym.apps.app_specs.baidu_audio import BaiduAudioCheckInTask, BaiduAudioPendingRewardTask, BaiduAudioTaskPageNavigator, BaiduAudioWorkflowBuilder, baidu_audio_spec
@@ -133,6 +133,24 @@ def test_balance_waits_only_for_incomplete_fields_and_records_one_complete_frame
         assert [v['amount_minor'] for v in balances[0].data['balances']] == [123 if mode == 'ready' else 124, 456]
     if mode == 'ready':
         assert session.screenshots == 1
+    assert session.taps == session.backs == 0
+
+
+@pytest.mark.parametrize('scene', ['unrelated', 'misaligned', 'signin', 'foreign'])
+def test_fanqie_meal_entry_does_not_click_unrelated_rows_or_behind_preserved_panels(scene):
+    context, session, spec = setup(lambda _: (
+        replace(label('row', '其他推广' if scene == 'unrelated' else '吃饭补贴'),
+                bounds=Rect(.1, .64, .5, .68)),
+        replace(label('entry', '去领取'), bounds=Rect(.75, .59 if scene == 'misaligned' else .64,
+                                                        .9, .61 if scene == 'misaligned' else .68)),
+        *((label('signin', '今日签到可领'),) if scene == 'signin' else ()),
+    ), spec_factory=fanqie_novel_spec)
+    if scene == 'foreign':
+        session.activity = ActivityInfo('other.app', 'MainActivity')
+
+    result = FanqieNovelMealSubsidyTask(spec, lambda _: True).run(context)
+
+    assert result.status is WorkflowStatus.SKIPPED
     assert session.taps == session.backs == 0
 
 

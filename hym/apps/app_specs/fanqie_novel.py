@@ -992,11 +992,19 @@ class FanqieNovelChestRewardTask:
 class FanqieNovelMealSubsidyTask:
     """领取当前饭点的直接金币，不追加观看低额补领广告。"""
 
-    go_task_page: TaskPagePopupNavigator
+    app_spec: AppSpec
+    go_task_page: Callable[[AppContext], bool]
 
     def run(self, context: AppContext) -> StepOutcome:
         if not self.go_task_page(context):
             return StepOutcome.skipped("领取饭点补贴时无法进入任务页")
+        row = target(
+            "番茄小说饭点补贴任务行",
+            regex_locator("饭点补贴标题文本", r"饭点补贴|吃饭补贴|三餐补贴",
+                          region=Rect(.03, .20, .65, .90)),
+            ocr_locator("饭点补贴标题OCR", r"饭点补贴|吃饭补贴|三餐补贴", mode="regex",
+                        region=Rect(.03, .20, .65, .90), confidence=.45),
+        )
         entry = target(
             "番茄小说饭点补贴入口",
             text_locator(
@@ -1012,8 +1020,18 @@ class FanqieNovelMealSubsidyTask:
                 confidence=0.4,
             ),
         )
-        if not context.actions.tap_target(entry, timeout=1.5):
+        preserved = self.app_spec.navigation.task_preserve
+        observation = context.actions.observe_for((row, entry, *preserved), include_screenshot=True)
+        if (observation is None or observation.activity.package_name != context.app.package_name
+                or any(context.actions.resolve_in(marker, observation).found for marker in preserved)):
+            return StepOutcome.skipped("饭点补贴入口仍有业务面板遮挡，未提交领取")
+        title = context.actions.resolve_in(row, observation)
+        button = context.actions.resolve_in(entry, observation)
+        if (title.target is None or button.target is None
+                or abs(title.target.point.y - button.target.point.y) > .05):
             return StepOutcome.skipped("当前没有可领取的饭点补贴")
+        if not context.actions.tap_resolved(button.target):
+            return StepOutcome.failure("饭点补贴入口点击失败")
         context.timing.operation_delay()
 
         claim = target(
@@ -1218,7 +1236,7 @@ def create_plugin() -> ComposedAppPlugin:
         tasks=tasks,
         extra_steps=extra_steps,
         ready_steps=lambda _: (StepDefinition(
-            "领取饭点补贴", "领取当前饭点直接金币", FanqieNovelMealSubsidyTask(task_page).run,
+            "领取饭点补贴", "领取当前饭点直接金币", FanqieNovelMealSubsidyTask(spec, task_page).run,
             recovery=navigation.recover_home, task_scope=TaskScope.FULL_ONLY,
         ),),
     )

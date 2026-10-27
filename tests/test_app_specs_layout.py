@@ -1369,8 +1369,15 @@ class AppSpecLayoutTest(unittest.TestCase):
         self.assertIn("番茄小说抽奖赢好礼弹窗", popup_ids)
 
     def test_fanqie_novel_meal_subsidy_claims_direct_reward_only(self):
+        spec = fanqie_novel_spec()
         claim_target = object()
+        entry_target = SimpleNamespace(point=SimpleNamespace(y=.65))
         actions = SimpleNamespace(
+            observe_for=MagicMock(return_value=SimpleNamespace(activity=SimpleNamespace(
+                package_name=spec.identity.package_name))),
+            resolve_in=MagicMock(side_effect=lambda goal, _: SimpleNamespace(target=entry_target)
+                if goal.target_id in {'番茄小说饭点补贴任务行', '番茄小说饭点补贴入口'}
+                else SimpleNamespace(found=False)),
             tap_target=MagicMock(return_value=True),
             resolve_many=MagicMock(
                 side_effect=(
@@ -1382,15 +1389,16 @@ class AppSpecLayoutTest(unittest.TestCase):
             press=MagicMock(return_value=True),
         )
         context = SimpleNamespace(
+            app=spec.identity,
             actions=actions,
             timing=SimpleNamespace(operation_delay=MagicMock()),
             record_reward=MagicMock(),
         )
 
-        outcome = FanqieNovelMealSubsidyTask(lambda _: True).run(context)
+        outcome = FanqieNovelMealSubsidyTask(spec, lambda _: True).run(context)
 
         self.assertEqual(WorkflowStatus.SUCCESS, outcome.status)
-        actions.tap_resolved.assert_called_once_with(claim_target)
+        self.assertEqual([entry_target, claim_target], [call.args[0] for call in actions.tap_resolved.call_args_list])
         self.assertEqual(3, context.timing.operation_delay.call_count)
         context.record_reward.assert_called_once()
 
