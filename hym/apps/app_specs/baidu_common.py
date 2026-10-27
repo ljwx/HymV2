@@ -30,6 +30,12 @@ class BaiduContentRewardTask:
             ocr_locator("内容红包待领取OCR", "待领取", mode="exact",
                         region=Rect(.065 + index * .148, .40, .205 + index * .148, .45), confidence=.45),
         ) for index in range(6))
+        visible_pending = target(
+            "百度内容红包行仍有待领取",
+            text_locator("整行待领取文本", "待领取", region=Rect(.03, .40, .97, .45)),
+            ocr_locator("整行待领取OCR", "待领取", mode="exact",
+                        region=Rect(.03, .40, .97, .45), confidence=.45),
+        )
         receipt = target(
             "百度内容红包领取回执",
             regex_locator("内容红包领取回执文本", r"^(?:金币到账|领取成功|恭喜获得)(?:\s*\d+\s*金币)?$"),
@@ -37,6 +43,7 @@ class BaiduContentRewardTask:
                         mode="regex", region=Rect(.10, .15, .90, .75), confidence=.65),
         )
         claimed = 0
+        carousel_restored = False
         for _ in range(min(6, max(1, int(context.option("pending_reward_claim_count", 3))))):
             if not self.task_page(context):
                 if claimed:
@@ -44,7 +51,7 @@ class BaiduContentRewardTask:
                                        {"claimed_count": claimed})
                 return StepOutcome.failure("内容红包领取前未恢复任务页")
             preserve = self.spec.navigation.task_preserve
-            observation = context.actions.observe_for((section, *pending, *preserve), include_screenshot=True)
+            observation = context.actions.observe_for((section, *pending, visible_pending, *preserve), include_screenshot=True)
             if (observation is None or observation.activity.package_name != self.spec.identity.package_name
                     or any(context.actions.resolve_in(t, observation).found for t in preserve)
                     or not context.actions.resolve_in(section, observation).found):
@@ -54,6 +61,14 @@ class BaiduContentRewardTask:
                               and (resolved := context.actions.resolve_in(goal, observation)).found
                               and resolved.target is not None), None)
             if candidate is None:
+                if not carousel_restored and context.actions.resolve_in(visible_pending, observation).found:
+                    # 横向列表会自动对齐当前档位；先归位再使用原档位账本，不能把屏幕列号当新奖励。
+                    carousel_restored = True
+                    if context.actions.swipe(SwipeGesture(Point(.20, .37), Point(.80, .37), .5)):
+                        context.emit("navigation.reward.carousel_restored", "恢复内容红包档位位置",
+                                     "仍有待领取按钮但档位未对齐，仅将横向红包列表归位一次", status="recovering")
+                        context.timing.operation_delay()
+                        continue
                 break
             index, button = candidate
             checkpoint = f"content_reward:{index}"

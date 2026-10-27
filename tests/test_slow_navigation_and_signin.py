@@ -2432,6 +2432,30 @@ def test_baidu_pending_red_packet_requires_its_section_and_a_receipt_without_rep
 
 
 @pytest.mark.parametrize('spec_factory', [baidu_audio_spec, baidu_lite_spec])
+@pytest.mark.parametrize('stuck', [True, False])
+def test_baidu_pending_red_packet_realigns_the_carousel_once_without_resetting_claims(spec_factory, stuck):
+    def nodes(s):
+        if s.taps:
+            return (label('receipt', '金币到账'),)
+        bounds = Rect(.354, .414, .360, .438) if not s.phase or stuck else Rect(.23, .414, .34, .438)
+        return (label('section', '看文章视频最高43200金币'),
+                replace(label('pending', '待领取'), bounds=bounds))
+    context, session, spec = setup(nodes, spec_factory=spec_factory)
+    context.mark_daily_action('content_reward:0', DailyActionStatus.CONFIRMED)
+    navigator = Mock(return_value=True)
+    navigator.navigation = NavigationController(spec)
+    task = (BaiduAudioPendingRewardTask(spec, navigator) if spec_factory is baidu_audio_spec
+            else BaiduPendingRewardTask(navigator))
+    result = task.run(context)
+    assert len(session.swipe_gestures) == 1
+    assert session.taps == int(not stuck)
+    assert result.status is (WorkflowStatus.SKIPPED if stuck else WorkflowStatus.SUCCESS)
+    assert context.daily_action_status('content_reward:0') is DailyActionStatus.CONFIRMED
+    assert context.daily_action_status('content_reward:1') is (
+        DailyActionStatus.NOT_STARTED if stuck else DailyActionStatus.CONFIRMED)
+
+
+@pytest.mark.parametrize('spec_factory', [baidu_audio_spec, baidu_lite_spec])
 def test_baidu_pending_red_packet_keeps_confirmed_receipt_when_later_navigation_fails(spec_factory):
     context, session, spec = setup(lambda s: (
         (label('receipt', '金币到账'),) if s.taps else
