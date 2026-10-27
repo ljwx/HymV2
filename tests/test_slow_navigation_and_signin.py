@@ -2116,6 +2116,23 @@ def test_audio_restores_new_player_with_bottom_episode_selector(scene):
     assert session.taps == 0
 
 
+@pytest.mark.parametrize('scene', ['player', 'foreign', 'reward', 'unknown_activity'])
+def test_audio_restores_collection_player_when_episode_footer_changes(scene):
+    context, session, spec = setup(lambda _: (), spec_factory=baidu_audio_spec)
+    activity = 'com.baidu.searchbox.video.collectionflow.CollectionFlowActivity'
+    session.activity = ActivityInfo('other.app' if scene == 'foreign' else spec.identity.package_name,
+                                    'OtherActivity' if scene == 'unknown_activity' else activity)
+    session.nodes = lambda _: (label('reward', '金币到账'),) if scene == 'reward' else ()
+    popups = (PopupDismissSpec(text_target('close', '关闭'), text_target('reward', '金币到账')),)
+    navigator = BaiduAudioTaskPageNavigator(TaskPagePopupNavigator(NavigationController(spec), popups))
+    with patch.object(NavigationController, 'hard_restart_app') as restart:
+        navigator._restore_player_source(context)
+
+    assert session.backs == int(scene == 'player')
+    assert restart.call_count == int(scene == 'player')
+    assert session.taps == 0
+
+
 def test_audio_can_return_from_a_later_player_after_using_its_one_restart():
     context, session, spec = setup(lambda s: (
         (label('episode', '第7集共115集'),) if not s.backs else

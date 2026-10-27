@@ -342,6 +342,9 @@ def baidu_audio_spec() -> AppSpec:
     )
     feed_marker = target(
         "百度畅听版短剧流标记",
+        activity_locator("畅听沉浸短剧播放器Activity",
+                         r"video\.collectionflow\.CollectionFlowActivity$",
+                         package_name=package_name),
         ocr_locator("畅听推荐流找剧页头OCR", "找剧", mode="exact",
                     region=Rect(.13, .065, .32, .11), confidence=.45),
         regex_locator("畅听短剧集数文字", r"第\s*\d+\s*集.*[共全]\s*\d+\s*集"),
