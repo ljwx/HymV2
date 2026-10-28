@@ -1672,6 +1672,24 @@ def test_video_keeps_one_pre_recovery_frame_without_extra_reads(diagnostic_failu
     assert sum(e.event_type == 'content.diagnostic.failed' for e in context.events.events) == int(diagnostic_failure)
 
 
+@pytest.mark.parametrize('ready', [False, True])
+def test_budget_before_first_ready_video_is_skipped_but_unknown_content_is_not(ready):
+    context, session, spec = setup(lambda _: (label('playing', '播放中'),) if ready else (),
+                                   spec_factory=douyin_spec, content_count_min=2, content_count_max=2,
+                                   content_time_budget_seconds=1, video_content_ready_timeout_seconds=0)
+    marker = text_target('播放控件', '播放中')
+    video = replace(spec.video, feed_marker=marker, item_identity_targets=(), ad_markers=(),
+                    long_markers=(), normal_markers=(marker,), interaction=InteractionSpec())
+    spec = replace(spec, content=video, navigation=replace(spec.navigation, home_intercepts=()))
+    with patch.object(NavigationController, 'go_home', return_value=True):
+        result = VideoContentTask(spec.identity, video, NavigationController(spec)).run(context)
+    assert result.status is (WorkflowStatus.SKIPPED if ready else WorkflowStatus.NO_PROGRESS)
+    assert not any(e.event_type == 'content.item.finished' for e in context.events.events)
+    if ready:
+        assert result.outputs['reason_code'] == 'time_budget'
+        assert result.outputs['viewed'] == 0
+
+
 def test_successful_video_progress_allows_a_later_independent_recovery():
     context, session, spec = setup(lambda s: (label('playing', '播放中'),) if s.phase == 3 else (),
                                    spec_factory=douyin_spec, content_count_min=7, content_count_max=7,

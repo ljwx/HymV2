@@ -248,8 +248,10 @@ class VideoContentTask:
             min(1.0, float(context.option("auto_advance_probability", 0.0))),
         )
         advance_guard = VideoAdvanceGuard(self.spec)
+        budget_stopped_before_first_item = False
         for index in range(next_index, count + 1):
             if not budget.allows():
+                budget_stopped_before_first_item = index == next_index
                 break
             item_started = context.timing.clock.now()
             # 部分短剧会在当前剧集结束后自动续播。首段仍主动翻页，后续按应用配置
@@ -463,6 +465,7 @@ class VideoContentTask:
             )
             if remaining > 0:
                 if not budget.allows(remaining):
+                    budget_stopped_before_first_item = index == next_index
                     break
                 context.timing.clock.sleep(remaining)
             duration = max(
@@ -502,6 +505,11 @@ class VideoContentTask:
 
         if viewed == 0:
             context.clear_step_progress("浏览内容")
+            if budget_stopped_before_first_item:
+                return StepOutcome(
+                    WorkflowStatus.SKIPPED, "浏览预算不足以完成下一项，转去领取已有奖励",
+                    {"requested": count, "viewed": 0, "reason_code": "time_budget"},
+                )
             return StepOutcome(
                 WorkflowStatus.NO_PROGRESS,
                 "本轮没有完成任何视频浏览",
