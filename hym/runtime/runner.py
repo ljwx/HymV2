@@ -50,7 +50,7 @@ from hym.runtime.interruption import (
 from hym.runtime.lease import DeviceBusyError, DeviceLease
 from hym.runtime.schedule import DailyAppScheduler
 from hym.runtime.session import DeviceSession
-from hym.runtime.safety import AppRiskDetected, detect_app_risk
+from hym.runtime.safety import AppRiskDetected, detect_app_risk, risk_block_is_active
 from hym.runtime.workflow import WorkflowExecution, WorkflowExecutor
 
 
@@ -343,7 +343,7 @@ class DeviceWorker:
                 continue
             namespace = f"{self.session.descriptor.device_id}:{app_settings.app_id}"
             risk_block = self.state.get(namespace, "runtime:risk_block", None)
-            if safety.enabled and isinstance(risk_block, dict):
+            if safety.enabled and risk_block_is_active(risk_block, self.clock.now()):
                 self._emit_worker_event(
                     trace_id,
                     "app.risk.blocked",
@@ -499,12 +499,14 @@ class DeviceWorker:
                 continue
             namespace = f"{self.session.descriptor.device_id}:{app_settings.app_id}"
             risk_block = self.state.get(namespace, "runtime:risk_block", None)
-            if safety.enabled and isinstance(risk_block, dict):
+            if safety.enabled and risk_block_is_active(risk_block, self.clock.now()):
                 self._emit_worker_event(
                     trace_id,
                     "app.risk.blocked",
                     "应用已被风险熔断",
-                    f"{app_settings.app_id} 已冻结，需人工确认后清除风险块",
+                    (f"{app_settings.app_id} 服务繁忙冷却尚未结束"
+                     if risk_block.get("requires_manual_clear") is False
+                     else f"{app_settings.app_id} 已冻结，需人工确认后清除风险块"),
                     level=EventLevel.ERROR,
                     status="blocked",
                     app_id=app_settings.app_id,

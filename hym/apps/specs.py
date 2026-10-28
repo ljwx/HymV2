@@ -91,6 +91,8 @@ class CheckInSpec:
     revalidate_cached: bool = False
     state_timeout_seconds: float = 12.0
     retry_pending_once_if_not_done: bool = False
+    # 提交后立即读取短暂的拒绝提示，避免固定等待把 toast 等没了。
+    rejection_targets: tuple[TargetSpec, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.stages:

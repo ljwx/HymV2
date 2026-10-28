@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import re
+import math
+from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum
 
 from hym.core.models import Observation
@@ -13,6 +16,7 @@ class AppRiskKind(str, Enum):
     LOGIN_REQUIRED = "login_required"
     CAPTCHA_REQUIRED = "captcha_required"
     ACTIVITY_BUSY = "activity_busy"
+    SERVICE_BUSY = "service_busy"
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,12 +50,25 @@ _RISK_PATTERNS: tuple[tuple[AppRiskKind, re.Pattern[str]], ...] = (
     ),
     (
         AppRiskKind.ACTIVITY_BUSY,
-        re.compile(
-            r"活动(?:太)?繁忙|操作过于频繁|操作频繁|请求过于频繁|"
-            r"(?:系统|服务).{0,6}繁忙.{0,8}稍后再试"
-        ),
+        re.compile(r"操作过于频繁|操作频繁|请求过于频繁"),
+    ),
+    (
+        AppRiskKind.SERVICE_BUSY,
+        re.compile(r"活动(?:太)?繁忙|(?:系统|服务).{0,6}繁忙.{0,8}稍后再试"),
     ),
 )
+
+
+def risk_block_is_active(block: object, now: datetime) -> bool:
+    """仅新版本明确标记的临时服务错误自动到期；旧记录与损坏记录仍保留保护。"""
+    if not isinstance(block, Mapping):
+        return False
+    if block.get("kind") != AppRiskKind.SERVICE_BUSY.value or block.get("requires_manual_clear") is not False:
+        return True
+    expiry = block.get("expires_at")
+    if isinstance(expiry, bool) or not isinstance(expiry, (int, float)) or not math.isfinite(expiry):
+        return True
+    return now.timestamp() < expiry
 
 
 def detect_app_risk(

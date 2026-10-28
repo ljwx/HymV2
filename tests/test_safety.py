@@ -15,7 +15,7 @@ from hym.locators.hybrid import HybridLocator
 from hym.runtime.actions import ActionController
 from hym.runtime.behavior import BehaviorTiming
 from hym.runtime.context import AppContext
-from hym.runtime.safety import AppRiskDetected, AppRiskKind, SafetyLimitExceeded, detect_app_risk
+from hym.runtime.safety import AppRiskDetected, AppRiskKind, SafetyLimitExceeded, detect_app_risk, risk_block_is_active
 from hym.testing import DeterministicRandom, FakeClock, InMemoryStateStore
 
 
@@ -107,6 +107,32 @@ class SafetyTest(unittest.TestCase):
         )
 
         self.assertIsNone(detect_app_risk(observation))
+
+    def test_service_busy_expires_without_releasing_frequency_or_account_blocks(self):
+        observation = Observation(
+            "device-1", ActivityInfo("com.example", "Main"),
+            ui_nodes=(UiNode("1", None, text="活动繁忙，请稍后再试"),),
+        )
+        context, state, clock = self._context(observation)
+        with self.assertRaises(AppRiskDetected):
+            context.actions.observe(include_ui_tree=True, include_screenshot=False)
+        block = state.get(context.namespace, "runtime:risk_block")
+        self.assertEqual(AppRiskKind.SERVICE_BUSY.value, block["kind"])
+        self.assertFalse(block["requires_manual_clear"])
+        self.assertTrue(risk_block_is_active(block, clock.now()))
+        clock.sleep(1800)
+        self.assertFalse(risk_block_is_active(block, clock.now()))
+        for protected in (
+            {"kind": "activity_busy", "requires_manual_clear": True},
+            {"kind": "account_restricted", "requires_manual_clear": False, "expires_at": 0},
+            {"kind": "service_busy", "requires_manual_clear": True, "expires_at": 0},
+            {"kind": "service_busy", "requires_manual_clear": False},
+            {"kind": "service_busy", "requires_manual_clear": False, "expires_at": float('nan')},
+            {"kind": "service_busy", "requires_manual_clear": False, "expires_at": False},
+        ):
+            with self.subTest(block=protected):
+                self.assertTrue(risk_block_is_active(protected, clock.now()))
+        self.assertFalse(risk_block_is_active(None, clock.now()))
 
     def test_runtime_budget_starts_when_app_actually_runs(self):
         observation = Observation("device-1", ActivityInfo("com.example", "Main"))

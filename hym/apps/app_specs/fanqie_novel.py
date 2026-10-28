@@ -388,6 +388,13 @@ def fanqie_novel_spec() -> AppSpec:
             ),
         ),
         check_in=CheckInSpec(
+            rejection_targets=(target(
+                "番茄小说签到请求繁忙",
+                regex_locator("签到繁忙文本", r"^活动繁忙[，,]?请稍后再试$",
+                              region=Rect(.24, .14, .77, .21)),
+                ocr_locator("签到繁忙局部OCR", r"^活动繁忙[，,]?请稍后再试$", mode="regex",
+                            region=Rect(.24, .14, .77, .21), confidence=.45),
+            ),),
             # 真实页面仍显示今日可领时，旧广告提交失败不能冻结整日签到。
             retry_pending_once_if_not_done=True,
             max_transitions=7,

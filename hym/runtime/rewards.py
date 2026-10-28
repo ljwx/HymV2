@@ -249,7 +249,7 @@ class CheckInTask:
         for _ in range(spec.max_transitions + 1):
             # 已提交后允许再次打开结果面板，实际提交阶段始终禁止重放。
             pending_stages = execution.pending_stages()
-            targets = popup_targets + tuple(spec.not_done_targets) + tuple(spec.success_targets) + tuple(spec.passive_success_targets) + tuple(
+            targets = popup_targets + spec.rejection_targets + tuple(spec.not_done_targets) + tuple(spec.success_targets) + tuple(spec.passive_success_targets) + tuple(
                 target
                 for stage in pending_stages
                 for target in (*stage.state_markers, *stage.action_targets)
@@ -263,6 +263,8 @@ class CheckInTask:
                 break
 
             kind, stage, target, resolved = state
+            if kind == "rejected":
+                return self._rejected(context, execution, target, resolved, last_observation)
             if kind == "not_done":
                 decision = execution.observe_not_done(
                     last_observation.observation_id if last_observation else None,
@@ -365,6 +367,21 @@ class CheckInTask:
                     )
                 return StepOutcome.failure(f"签到阶段点击失败: {stage.stage_id}")
             execution.stage_executed(stage)
+            if stage.commit_action and spec.rejection_targets:
+                # 只为声明了瞬时拒绝提示的提交读取一帧；仍保留原有慢设备稳定等待。
+                immediate = context.actions.observe_for(
+                    popup_targets + spec.rejection_targets + spec.not_done_targets + spec.success_targets,
+                    include_screenshot=True,
+                )
+                result = self._match_state(context, spec, (), immediate, committed=True)
+                if result is not None and result[0] in {"rejected", "success"}:
+                    kind, _, target, resolved = result
+                    if kind == "rejected":
+                        return self._rejected(context, execution, target, resolved, immediate)
+                    return self._finish(
+                        context, spec, checkpoint is not DailyActionStatus.CONFIRMED,
+                        target.target_id, evidence_kind="explicit_success", resolved=resolved,
+                    )
             if stage.wait_seconds is None:
                 context.timing.operation_delay()
             else:
@@ -409,6 +426,26 @@ class CheckInTask:
         )
         return artifacts
 
+    @staticmethod
+    def _rejected(context, execution, target, resolved, observation):
+        evidence = resolved.target.evidence if resolved.target else None
+        retry_after = execution.defer_confirmation(
+            reason="应用明确拒绝签到请求", evidence_target_id=target.target_id, evidence=evidence,
+        )
+        outputs = {"reward_state": "unconfirmed", "reason_code": "request_rejected",
+                   "confirmation_retry_after": retry_after, "evidence": evidence}
+        artifacts = context.diagnostics.capture(
+            f"{context.app.app_id}-签到请求被拒绝", observation=observation,
+            metadata=context.diagnostic_metadata("daily", "每日签到", "应用明确拒绝签到请求", 0),
+        )
+        context.emit(
+            "reward.check_in.rejected", "签到请求被拒绝", "应用提示繁忙，停止重复提交并继续其他任务",
+            level=EventLevel.WARNING, workflow_id="daily", step_id="每日签到",
+            status="uncertain", data=outputs, artifacts=artifacts,
+        )
+        return StepOutcome(WorkflowStatus.RETRYABLE_FAILURE, "应用拒绝签到请求，冷却后再确认",
+                           outputs=outputs, artifacts=artifacts)
+
     def _match_state(
         self,
         context: AppContext,
@@ -420,6 +457,10 @@ class CheckInTask:
     ) -> tuple[str, CheckInStageSpec | None, TargetSpec, ResolveResult] | None:
         if observation is None or observation.activity.package_name != self.app_spec.identity.package_name:
             return None
+        if committed:
+            rejection = _resolve_first_in(context, spec.rejection_targets, observation)
+            if rejection is not None:
+                return "rejected", None, rejection[0], rejection[1]
         popups = self.app_spec.navigation.task_intercepts
         for popup in popups:
             if popup.marker is None or not context.actions.resolve_in(popup.marker, observation).found:

@@ -1494,6 +1494,63 @@ def test_fanqie_signin_prefers_the_free_left_choice_over_video_reward(source):
     assert context.daily_value('optional_ad_effort_seconds') is None
 
 
+@pytest.mark.parametrize('response', ['busy', 'immediate_success', 'delayed_success', 'foreign_busy', 'unrelated'])
+def test_fanqie_observes_transient_submission_result_before_waiting(response):
+    def nodes(s):
+        elapsed = (s.clock.now() - s.action_at).total_seconds() if s.action_at else 0
+        if s.taps and response in {'immediate_success', 'delayed_success'}:
+            if response == 'immediate_success' or elapsed >= 2:
+                return (label('done', '今日已签到'),)
+            return ()
+        return (label('panel', '今日签到可领'),
+                replace(label('free', '领294金币'), bounds=Rect(.16, .63, .37, .65)))
+
+    context, session, spec = setup(nodes, spec_factory=fanqie_novel_spec,
+                                   check_in_state_timeout_seconds=0)
+    spec = replace(spec, navigation=replace(spec.navigation, task_intercepts=()),
+                   check_in=replace(spec.check_in, close_target=None))
+    frames = []
+    original = session.observe
+    def observe(request):
+        result = original(request)
+        observation = replace(result.observation, screenshot=ImageFrame(1, 1, b'123'))
+        if session.taps and response == 'foreign_busy':
+            observation = replace(observation, activity=ActivityInfo('other.app', 'Main'))
+        frames.append(observation)
+        return replace(result, observation=observation)
+    session.observe = observe
+
+    def recognize(image, region):
+        elapsed = (session.clock.now() - session.action_at).total_seconds() if session.action_at else 0
+        if session.taps and elapsed < 1 and response in {'busy', 'foreign_busy', 'unrelated'}:
+            return (OcrText('活动繁忙，请稍后再试' if response != 'unrelated' else '活动奖励已领取',
+                            Rect(.25, .16, .74, .19), 1, 'test'),)
+        return ()
+    context.actions.locator = HybridLocator(context.random, ocr_engine=SimpleNamespace(recognize=recognize))
+    capture = Mock(return_value=())
+    context.diagnostics = SimpleNamespace(capture=capture)
+    outcome = CheckInTask(spec, lambda _: True).run(context)
+    rejected = [event for event in context.events.events if event.event_type == 'reward.check_in.rejected']
+    if response == 'busy':
+        assert outcome.outputs['reason_code'] == 'request_rejected'
+        assert outcome.outputs['reward_state'] == 'unconfirmed'
+        assert len(rejected) == 1
+        assert capture.call_args.kwargs['observation'] is frames[-1]
+        assert context.action_records.read('check_in')['correction_attempts'] == 0
+        observations = session.observations
+        assert CheckInTask(spec, lambda _: True).run(context).status is WorkflowStatus.RETRYABLE_FAILURE
+        assert session.observations == observations
+    elif response in {'immediate_success', 'delayed_success'}:
+        assert outcome.status is WorkflowStatus.SUCCESS
+        assert context.daily_action_status('check_in') is DailyActionStatus.CONFIRMED
+    else:
+        assert rejected == []
+        assert context.daily_value('check_in') is None
+    assert session.taps <= 2
+    if response != 'unrelated':
+        assert session.taps == 1
+
+
 @pytest.mark.parametrize('page', ['scrolled', 'preserved', 'foreign', 'unknown'])
 def test_fanqie_balance_only_scrolls_known_task_content_and_preserves_reward_panels(page):
     def nodes(s):

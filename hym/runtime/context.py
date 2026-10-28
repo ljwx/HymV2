@@ -18,7 +18,7 @@ from hym.runtime.action_records import DailyActionRecords, DailyActionStatus
 from hym.runtime.navigation_budget import NavigationBudget
 from hym.runtime.diagnostics import DiagnosticsService
 from hym.runtime.session import DeviceSession
-from hym.runtime.safety import AppRiskDetected, AppRiskSignal, SafetyLimitExceeded
+from hym.runtime.safety import AppRiskDetected, AppRiskKind, AppRiskSignal, SafetyLimitExceeded
 
 if TYPE_CHECKING:
     from hym.runtime.actions import ActionController
@@ -188,17 +188,21 @@ class AppContext:
         return min(configured, float(global_limit))
 
     def block_for_risk(self, signal: AppRiskSignal) -> None:
+        temporary = signal.kind is AppRiskKind.SERVICE_BUSY
         value = {
             "kind": signal.kind.value,
             "evidence": signal.evidence,
             "detected_at": self.timing.clock.now().isoformat(),
-            "requires_manual_clear": True,
+            "requires_manual_clear": not temporary,
         }
+        if temporary:
+            value["expires_at"] = self.timing.clock.now().timestamp() + 1800
         self.state.set(self.namespace, "runtime:risk_block", value)
         self.emit(
             "app.risk.detected",
-            "账号风险拦截",
-            f"检测到 {signal.kind.value}，已停止并冻结该 App 后续任务",
+            "服务繁忙冷却" if temporary else "账号风险拦截",
+            ("应用服务繁忙，停止当前任务并冷却 30 分钟" if temporary
+             else f"检测到 {signal.kind.value}，已停止并冻结该 App 后续任务"),
             level=EventLevel.ERROR,
             status="fatal",
             data=value,
