@@ -49,6 +49,10 @@ _POCO_TREE_RETRY_DELAY_SECONDS = 0.15
 _SCREENSHOT_RETRY_COOLDOWN_SECONDS = 60.0
 
 
+class DeviceSettingNotApplied(RuntimeError):
+    """设备仍可读，但设置未生效；重建输入和观察通道无法解决它。"""
+
+
 def _read_media_volume(device: Any) -> tuple[int, int, int]:
     command = getattr(device, "_hym_media_volume_command", "cmd media_session volume")
     output = str(device.shell(f"{command} --stream 3 --get"))
@@ -430,15 +434,24 @@ class AirtestPocoDeviceAdapter:
                 return
             command = manager.dev._hym_media_volume_command
             manager.dev.shell(f"{command} --stream 3 --set {level}")
-            actual, _, _ = _read_media_volume(manager.dev)
-            if actual != level:
+            def settled_level():
+                actual, _, _ = _read_media_volume(manager.dev)
+                for _ in range(3):
+                    if actual == level or only_if_above and actual <= level:
+                        break
+                    sleep(.15)
+                    actual, _, _ = _read_media_volume(manager.dev)
+                return actual
+
+            actual = settled_level()
+            if actual != level and not (only_if_above and actual <= level):
                 key = "VOLUME_UP" if level > actual else "VOLUME_DOWN"
                 for _ in range(abs(level - actual)):
                     manager.dev.keyevent(key)
-                actual, _, _ = _read_media_volume(manager.dev)
-            if actual != level:
-                raise RuntimeError(f"媒体音量设置未生效: 当前 {actual}，目标 {level}")
-            details.update(actual_level=actual, changed=True)
+                actual = settled_level()
+            details.update(actual_level=actual, changed=actual != before)
+            if actual != level and not (only_if_above and actual <= level):
+                raise DeviceSettingNotApplied(f"媒体音量设置未生效: 当前 {actual}，目标 {level}")
 
         result = self._run_action("set_media_volume", execute)
         return replace(result, data=details)
@@ -731,6 +744,8 @@ class AirtestPocoDeviceAdapter:
         try:
             callback(self._manager)
             return ActionResult.success(operation, started_at=started)
+        except DeviceSettingNotApplied as error:
+            return ActionResult.failure(operation, str(error), started_at=started, retryable=False)
         except Exception as error:
             return ActionResult.failure(operation, str(error), started_at=started, retryable=True)
 

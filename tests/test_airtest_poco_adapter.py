@@ -685,6 +685,38 @@ class AirtestPocoDeviceAdapterTest(unittest.TestCase):
         self.assertTrue(self.adapter.set_media_volume(25, only_if_above=True).succeeded)
         self.assertEqual(["media volume --stream 3 --get"], commands)
 
+    @patch('hym.adapters.airtest_poco.sleep')
+    def test_delayed_volume_update_waits_without_pressing_extra_keys(self, wait):
+        with patch('hym.adapters.airtest_poco._read_media_volume', side_effect=[
+            (4, 0, 15), (4, 0, 15), (3, 0, 15),
+        ]):
+            self.manager.dev._hym_media_volume_command = 'cmd media_session volume'
+            result = self.adapter.set_media_volume(25, only_if_above=True)
+        self.assertTrue(result.succeeded)
+        self.assertEqual(3, result.data['actual_level'])
+        wait.assert_called_once_with(.15)
+        self.assertFalse(any(call[0] == 'keyevent' for call in self.manager.dev.calls))
+
+    @patch('hym.adapters.airtest_poco.sleep')
+    def test_ignored_volume_setting_is_bounded_and_does_not_require_reconnection(self, wait):
+        self.manager.dev._hym_media_volume_command = 'cmd media_session volume'
+        with patch('hym.adapters.airtest_poco._read_media_volume', return_value=(4, 0, 15)) as read:
+            result = self.adapter.set_media_volume(25, only_if_above=True)
+        self.assertFalse(result.succeeded)
+        self.assertFalse(result.retryable)
+        self.assertEqual(4, result.data['actual_level'])
+        self.assertEqual(9, read.call_count)
+        self.assertEqual(6, wait.call_count)
+        self.assertEqual(1, self.manager.dev.calls.count(('keyevent', 'VOLUME_DOWN')))
+
+    def test_volume_ceiling_accepts_a_concurrent_lower_volume_without_raising_it(self):
+        self.manager.dev._hym_media_volume_command = 'cmd media_session volume'
+        with patch('hym.adapters.airtest_poco._read_media_volume', side_effect=[(4, 0, 15), (0, 0, 15)]):
+            result = self.adapter.set_media_volume(25, only_if_above=True)
+        self.assertTrue(result.succeeded)
+        self.assertEqual(0, result.data['actual_level'])
+        self.assertFalse(any(call[0] == 'keyevent' for call in self.manager.dev.calls))
+
     def test_falls_back_to_volume_keys_when_direct_set_is_ignored(self):
         self.manager.dev.apply_direct_volume_set = False
 

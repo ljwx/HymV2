@@ -69,6 +69,20 @@ class DeviceSessionTest(unittest.TestCase):
             session.observe(ObservationRequest())
         self.assertEqual(12, read.call_args.args[0].timeout_seconds)
 
+    def test_unapplied_volume_setting_does_not_reconnect_or_report_launch_success(self):
+        factory = FakeDeviceFactory()
+        events = InMemoryEventSink()
+        session = DeviceSession(DeviceDescriptor('device-1', metadata={'media_volume_max_percent': 25}),
+                                factory, events, FakeClock(), RetrySettings())
+        self.assertTrue(session.connect())
+        session.device.script_action('set_media_volume', ActionResult.failure(
+            'set_media_volume', 'setting ignored', retryable=False))
+        self.assertFalse(session.start_app(AppIdentity('app', 'com.example', 'App')).succeeded)
+        self.assertEqual(1, len(factory.created))
+        self.assertFalse(any(e.event_type == 'device.reconnect.started' for e in events.events))
+        self.assertFalse(any(e.event_type == 'device.volume.checked' and e.status == 'success'
+                             for e in events.events))
+
     def test_observation_cannot_reconnect_and_get_a_new_budget_after_expiry(self):
         clock = FakeClock()
         factory = FakeDeviceFactory()
