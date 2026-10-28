@@ -2798,6 +2798,36 @@ def test_system_shortcut_prompt_is_cancelled_before_returning_to_app():
     assert session.backs == 0
 
 
+@pytest.mark.parametrize('source', ['native', 'ocr', 'foreign'])
+def test_task_restoration_accepts_already_arrived_wallet_without_missing_entry_retries(source):
+    context, session, spec = setup(lambda s: (
+        (label('wallet', '精选福利'),) if s.phase and source != 'ocr' else ()
+    ), spec_factory=baidu_audio_spec, page_ready_timeout_seconds=0)
+    spec = replace(spec, navigation=replace(spec.navigation, home_intercepts=(),
+                   task_intercepts=(), task_preserve=()))
+    original = session.observe
+    def observe(request):
+        result = original(request)
+        if source == 'ocr' and request.include_screenshot:
+            return replace(result, observation=replace(result.observation, screenshot=ImageFrame(1, 1, b'123')))
+        return result
+    session.observe = observe
+    context.actions.locator = HybridLocator(context.random, ocr_engine=SimpleNamespace(recognize=lambda *_: (
+        (OcrText('精选福利', Rect(.1, .2, .4, .25), 1, 'test'),) if session.phase else ()
+    )))
+    def restore(*args, **kwargs):
+        session.phase = 1
+        if source == 'foreign':
+            session.activity = ActivityInfo('other.app', 'Main')
+        return True
+    with patch.object(NavigationController, 'go_home', side_effect=restore) as home:
+        assert NavigationController(spec).go_task_page(context) is (source != 'foreign')
+    assert session.taps == session.backs == 0
+    if source != 'foreign':
+        assert home.call_count == 1
+        assert not any(e.event_type == 'navigation.task_entry.retrying' for e in context.events.events)
+
+
 @pytest.mark.parametrize('persistent', [False, True])
 def test_last_home_attempt_rechecks_after_cancelling_shortcut_but_stays_bounded(persistent):
     context, session, spec = setup(lambda s: (

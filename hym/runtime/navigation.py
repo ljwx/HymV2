@@ -449,7 +449,24 @@ class NavigationController:
                     status="recovering",
                     data={"attempt": entry_attempt},
                 )
-            if not context.actions.tap_target(navigation.task_entry, timeout=2.0):
+            # 复用入口定位刚读的一帧：恢复/关闭广告后可能已在任务页，
+            # 选中底栏会把“领现金”变成金币数，此时无需再次点击入口。
+            budget = getattr(context, "navigation_budget", None)
+            if budget is None:
+                entered = context.actions.tap_target(navigation.task_entry, timeout=2.0)
+            else:
+                previous = budget.last_observation
+                entry = context.actions.resolve(navigation.task_entry, timeout=2.0)
+                current = budget.last_observation
+                if current is not None and current is not previous:
+                    arrived = context.actions.match_page(
+                        task_page, observation=current, visual_fallback=not entry.found,
+                    )
+                    if arrived.matched:
+                        settled = self._dismiss_then_match_task_page(context, task_page, page_result=arrived)
+                        return self._task_page_result(settled)
+                entered = entry.found and entry.target is not None and context.actions.tap_resolved(entry.target)
+            if not entered:
                 continue
             # 入口点击后直接等目标内容，快页面不支付固定等待成本。
             page_result = self._dismiss_then_match_task_page(context, task_page)
