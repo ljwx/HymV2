@@ -56,6 +56,28 @@ class StubOcrEngine:
 
 
 class ActionControllerTest(unittest.TestCase):
+    def test_unavailable_visual_observation_emits_the_actual_cause_without_accepting_a_page(self):
+        session = StubSession()
+        session.observe = Mock(return_value=ObservationResult(
+            ActionStatus.UNAVAILABLE, message='本次观察没有取得可用 UI 树或截图', retryable=False,
+            metadata={'failure_kind': 'empty_visual_observation', 'package_name': 'com.example',
+                      'activity': 'PlayerActivity', 'warnings': ('截图失败: zero bytes',)},
+        ))
+        random = DeterministicRandom()
+        events = InMemoryEventSink()
+        context = AppContext(
+            app=AppIdentity('app', 'com.example', '示例'), settings=AppRunSettings('app'),
+            session=session, timing=BehaviorTiming(BehaviorSettings(), FakeClock(), random),
+            random_source=random, state=InMemoryStateStore(), events=events, diagnostics=StubDiagnostics(),
+        )
+        actions = ActionController(context, HybridLocator(random))
+        self.assertIsNone(actions.observe(include_ui_tree=True, include_screenshot=True))
+        session.observe.assert_called_once()
+        event = next(event for event in events.events if event.event_type == 'observation.failed')
+        self.assertEqual('PlayerActivity', event.data['activity'])
+        self.assertEqual(('截图失败: zero bytes',), event.data['warnings'])
+        self.assertTrue(event.data['include_screenshot'])
+
     def test_resolved_and_located_taps_share_one_dispatch_and_preserve_actual_input_evidence(self):
         for resolved_api in (False, True):
             for succeeded in (False, True):

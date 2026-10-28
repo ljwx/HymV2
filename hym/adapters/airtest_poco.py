@@ -668,6 +668,10 @@ class AirtestPocoDeviceAdapter:
                 if (request.include_ui_tree or request.include_screenshot) and not ui_nodes and screenshot is None:
                     return ObservationResult(
                         ActionStatus.UNAVAILABLE, message="本次观察没有取得可用 UI 树或截图", retryable=False,
+                        metadata={"failure_kind": "empty_visual_observation",
+                                  "package_name": activity.package_name,
+                                  "activity": activity.activity_name,
+                                  "warnings": tuple(warnings), "phase_seconds": phase_seconds},
                     )
             observation = Observation(
                 device_id=self.descriptor.device_id,

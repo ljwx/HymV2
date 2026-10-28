@@ -64,6 +64,24 @@ def test_expired_adb_observation_is_not_retried_or_reported_as_empty_success():
     assert not result.retryable and result.observation is None
     assert run.call_count == 1
 
+
+def test_empty_visual_failure_retains_foreground_and_screenshot_cause_without_faking_a_page():
+    manager = StubManager()
+    adapter = AirtestPocoDeviceAdapter(DeviceDescriptor('device-1'), manager=manager)
+    from hym.core.models import ActivityInfo
+    activity = ActivityInfo('com.example', 'com.example.PlayerActivity')
+    with patch.object(adapter, '_read_activity', return_value=activity), patch.object(
+        adapter, '_dump_application_tree', return_value=[],
+    ), patch.object(adapter, '_capture_screenshot', side_effect=ValueError('screencap returned zero bytes')):
+        result = adapter.observe(ObservationRequest(include_ui_tree=True, include_screenshot=True,
+                                                   timeout_seconds=2))
+    assert result.status is ActionStatus.UNAVAILABLE and not result.retryable
+    assert result.observation is None
+    assert result.metadata['package_name'] == 'com.example'
+    assert result.metadata['activity'] == activity.activity_name
+    assert any('screencap returned zero bytes' in warning for warning in result.metadata['warnings'])
+    assert not any(call[0] in {'keyevent', 'touch', 'swipe', 'disconnect'} for call in manager.dev.calls)
+
 from hym.adapters.airtest_poco import AirtestPocoDeviceAdapter, create_legacy_device_manager, _decode_png_frame
 from hym.core.models import (
     ActionStatus,

@@ -430,6 +430,11 @@ class ActionController:
             level=EventLevel.WARNING,
             status=result.status.value,
             data={"duration_seconds": round((self.context.timing.clock.now() - started).total_seconds(), 3),
+                  "include_ui_tree": include_ui_tree, "include_screenshot": include_screenshot,
+                  "failure_kind": result.metadata.get("failure_kind"),
+                  "package_name": result.metadata.get("package_name"),
+                  "activity": result.metadata.get("activity"),
+                  "warnings": result.metadata.get("warnings", ()),
                   "phase_seconds": result.metadata.get("phase_seconds", {}),
                   "timeout_seconds": result.metadata.get("timeout_seconds")},
         )
