@@ -24,6 +24,11 @@ def finish_cycle(session, jobs: Sequence[Any], trace_id: str, emit_worker: Calla
         else:
             failed.append(app.display_name)
 
+    # 应用运行中仍可能抬高音量；全部停止后再检查一次，随后保持锁屏收尾。
+    if jobs and (check_volume := getattr(session, "check_media_volume", None)):
+        volume = check_volume(jobs[-1].plugin.spec.identity, phase="cycle_cleanup")
+        if not volume.succeeded:
+            failed.append("媒体音量")
     locked = session.press(SystemKey.SLEEP)
     if not locked.succeeded:
         failed.append("锁屏")

@@ -10,6 +10,31 @@ from hym.testing import FakeClock, FakeDeviceFactory
 
 
 class DeviceSessionTest(unittest.TestCase):
+    def test_cycle_rechecks_volume_after_apps_stop_and_locks_even_if_setting_is_rejected(self):
+        from hym.runtime.cycle_support import finish_cycle
+        for rejected in (False, True):
+            with self.subTest(rejected=rejected):
+                events = InMemoryEventSink()
+                factory = FakeDeviceFactory()
+                session = DeviceSession(DeviceDescriptor('device-1', metadata={'media_volume_max_percent': 25}),
+                                        factory, events, FakeClock(), RetrySettings())
+                self.assertTrue(session.connect())
+                if rejected:
+                    session.device.script_action('set_media_volume', ActionResult.failure(
+                        'set_media_volume', 'setting ignored', retryable=False,
+                    ))
+                app = AppIdentity('app', 'com.example', '示例')
+                job = SimpleNamespace(plugin=SimpleNamespace(spec=SimpleNamespace(identity=app)))
+                cleanup_events = []
+                issues = finish_cycle(session, [job], 'cleanup', lambda *args, **kwargs: cleanup_events.append(kwargs))
+                self.assertEqual(int(rejected), issues)
+                self.assertEqual(['connect', 'stop_app', 'set_media_volume', 'press'],
+                                 [operation.name for operation in session.device.operations])
+                volume_event = next(event for event in events.events if event.event_type == 'device.volume.checked')
+                self.assertEqual('cycle_cleanup', volume_event.data['phase'])
+                self.assertEqual('partial' if rejected else 'success', cleanup_events[0]['status'])
+                self.assertEqual(1, len(factory.created))
+
     def test_launch_popup_completion_rechecks_volume_after_delayed_app_initialization(self):
         from hym.apps.catalog import kuaishou_spec
         from hym.apps.daily import DailyTaskSet, DailyWorkflowBuilder

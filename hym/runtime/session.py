@@ -206,17 +206,18 @@ class DeviceSession:
         return result if volume.succeeded else volume
 
     def check_media_volume(self, app: AppIdentity, *, phase: str = "launch_requested") -> ActionResult:
-        """启动请求及加载完成共用上限检查，保留原有更低的媒体音量。"""
+        """启动和收尾共用上限检查，保留原有更低的媒体音量。"""
         maximum = self.descriptor.metadata.get("media_volume_max_percent")
         if maximum is None:
             return ActionResult.success("check_media_volume")
         volume = self._perform(
             lambda device: device.set_media_volume(int(maximum), only_if_above=True), retry_action=True,
         )
+        label = "任务收尾" if phase == "cycle_cleanup" else f"{app.display_name}启动后"
         self._emit(
-            "device.volume.checked", "启动后检查音量",
-            f"{app.display_name}启动后媒体音量已限制到 {maximum}% 以内" if volume.succeeded
-            else f"{app.display_name}启动后音量检查失败: {volume.message}",
+            "device.volume.checked", "收尾检查音量" if phase == "cycle_cleanup" else "启动后检查音量",
+            f"{label}媒体音量已限制到 {maximum}% 以内" if volume.succeeded
+            else f"{label}音量检查失败: {volume.message}",
             level=EventLevel.INFO if volume.succeeded else EventLevel.WARNING,
             status=volume.status.value, data={"app_id": app.app_id, "phase": phase, **volume.data},
         )
