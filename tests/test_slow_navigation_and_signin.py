@@ -18,6 +18,7 @@ from hym.core.config import AppRunSettings, BehaviorSettings
 from hym.core.events import InMemoryEventSink
 from hym.core.models import ActionResult, ActionStatus, ActivityInfo, ArtifactRef, DeviceDescriptor, ImageFrame, Observation, ObservationResult, OcrText, Point, Rect, UiNode, WorkflowStatus
 from hym.locators.hybrid import HybridLocator
+from hym.core.pages import PageSpec
 from hym.runtime.actions import ActionController
 from hym.runtime.behavior import BehaviorTiming
 from hym.runtime.context import AppContext, DailyActionStatus
@@ -2776,6 +2777,40 @@ def test_system_shortcut_prompt_is_cancelled_before_returning_to_app():
     session.observe = observe
     assert NavigationController(spec).go_task_page(context)
     assert session.taps == 1
+    assert session.backs == 0
+
+
+@pytest.mark.parametrize('persistent', [False, True])
+def test_last_home_attempt_rechecks_after_cancelling_shortcut_but_stays_bounded(persistent):
+    context, session, spec = setup(lambda s: (
+        (label('title', '添加到主屏幕'), label('cancel', '取消'))
+        if persistent or s.taps == 0 else (label('home', '明确首页'),)
+    ))
+    marker = text_target('test home', '明确首页')
+    spec = replace(spec, navigation=replace(spec.navigation, home_attempts=1,
+                   home_marker=marker, home_page=PageSpec('test.home', spec.identity.package_name, (marker,))))
+    assert NavigationController(spec).go_home(context) is not persistent
+    assert session.taps == (4 if persistent else 1)
+    assert session.observations == (4 if persistent else 2)
+    assert session.backs == 0
+
+
+@pytest.mark.parametrize('foreground', ['app', 'launcher', 'foreign'])
+def test_kuaishou_final_header_handles_late_shortcut_before_business_layer(foreground):
+    context, session, spec = setup(lambda s: (
+        TASK + (label('title', '添加到主屏幕'), label('cancel', '取消'),
+                label('signin', description='看视频1分钟签到')) if not s.taps else TASK
+    ))
+    original = session.observe
+    def observe(request):
+        session.activity = ActivityInfo(
+            spec.identity.package_name if session.taps or foreground == 'app'
+            else 'com.huawei.android.launcher' if foreground == 'launcher' else 'other.app', 'Main')
+        return original(request)
+    session.observe = observe
+    with patch.object(NavigationController, 'go_task_page', return_value=True):
+        assert KuaishouNavigationController(spec).go_task_page(context) is (foreground != 'foreign')
+    assert session.taps == int(foreground != 'foreign')
     assert session.backs == 0
 
 

@@ -172,7 +172,19 @@ class NavigationController:
         unexpected_activity = ""
         unexpected_activity_count = 0
         logged_transient_activities: set[str] = set()
-        for _ in range(navigation.home_attempts):
+        attempts = popup_rechecks = 0
+
+        def after_popup(target_id):
+            nonlocal attempts, popup_rechecks
+            self.emit_popup_dismissed(context, target_id)
+            # 关闭干扰后要再看实际来源页；最多三次，不重置导航总预算。
+            if popup_rechecks < 3:
+                attempts -= 1
+                popup_rechecks += 1
+            context.timing.operation_delay()
+
+        while attempts < navigation.home_attempts:
+            attempts += 1
             page_result = context.actions.match_page(
                 home_page,
                 extra_targets=home_targets,
@@ -192,8 +204,7 @@ class NavigationController:
             if observation is not None:
                 permission_id = self.dismiss_optional_permission(context, observation)
                 if permission_id is not None:
-                    self.emit_popup_dismissed(context, permission_id)
-                    context.timing.operation_delay()
+                    after_popup(permission_id)
                     continue
                 if observation.activity.package_name in _LAUNCHER_PACKAGES and observation.screenshot is None:
                     observation = context.actions.with_screenshot(observation) or observation
@@ -222,8 +233,7 @@ class NavigationController:
                             context, tuple(p for p in home_intercepts if p.marker is not None), observation,
                         )
                 if closed is not None:
-                    self.emit_popup_dismissed(context, closed)
-                    context.timing.operation_delay()
+                    after_popup(closed)
                     continue
             if self._foreground_left_app(observation):
                 if relaunched:
@@ -300,8 +310,7 @@ class NavigationController:
                         context, tuple(p for p in home_intercepts if p.marker is not None), observation,
                     )
                     if closed is not None:
-                        self.emit_popup_dismissed(context, closed)
-                        context.timing.operation_delay()
+                        after_popup(closed)
                         continue
 
             if page_result.matched and observation is not None:
@@ -325,8 +334,7 @@ class NavigationController:
                     observation,
                 )
                 if target_id is not None:
-                    self.emit_popup_dismissed(context, target_id)
-                    context.timing.operation_delay()
+                    after_popup(target_id)
                     continue
                 # 任务页常与首页共用 Activity，先点底栏，避免连续返回。
                 if not home_tab_attempted:
@@ -721,6 +729,17 @@ class NavigationController:
         if close is not None and context.actions.tap_resolved(close):
             return close.target_id
         return None
+
+    def dismiss_system_prompt(self, context: AppContext, observation: Observation) -> bool:
+        """App 最终验收遇到迟到的主屏幕添加层时，复用系统规则并重新验收。"""
+        if observation.activity.package_name not in {self.spec.identity.package_name, *_LAUNCHER_PACKAGES}:
+            return False
+        target_id = self.dismiss_popup_in(context, (_SHORTCUT_PROMPT,), observation)
+        if target_id is None:
+            return False
+        self.emit_popup_dismissed(context, target_id)
+        context.timing.operation_delay()
+        return True
 
     @staticmethod
     def find_preserved_layer(

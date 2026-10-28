@@ -864,7 +864,11 @@ class KuaishouNavigationController(NavigationController):
             observation = context.actions.observe_for(
                 (sticky, navigation.task_marker, *navigation.task_preserve), include_screenshot=True,
             )
-            if observation is None or observation.activity.package_name != self.spec.identity.package_name:
+            if observation is None:
+                return False
+            if self.dismiss_system_prompt(context, observation):
+                continue
+            if observation.activity.package_name != self.spec.identity.package_name:
                 return False
             if self.find_preserved_layer(context, navigation.task_preserve, observation) is not None:
                 return True
