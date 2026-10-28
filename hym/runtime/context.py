@@ -372,10 +372,11 @@ class AppContext:
             },
         )
 
-    def record_locator_result(self, target_id: str, result: ResolveResult) -> None:
+    def record_locator_result(self, target_id: str, result: ResolveResult, *, observation_id: str | None = None) -> None:
         self.recent_locator_attempts.append(
             {
                 "target_id": target_id,
+                "observation_id": observation_id or (result.target.observation_id if result.target else None),
                 "found": result.found,
                 "message": result.message,
                 "attempts": [

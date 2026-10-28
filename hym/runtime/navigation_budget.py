@@ -75,9 +75,11 @@ def capture_navigation_failure(context, *, operation: str):
     if observation is not None and diagnostics is not None:
         data["observation_id"] = observation.observation_id
         try:
+            metadata = context.diagnostic_metadata("daily", "navigation", "页面恢复失败", 0)
+            metadata.update(operation=operation, observation_id=observation.observation_id)
             artifacts = diagnostics.capture(
                 f"{context.app.app_id}-导航失败", observation=observation,
-                metadata={"operation": operation, "observation_id": observation.observation_id},
+                metadata=metadata,
             )
         except Exception as error:
             data["diagnostic_error"] = str(error)

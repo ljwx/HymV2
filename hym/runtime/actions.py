@@ -47,7 +47,7 @@ class ActionController:
                     continue
                 result = self.locator.resolve(candidate, observation)
                 latest = _combine_results(latest, result)
-                self.context.record_locator_result(target.target_id, latest)
+                self.context.record_locator_result(target.target_id, latest, observation_id=observation.observation_id)
                 if latest.found:
                     self._log_resolution(target, latest)
                     return latest
@@ -78,7 +78,7 @@ class ActionController:
             return None
         for target in targets:
             result = self.locator.resolve(target, observation)
-            self.context.record_locator_result(target.target_id, result)
+            self.context.record_locator_result(target.target_id, result, observation_id=observation.observation_id)
             if result.found:
                 self._log_resolution(target, result)
                 return target, result
@@ -86,7 +86,7 @@ class ActionController:
 
     def resolve_in(self, target: TargetSpec, observation: Observation) -> ResolveResult:
         result = self.locator.resolve(target, observation)
-        self.context.record_locator_result(target.target_id, result)
+        self.context.record_locator_result(target.target_id, result, observation_id=observation.observation_id)
         if result.found:
             self._log_resolution(target, result)
         return result

@@ -130,6 +130,8 @@ def test_exhausted_navigation_also_retains_its_original_frame_and_reuses_evidenc
     context.actions = ActionController(context, HybridLocator(context.random))
     def exhausted(self, current, **kwargs):
         current.actions.observe(include_ui_tree=True, include_screenshot=False)
+        current.actions.resolve_in(target('missing target', text_locator('missing text', '不存在的目标')), observation)
+        current.recent_input_actions.append({'target_id': 'prior input', 'status': 'success'})
         return NavigationResult(NavigationStatus.EXHAUSTED, '无法恢复来源页')
     with patch.object(NavigationController, '_go_task_page', exhausted):
         assert not NavigationController(douyin_spec()).go_task_page(context)
@@ -137,6 +139,10 @@ def test_exhausted_navigation_also_retains_its_original_frame_and_reuses_evidenc
     assert context.session.observe.call_count == 1
     context.diagnostics.capture.assert_called_once()
     assert context.diagnostics.capture.call_args.kwargs['observation'] is observation
+    metadata = context.diagnostics.capture.call_args.kwargs['metadata']
+    assert metadata['recent_locator_attempts'][-1]['observation_id'] == observation.observation_id
+    assert metadata['recent_locator_attempts'][-1]['found'] is False
+    assert metadata['recent_input_actions'][-1]['target_id'] == 'prior input'
     event = next(e for e in context.events.events if e.event_type == 'navigation.task.failed')
     assert event.data['navigation_status'] == 'exhausted'
     assert event.data['observation_id'] == observation.observation_id
