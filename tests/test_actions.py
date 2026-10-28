@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import Mock
 
 from hym.core.config import AppRunSettings, BehaviorSettings
 from hym.core.events import InMemoryEventSink
@@ -16,7 +17,7 @@ from hym.core.models import (
     Rect,
     UiTreeSource,
 )
-from hym.core.targets import LocatorKind, LocatorSpec, TargetSpec
+from hym.core.targets import LocatorKind, LocatorSpec, TargetSpec, ResolvedTarget, ResolveResult, ResolveStatus
 from hym.locators.hybrid import HybridLocator
 from hym.runtime.actions import ActionController
 from hym.runtime.behavior import BehaviorTiming
@@ -55,6 +56,38 @@ class StubOcrEngine:
 
 
 class ActionControllerTest(unittest.TestCase):
+    def test_resolved_and_located_taps_share_one_dispatch_and_preserve_actual_input_evidence(self):
+        for resolved_api in (False, True):
+            for succeeded in (False, True):
+                with self.subTest(resolved_api=resolved_api, succeeded=succeeded):
+                    random = DeterministicRandom()
+                    session = StubSession()
+                    session.tap = Mock(return_value=(ActionResult.success('tap') if succeeded else
+                                                     ActionResult.failure('tap', 'input failed', retryable=False)))
+                    context = AppContext(
+                        app=AppIdentity('app', 'com.example', '示例'), settings=AppRunSettings('app'),
+                        session=session, timing=BehaviorTiming(BehaviorSettings(), FakeClock(), random),
+                        random_source=random, state=InMemoryStateStore(), events=InMemoryEventSink(),
+                        diagnostics=StubDiagnostics(),
+                    )
+                    actions = ActionController(context, HybridLocator(random))
+                    resolved = ResolvedTarget('claim', 'ocr', Point(.27, .64), .9, 'before-submit',
+                                              bounds=Rect(.10, .60, .45, .68))
+                    actions.resolve = Mock(return_value=ResolveResult(ResolveStatus.FOUND, resolved))
+                    result = (actions.tap_resolved(resolved) if resolved_api else actions.tap_target(
+                        TargetSpec('claim', (LocatorSpec('ocr', LocatorKind.OCR_TEXT, '领取'),))))
+                    self.assertEqual(succeeded, result)
+                    session.tap.assert_called_once()
+                    self.assertEqual([], session.requests)
+                    evidence = context.diagnostic_metadata('daily', 'signin', 'failure', 1)['recent_input_actions']
+                    self.assertEqual(1, len(evidence))
+                    point, duration = session.tap.call_args.args
+                    self.assertEqual({'x': point.x, 'y': point.y}, evidence[0]['point'])
+                    self.assertEqual(duration, evidence[0]['duration_seconds'])
+                    self.assertEqual('before-submit', evidence[0]['observation_id'])
+                    self.assertEqual(succeeded, evidence[0]['status'] == 'success')
+                    self.assertEqual(1, sum(e.event_type == 'action.tap.finished' for e in context.events.events))
+
     def test_observation_aborts_after_device_reconnect_is_exhausted(self):
         class DisconnectedSession(StubSession):
             connection_exhausted = True

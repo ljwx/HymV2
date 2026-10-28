@@ -57,6 +57,7 @@ class AppContext:
         self.action_records = DailyActionRecords(self)
         self.events = events
         self.diagnostics = diagnostics
+        self.recent_input_actions = deque(maxlen=20)
         self.diagnostic_failure_threshold = diagnostic_failure_threshold
         self.cycle_id = cycle_id or uuid4().hex
         self.app_run_id = app_run_id or uuid4().hex
@@ -434,6 +435,7 @@ class AppContext:
             "message": message,
             "consecutive_failure_count": failure_count,
             "recent_locator_attempts": list(self.recent_locator_attempts),
+            "recent_input_actions": list(self.recent_input_actions),
         }
 
     def emit(

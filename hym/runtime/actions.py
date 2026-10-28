@@ -309,7 +309,22 @@ class ActionController:
     def tap_resolved(self, target: ResolvedTarget) -> bool:
         self.context.enforce_action_limit("tap")
         point = self._touch_point(target)
-        return self.context.session.tap(point, self.context.timing.touch_duration()).succeeded
+        duration = self.context.timing.touch_duration()
+        action = self.context.session.tap(point, duration)
+        details = {
+            "operation": "tap", "target_id": target.target_id,
+            "strategy_id": target.strategy_id, "confidence": target.confidence,
+            "observation_id": target.observation_id,
+            "point": {"x": point.x, "y": point.y}, "duration_seconds": duration,
+            "status": action.status.value, "message": action.message,
+            "occurred_at": self.context.timing.clock.now().isoformat(),
+        }
+        self.context.recent_input_actions.append(details)
+        self.context.emit(
+            "action.tap.finished", "点击动作完成", f"点击目标: {target.target_id}",
+            level=EventLevel.DEBUG, status=action.status.value, data=details,
+        )
+        return action.succeeded
 
     def exists(self, target: TargetSpec, timeout: float = 1.0) -> bool:
         return self.resolve(target, timeout).found
@@ -338,22 +353,7 @@ class ActionController:
                     },
                 )
             return False
-        point = self._touch_point(result.target)
-        self.context.enforce_action_limit("tap")
-        action = self.context.session.tap(point, self.context.timing.touch_duration())
-        self.context.emit(
-            "action.tap.finished",
-            "点击动作完成",
-            f"点击目标: {target.target_id}",
-            level=EventLevel.DEBUG,
-            status=action.status.value,
-            data={
-                "target_id": target.target_id,
-                "strategy_id": result.target.strategy_id,
-                "confidence": result.target.confidence,
-            },
-        )
-        return action.succeeded
+        return self.tap_resolved(result.target)
 
     def observe_for(
         self,
