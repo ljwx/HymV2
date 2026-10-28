@@ -81,8 +81,13 @@ def main(argv: list[str] | None = None) -> int:
                 print("  执行: " + (" → ".join(step.step_id for step in preview.definition.steps) or "不执行任何步骤"))
                 print("  可选业务步骤: " + "、".join(preview.available_steps))
                 if isinstance(app.flow_steps, tuple):
+                    daily_content_limit = app.options.get("daily_content_time_budget_seconds")
+                    daily_content_label = (
+                        "未设置" if daily_content_limit is None else f"{daily_content_limit} 秒/天"
+                    )
                     print(
                         f"  浏览预算: {app.options.get('content_time_budget_seconds', 180)} 秒/轮；"
+                        f"每日浏览上限: {daily_content_label}；"
                         f"额外广告预算: {app.options.get('optional_ad_time_budget_seconds', 90)} 秒/天；"
                         f"导航总时限: {app.options.get('navigation_timeout_seconds', 60)} 秒/次；"
                         f"效率控制: {'开' if app.options.get('reward_efficiency_enabled', True) else '关'}"

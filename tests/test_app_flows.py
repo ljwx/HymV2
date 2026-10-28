@@ -266,6 +266,10 @@ def test_all_shipped_reward_flows_preserve_current_default_steps(registry):
     raw = json.loads((root / "config" / "app-flows.json").read_text(encoding="utf-8"))
     assert set(raw["apps"]) == set(registry.app_ids())
     configured = {"device": set(registry.app_ids())}
+    configured.update({
+        device.descriptor.device_id: {app.app_id for app in device.apps}
+        for device in load_runtime_settings(root / "config" / "automation.json").devices
+    })
     flows = load_app_flows(root / "config" / "app-flows.json", configured)
     for app_id in registry.app_ids():
         plugin = registry.get(app_id)

@@ -106,5 +106,14 @@
       "steps": ["每日签到", "浏览内容", "领取天天金币", "领取已达标奖励", "记录余额", "更新提现信息"]
     }
   },
-  "devices": {}
+  "devices": {
+    "P7C0218124002089": {
+      "apps": {
+        "hema_theater": {
+          "description": "老机后续轮次未见增量，保留领奖并缩短每日浏览投入",
+          "options": {"daily_content_time_budget_seconds": 180}
+        }
+      }
+    }
+  }
 }
