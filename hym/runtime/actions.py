@@ -31,6 +31,7 @@ class ActionController:
     def __init__(self, context: AppContext, locator: LocatorPort) -> None:
         self.context = context
         self.locator = locator
+        self._visual_read_failed = False
 
     def resolve(self, target: TargetSpec, timeout: float = 2.0) -> ResolveResult:
         if timeout > 0:
@@ -139,6 +140,7 @@ class ActionController:
                 if result is not None:
                     return result
             if (visual_needed and (observation is None or observation.screenshot is None)
+                    and not self._visual_read_failed
                     and (clock.now() >= next_visual or clock.now() >= deadline)):
                 observation = self.with_screenshot(observation)
                 if observation is not None:
@@ -399,6 +401,12 @@ class ActionController:
                 ui_tree_source=ui_tree_source,
                 timeout_seconds=read_timeout,
             )
+        )
+        # 原生观察可能已经因空树降级截图；同一轮不要立即重做已失败的截图。
+        # 下一个轮询仍会重新读，Activity 单独观察也不会沿用本次失败。
+        self._visual_read_failed = (
+            not result.succeeded
+            and result.metadata.get("failure_kind") == "empty_visual_observation"
         )
         if result.succeeded:
             observation = result.observation

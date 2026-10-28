@@ -56,6 +56,39 @@ class StubOcrEngine:
 
 
 class ActionControllerTest(unittest.TestCase):
+    def test_empty_tree_screenshot_failure_retries_after_poll_instead_of_capturing_twice(self):
+        clock = FakeClock()
+        session = StubSession()
+        empty = ObservationResult(
+            ActionStatus.UNAVAILABLE, retryable=False,
+            metadata={'failure_kind': 'empty_visual_observation'},
+        )
+        ready = ObservationResult(ActionStatus.SUCCESS, Observation(
+            'device-1', ActivityInfo('com.example', 'Main'),
+            screenshot=ImageFrame(1, 1, b'\0\0\0'),
+            ocr_texts=(OcrText('签到', Rect(.4, .4, .6, .6), .99, '测试OCR'),),
+        ))
+        attempts = []
+        def observe(request):
+            attempts.append(clock.now())
+            return ready if len(attempts) == 3 else empty
+        session.observe = observe
+        random = DeterministicRandom()
+        context = AppContext(
+            app=AppIdentity('app', 'com.example', '示例'), settings=AppRunSettings('app'),
+            session=session, timing=BehaviorTiming(BehaviorSettings(), clock, random),
+            random_source=random, state=InMemoryStateStore(), events=InMemoryEventSink(),
+            diagnostics=StubDiagnostics(),
+        )
+        actions = ActionController(context, HybridLocator(random, ocr_engine=StubOcrEngine()))
+        result = actions.resolve(TargetSpec('签到', (
+            LocatorSpec('签到OCR', LocatorKind.OCR_TEXT, '签到'),
+        )), timeout=1)
+        self.assertTrue(result.found)
+        self.assertEqual(3, len(attempts))
+        self.assertTrue(all((later - earlier).total_seconds() >= .4
+                            for earlier, later in zip(attempts, attempts[1:])))
+
     def test_unavailable_visual_observation_emits_the_actual_cause_without_accepting_a_page(self):
         session = StubSession()
         session.observe = Mock(return_value=ObservationResult(
