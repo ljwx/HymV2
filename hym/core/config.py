@@ -442,7 +442,7 @@ def _validate_devices(devices: tuple[DeviceRunSettings, ...]) -> None:
 
 def _validate_app_options(app: AppRunSettings) -> None:
     for key, value in app.options.items():
-        if key in {"content_time_budget_seconds", "optional_ad_time_budget_seconds",
+        if key in {"content_time_budget_seconds", "daily_content_time_budget_seconds", "optional_ad_time_budget_seconds",
                    "optional_ad_max_seconds", "minimum_optional_ad_coins_per_minute"}:
             if not math.isfinite(float(value)) or float(value) < 0:
                 raise ValueError(f"应用 {app.app_id} 的奖励效率配置 {key} 必须是非负有限数")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+import math
 import re
 from typing import TYPE_CHECKING, Callable
 
@@ -33,10 +34,40 @@ class ContentBudget:
     started: float
     seconds: float
     reported: bool = False
+    daily_limit: float | None = None
+    charged_seconds: float = 0.0
+
+    def settle(self) -> None:
+        """安全点及任务退出时计入实际耗时，重试与新进程共用当天额度。"""
+        if self.daily_limit is None or not efficiency_enabled(self.context):
+            return
+        elapsed = max(0.0, _active_seconds(self.context) - self.started)
+        extra = elapsed - self.charged_seconds
+        if extra <= 0:
+            return
+        spent = self._daily_spent()
+        if spent is None:
+            return  # 损坏的记录保留，不能覆盖成零后重新放行。
+        self.context.mark_daily("content_effort_seconds", spent + extra)
+        self.charged_seconds = elapsed
+
+    def _daily_spent(self) -> float | None:
+        record = self.context.daily_value("content_effort_seconds")
+        if record is None:
+            return 0.0
+        value = record.get("value") if isinstance(record, dict) else None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return float(value) if math.isfinite(value) and value >= 0 else None
 
     @property
     def remaining(self) -> float:
-        return max(0.0, self.seconds - max(0.0, _active_seconds(self.context) - self.started))
+        remaining = max(0.0, self.seconds - max(0.0, _active_seconds(self.context) - self.started))
+        if self.daily_limit is not None and efficiency_enabled(self.context):
+            self.settle()
+            spent = self._daily_spent()
+            remaining = min(remaining, 0.0 if spent is None else max(0.0, self.daily_limit - spent))
+        return remaining
 
     def allows(self, next_seconds: float = 0.0) -> bool:
         if not efficiency_enabled(self.context):
@@ -46,9 +77,10 @@ class ContentBudget:
             self.reported = True
             self.context.emit(
                 "reward.effort.content.stopped", "浏览时间止损",
-                "本轮浏览预算不足以继续，转去领取已获得的奖励",
+                "本轮或当天浏览预算不足以继续，转去领取已获得的奖励",
                 workflow_id="daily", step_id="浏览内容", status="skipped",
-                data={"budget_seconds": self.seconds, "remaining_seconds": round(self.remaining, 2)},
+                data={"budget_seconds": self.seconds, "daily_budget_seconds": self.daily_limit,
+                      "remaining_seconds": round(self.remaining, 2)},
             )
         return allowed
 
@@ -58,8 +90,10 @@ def content_budget(context: AppContext) -> ContentBudget:
     if budget is None:
         if not getattr(context, "_run_budget_started", False) and callable(getattr(context, "start_run_budget", None)):
             context.start_run_budget()
+        daily_limit = context.option("daily_content_time_budget_seconds", None)
         budget = ContentBudget(context, _active_seconds(context),
-                               float(context.option("content_time_budget_seconds", 180.0)))
+                               float(context.option("content_time_budget_seconds", 180.0)),
+                               daily_limit=None if daily_limit is None else float(daily_limit))
         context._reward_content_budget = budget
     return budget
 

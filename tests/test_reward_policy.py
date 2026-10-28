@@ -11,6 +11,7 @@ from hym.core.events import InMemoryEventSink
 from hym.core.models import ActivityInfo, AppIdentity, DeviceDescriptor, Observation, WorkflowStatus
 from hym.core.targets import ResolveResult, ResolveStatus
 from hym.runtime.audio import AudioContentTask
+from hym.runtime.content import ContentTask
 from hym.runtime.context import AppContext, DailyActionStatus
 from hym.runtime.behavior import BehaviorTiming
 from hym.runtime.reward_policy import content_budget, optional_ad_reason, run_optional_ad
@@ -172,6 +173,93 @@ class RewardPolicyTest(unittest.TestCase):
         self.assertLess(ids.index("领取任务页宝箱"), ids.index("广告奖励"))
         self.assertEqual(1, next(step for step in steps if step.step_id == "浏览内容").max_attempts)
 
+    def test_daily_content_budget_survives_new_runs_and_charges_the_final_partial_item(self):
+        daily = {}
+        options = {'content_time_budget_seconds': 180, 'daily_content_time_budget_seconds': 60}
+        first = context(options, daily=daily)
+        def browse(current):
+            current.timing.clock.sleep(35)
+            return StepOutcome.success()
+        ContentTask(browse).run(first)
+        self.assertEqual(35, daily['content_effort_seconds']['value'])
+        second = context(options, daily=daily)
+        self.assertEqual(25, content_budget(second).remaining)
+        ContentTask(browse).run(second)
+        self.assertEqual(70, daily['content_effort_seconds']['value'])
+        third = context(options, daily=daily)
+        handler = Mock()
+        outcome = ContentTask(handler).run(third)
+        self.assertEqual(WorkflowStatus.SKIPPED, outcome.status)
+        handler.assert_not_called()
+
+    def test_daily_content_budget_records_failures_without_double_charging_checkpoints(self):
+        current = context({'daily_content_time_budget_seconds': 60})
+        def fail(current):
+            current.timing.clock.sleep(10)
+            self.assertEqual(50, content_budget(current).remaining)
+            self.assertEqual(50, content_budget(current).remaining)
+            current.timing.clock.sleep(5)
+            raise RuntimeError('navigation failed')
+        with self.assertRaises(RuntimeError):
+            ContentTask(fail).run(current)
+        self.assertEqual(15, current.daily_value('content_effort_seconds')['value'])
+
+    def test_daily_content_budget_uses_active_time_and_preserves_invalid_records(self):
+        current = context({'daily_content_time_budget_seconds': 60})
+        current._run_budget_started = True
+        active = [0.0]
+        current.active_runtime_seconds = lambda: active[0]
+        budget = content_budget(current)
+        active[0] = 20
+        current.timing.clock.sleep(600)
+        self.assertEqual(40, budget.remaining)
+        self.assertEqual(20, current.daily_value('content_effort_seconds')['value'])
+        for record in ({'value': -1}, {'value': float('nan')}, {'value': 'bad'}, {'value': True}, []):
+            with self.subTest(record=record):
+                current = context({'daily_content_time_budget_seconds': 60},
+                                  daily={'content_effort_seconds': record})
+                handler = Mock()
+                self.assertEqual(WorkflowStatus.SKIPPED, ContentTask(handler).run(current).status)
+                self.assertIs(record, current.daily_value('content_effort_seconds'))
+                handler.assert_not_called()
+
+    def test_daily_content_budget_is_optional_and_does_not_touch_reward_checkpoints(self):
+        daily, statuses = {}, {'check_in': DailyActionStatus.PENDING_CONFIRMATION}
+        for options in ({}, {'daily_content_time_budget_seconds': 0, 'reward_efficiency_enabled': False}):
+            current = context(options, daily=daily, statuses=statuses)
+            handler = Mock(return_value=StepOutcome.success())
+            self.assertEqual(WorkflowStatus.SUCCESS, ContentTask(handler).run(current).status)
+            handler.assert_called_once()
+        self.assertEqual({}, daily)
+        self.assertEqual({'check_in': DailyActionStatus.PENDING_CONFIRMATION}, statuses)
+
+    def test_daily_content_budget_is_separate_by_device_app_and_business_date(self):
+        state, clock = InMemoryStateStore(), FakeClock()
+        def build(device, app):
+            random = DeterministicRandom()
+            current = AppContext(
+                app=AppIdentity(app, 'com.' + app, app),
+                settings=AppRunSettings(app, options={'daily_content_time_budget_seconds': 20}),
+                session=SimpleNamespace(descriptor=DeviceDescriptor(device)),
+                timing=BehaviorTiming(BehaviorSettings(), clock, random),
+                random_source=random, state=state, events=InMemoryEventSink(),
+                diagnostics=SimpleNamespace(capture=Mock(return_value=())),
+            )
+            current.start_run_budget()
+            return current
+        def finish(current):
+            clock.sleep(20)
+            return StepOutcome.success()
+        ContentTask(finish).run(build('slow-device', 'app1'))
+        blocked = Mock()
+        self.assertEqual(WorkflowStatus.SKIPPED,
+                         ContentTask(blocked).run(build('slow-device', 'app1')).status)
+        blocked.assert_not_called()
+        self.assertEqual(20, content_budget(build('other-device', 'app1')).remaining)
+        self.assertEqual(20, content_budget(build('slow-device', 'app2')).remaining)
+        clock.sleep(86400)
+        self.assertEqual(20, content_budget(build('slow-device', 'app1')).remaining)
+
     def test_missing_ad_entry_is_searched_once_without_repeated_navigation(self):
         current = context()
         current.sample_count = lambda *args: 3
@@ -221,9 +309,10 @@ class RewardPolicyTest(unittest.TestCase):
         self.assertEqual(30, sum(current.timing.clock.sleeps))
 
     def test_invalid_effort_options_are_rejected_when_loading_config(self):
-        for value in (-1, float("nan"), float("inf")):
-            with self.subTest(value=value), self.assertRaises(ValueError):
-                _validate_app_options(AppRunSettings("test", options={"content_time_budget_seconds": value}))
+        for key in ('content_time_budget_seconds', 'daily_content_time_budget_seconds'):
+            for value in (-1, float("nan"), float("inf")):
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    _validate_app_options(AppRunSettings("test", options={key: value}))
 
 
 if __name__ == "__main__":

@@ -20,6 +20,10 @@ class ContentTask:
     def run(self, context: AppContext) -> StepOutcome:
         if bool(context.option("skip_content", False)):
             return StepOutcome.skipped("配置为跳过内容浏览")
-        if not content_budget(context).allows():
-            return StepOutcome.skipped("本轮浏览时间预算已用完")
-        return self.handler(context)
+        budget = content_budget(context)
+        if not budget.allows():
+            return StepOutcome.skipped("本轮或当天浏览时间预算已用完")
+        try:
+            return self.handler(context)
+        finally:
+            budget.settle()

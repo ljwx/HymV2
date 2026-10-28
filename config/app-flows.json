@@ -13,7 +13,7 @@
         "记录余额",
         "更新提现信息"
       ],
-      "options": {"content_time_budget_seconds": 180, "optional_ad_time_budget_seconds": 90}
+      "options": {"content_time_budget_seconds": 180, "daily_content_time_budget_seconds": 300, "optional_ad_time_budget_seconds": 90}
     },
     "douyin": {
       "description": "抖音极速版",
@@ -29,7 +29,7 @@
         "记录余额",
         "更新提现信息"
       ],
-      "options": {"content_time_budget_seconds": 180, "optional_ad_time_budget_seconds": 90}
+      "options": {"content_time_budget_seconds": 180, "daily_content_time_budget_seconds": 180, "optional_ad_time_budget_seconds": 90}
     },
     "qutoutiao": {
       "description": "趣头条",
@@ -45,7 +45,7 @@
         "每日签到", "领取饭点补贴", "浏览内容", "领取阅读奖励", "领取任务页宝箱",
         "任务页加倍视频奖励", "广告奖励", "记录余额", "更新提现信息"
       ],
-      "options": {"content_time_budget_seconds": 180, "optional_ad_time_budget_seconds": 90, "check_in_search_swipes": 3}
+      "options": {"content_time_budget_seconds": 180, "daily_content_time_budget_seconds": 90, "optional_ad_time_budget_seconds": 90, "check_in_search_swipes": 3}
     },
     "toutiao_lite": {
       "description": "今日头条极速版",
@@ -64,7 +64,7 @@
         "每日签到", "领取已有内容红包", "浏览内容", "领取内容红包",
         "领取任务页宝箱", "广告奖励", "记录余额", "更新提现信息"
       ],
-      "options": {"content_time_budget_seconds": 180, "optional_ad_time_budget_seconds": 90}
+      "options": {"content_time_budget_seconds": 180, "daily_content_time_budget_seconds": 180, "optional_ad_time_budget_seconds": 90}
     },
     "wukong_browser": {
       "description": "悟空浏览器",
@@ -76,7 +76,7 @@
     "hema_theater": {
       "description": "河马剧场",
       "steps": ["每日签到", "领取时段奖励", "浏览内容", "领取浏览后时段奖励", "记录余额", "更新提现信息"],
-      "options": {"content_time_budget_seconds": 180, "optional_ad_time_budget_seconds": 90}
+      "options": {"content_time_budget_seconds": 180, "daily_content_time_budget_seconds": 360, "optional_ad_time_budget_seconds": 90}
     },
     "xifan_theater": {
       "description": "稀饭短剧",
@@ -99,7 +99,7 @@
         "每日签到", "领取时段奖励", "领取已有内容红包", "浏览内容", "领取浏览后时段奖励", "领取内容红包",
         "领取弹窗附加广告", "广告奖励", "记录余额", "更新提现信息"
       ],
-      "options": {"content_time_budget_seconds": 180, "optional_ad_time_budget_seconds": 90}
+      "options": {"content_time_budget_seconds": 180, "daily_content_time_budget_seconds": 120, "optional_ad_time_budget_seconds": 90}
     },
     "hongguo_comic": {
       "description": "红果免费漫剧",
