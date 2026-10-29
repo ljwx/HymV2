@@ -3416,6 +3416,23 @@ def test_douyin_cash_uses_local_crop_when_wide_ocr_has_low_confidence():
     assert resolved.target.strategy_id == '顶部现金数字局部OCR'
 
 
+@pytest.mark.parametrize('text,confidence,found', [('17.63', 1, True), ('17.63', .5, False), ('1763', 1, False)])
+def test_douyin_cash_compact_crop_keeps_amount_format_and_confidence_requirements(text, confidence, found):
+    context, session, spec = setup(lambda _: (), spec_factory=douyin_spec)
+    def recognize(frame, region):
+        if region == Rect(.49, .16, .71, .195):
+            return (OcrText(text, Rect(.4903, .1611, .7069, .1938), confidence, 'vision'),)
+        return (OcrText('17.65', Rect(.497, .161, .714, .20), .3, 'vision'),)
+    context.actions.locator = HybridLocator(context.random, ocr_engine=SimpleNamespace(recognize=recognize))
+    observation = Observation(context.device_id, session.activity, screenshot=ImageFrame(1, 1, b'\0\0\0'))
+    cash = next(asset.target for asset in spec.balance.assets if asset.asset_key == 'cash')
+    result = context.actions.resolve_in(cash, observation)
+    assert result.found == found
+    if found:
+        assert result.target.evidence == '17.63'
+    assert session.taps == session.backs == 0
+
+
 def test_douyin_balance_returns_to_account_card_before_reading_scrolled_task_numbers():
     def nodes(s):
         if not s.taps:

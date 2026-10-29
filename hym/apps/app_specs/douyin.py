@@ -748,6 +748,12 @@ def douyin_spec() -> AppSpec:
                             confidence=0.65,
                             priority=79,
                         ),
+                        ocr_locator(
+                            "旧设备现金数字紧凑局部OCR",
+                            r"^\d+\.\d{2}$", mode="regex",
+                            region=Rect(.49, .16, .71, .195),
+                            confidence=.65, priority=78,
+                        ),
                     ),
                     scale=2,
                     unit="元",
