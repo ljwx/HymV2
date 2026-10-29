@@ -423,6 +423,33 @@ class DeviceWorker:
         sequential: bool = False,
     ) -> str:
         trace_id = uuid4().hex
+        jobs: list[_AppJob] = []
+        try:
+            return self._execute_cycle(
+                trace_id, jobs, app_ids=app_ids, task_scope=task_scope,
+                force=force, sequential=sequential,
+            )
+        except KeyboardInterrupt:
+            # SIGINT 仍向上退出；先在会话与设备租约关闭前执行同一收尾。
+            # 不完成中断的 App，也不清空已经落盘的业务提交记录。
+            try:
+                self._finish_cycle(jobs, trace_id)
+            except Exception as error:
+                self._emit_worker_event(
+                    trace_id, "runtime.cycle.cleanup.failed", "中断收尾失败", str(error),
+                    level=EventLevel.ERROR, status="failed",
+                )
+            self._emit_worker_event(
+                trace_id, "runtime.cycle.stopped", "执行轮次已停止",
+                "收到中断信号，已结束业务并执行收尾", status="cancelled",
+                data={"reason": "keyboard_interrupt"},
+            )
+            raise
+
+    def _execute_cycle(
+        self, trace_id: str, jobs: list[_AppJob], *, app_ids: set[str] | None,
+        task_scope: TaskScope, force: bool, sequential: bool,
+    ) -> str:
         cycle_started = self.clock.now()
         self._cycle_stopped = False
         self._cycle_business_date = self.clock.now().astimezone().date()
@@ -471,7 +498,6 @@ class DeviceWorker:
             self.clock,
             self.random,
         )
-        jobs: list[_AppJob] = []
         issue_count = 0
         successful_app_count = 0
         already_done_app_count = 0

@@ -1,11 +1,12 @@
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
 
-from hym.core.config import AppRunSettings, BehaviorSettings, InterruptionSettings
+from hym.core.config import AppRunSettings, BehaviorSettings, InterruptionSettings, SafetySettings
 from hym.core.events import InMemoryEventSink
 from hym.core.models import ActionResult, AppIdentity, DeviceDescriptor, SystemKey
 from hym.runtime.behavior import BehaviorTiming
-from hym.runtime.context import AppContext
+from hym.runtime.context import AppContext, DailyActionStatus
 from hym.runtime.interruption import (
     InterruptionKind,
     InterruptionPolicy,
@@ -227,6 +228,56 @@ class CycleCleanupTest(unittest.TestCase):
 
 
 class DeviceWorkerSchedulingTest(unittest.TestCase):
+    def test_sigint_stops_app_checks_volume_and_locks_before_closing_session(self):
+        operations, cycle_events = [], []
+        clock, random = FakeClock(), ScriptedRandom([])
+        state, events = InMemoryStateStore(), InMemoryEventSink()
+        identity = AppIdentity('interrupted', 'com.example.interrupted', '中断测试')
+        settings = AppRunSettings(identity.app_id)
+        session = SimpleNamespace(
+            descriptor=DeviceDescriptor('device-1'),
+            connect=lambda: True,
+            unlock=lambda: ActionResult.success('unlock'),
+            stop_app=lambda app: operations.append(('stop', app.package_name)) or ActionResult.success('stop'),
+            check_media_volume=lambda app, **kw: operations.append(('volume', kw['phase'])) or ActionResult.success('volume'),
+            press=lambda key: operations.append(('press', key)) or ActionResult.success('press'),
+            close=lambda: operations.append(('close', None)),
+        )
+        context = AppContext(
+            app=identity, settings=settings, session=session,
+            timing=BehaviorTiming(BehaviorSettings(), clock, random), random_source=random,
+            state=state, events=events, diagnostics=StubDiagnostics(),
+        )
+        context.actions = StubActions()
+        def interrupted(ctx):
+            ctx.mark_daily_action('check_in', DailyActionStatus.PENDING_CONFIRMATION)
+            raise KeyboardInterrupt
+        plugin = SimpleNamespace(
+            app_id=identity.app_id, spec=SimpleNamespace(identity=identity, display_name=identity.display_name),
+            build_workflow=lambda _: WorkflowDefinition('daily', '中断测试', (
+                StepDefinition('提交', '提交', interrupted),
+                StepDefinition('后续', '后续', lambda _: self.fail('中断后不能继续任务')),
+            )),
+        )
+        worker = object.__new__(DeviceWorker)
+        worker.settings = SimpleNamespace(interruptions=InterruptionSettings(enabled=False), safety=SafetySettings(enabled=False))
+        worker.device_settings = SimpleNamespace(apps=(settings,))
+        worker.registry = SimpleNamespace(get=lambda _: plugin)
+        worker.clock, worker.random, worker.state, worker.session = clock, random, state, session
+        worker.lease = nullcontext()
+        worker._create_context = lambda *args: context
+        worker._emit_worker_event = lambda *a, **kw: cycle_events.append((a, kw))
+        with self.assertRaises(KeyboardInterrupt):
+            worker.run(once=True)
+        self.assertEqual([
+            ('stop', identity.package_name), ('volume', 'cycle_cleanup'),
+            ('press', SystemKey.SLEEP), ('close', None),
+        ], operations)
+        self.assertEqual(DailyActionStatus.PENDING_CONFIRMATION, context.daily_action_status('check_in'))
+        self.assertFalse(any(e.event_type == 'app.finished' for e in events.events))
+        self.assertEqual('runtime.cycle.stopped', cycle_events[-1][0][1])
+        self.assertEqual('cancelled', cycle_events[-1][1]['status'])
+
     def test_cycle_unlocks_device_before_running_apps(self):
         operations = []
         worker = object.__new__(DeviceWorker)
