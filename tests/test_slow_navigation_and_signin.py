@@ -1115,6 +1115,41 @@ def test_hema_opens_panel_before_committing_signin():
     assert context.daily_action_status('check_in') is DailyActionStatus.CONFIRMED
 
 
+def test_hema_preserves_pending_panel_and_submits_when_only_local_ocr_reads_button():
+    context, session, spec = setup(lambda s: (
+        (replace(label('done', '明日签到可领'), bounds=Rect(.15, .39, .36, .41)),)
+        if s.taps else ()
+    ), spec_factory=hema_theater_spec, check_in_state_timeout_seconds=0)
+    spec = replace(spec, check_in=replace(spec.check_in, close_with_back=False))
+    original = session.observe
+    def observe(request):
+        result = original(request)
+        return replace(result, observation=replace(
+            result.observation, screenshot=ImageFrame(1, 1, b'\0\0\0', 'BGR'),
+        ))
+    session.observe = observe
+    def recognize(frame, region):
+        if session.taps:
+            return ()
+        if region == Rect(.10, .35, .55, .46):
+            return (OcrText('今日签到可领', Rect(.16, .39, .36, .41), 1, 'test'),)
+        if region == Rect(.28, .66, .74, .69):
+            return (OcrText('立即签到+3888金币', Rect(.32, .663, .68, .683), .5, 'test'),)
+        return (OcrText('止线8888+ 唱至', Rect(.32, .664, .68, .682), .3, 'test'),)
+    context.actions.locator = HybridLocator(context.random, ocr_engine=SimpleNamespace(recognize=recognize))
+    with patch.object(HemaNavigationController, 'go_home', side_effect=AssertionError('不应退出待签到面板')):
+        assert HemaNavigationController(spec).go_task_page(context)
+    assert session.taps == session.backs == 0
+    assert context.daily_action_status('check_in') is DailyActionStatus.NOT_STARTED
+    result = CheckInTask(spec, lambda _: True).run(context)
+    assert result.status is WorkflowStatus.SUCCESS
+    assert session.taps == 1
+    assert session.backs == 0
+    assert context.action_records.read('check_in')['submission_attempts'] == 1
+    CheckInTask(spec, lambda _: True).run(context)
+    assert session.taps == 1
+
+
 def test_hema_new_completion_panel_reconciles_pending_signin_without_another_tap():
     context, session, spec = setup(lambda _: (
         replace(label('tomorrow', '明日签到可领'), bounds=Rect(.15, .38, .38, .42)),

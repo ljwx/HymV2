@@ -407,10 +407,14 @@ def hema_theater_spec() -> AppSpec:
                      region=Rect(0.10, 0.62, 0.90, 0.74)),
         text_locator("保留签到完成面板文本", "明日签到可领",
                      region=Rect(0.10, 0.35, 0.55, 0.46)),
+        text_locator("保留今日可领面板文本", "今日签到可领",
+                     region=Rect(.10, .35, .55, .46)),
         ocr_locator("保留立即签到面板OCR", r"立即签到\s*\+?\s*\d*\s*金币?", mode="regex",
                     region=Rect(0.10, 0.62, 0.90, 0.74), confidence=0.4),
         ocr_locator("保留签到完成面板OCR", "明日签到可领", mode="exact",
                     region=Rect(0.10, 0.35, 0.55, 0.46), confidence=0.4),
+        ocr_locator("保留今日可领面板OCR", "今日签到可领", mode="exact",
+                    region=Rect(.10, .35, .55, .46), confidence=.4),
     )
     ad_close = target(
         "河马剧场广告关闭",
@@ -592,6 +596,8 @@ def hema_theater_spec() -> AppSpec:
                                      region=Rect(0.10, 0.62, 0.90, 0.74)),
                         ocr_locator("立即签到OCR", r"立即签到\s*\+?\s*\d*\s*金币?", mode="regex",
                                     region=Rect(0.10, 0.62, 0.90, 0.74), confidence=0.4),
+                        ocr_locator("立即签到按钮局部OCR", r"^立即签到\s*\+\s*\d+金币$", mode="regex",
+                                    region=Rect(.28, .66, .74, .69), confidence=.4, priority=79),
                     ),),
                 ),
             ),
