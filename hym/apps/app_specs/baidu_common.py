@@ -52,10 +52,23 @@ class BaiduContentRewardTask:
                 return StepOutcome.failure("内容红包领取前未恢复任务页")
             preserve = self.spec.navigation.task_preserve
             observation = context.actions.observe_for((section, *pending, visible_pending, *preserve), include_screenshot=True)
-            if (observation is None or observation.activity.package_name != self.spec.identity.package_name
-                    or any(context.actions.resolve_in(t, observation).found for t in preserve)
-                    or not context.actions.resolve_in(section, observation).found):
-                break
+            unavailable = (
+                "observation_unavailable" if observation is None else
+                "foreign_app" if observation.activity.package_name != self.spec.identity.package_name else
+                "preserved_panel" if any(context.actions.resolve_in(t, observation).found for t in preserve) else
+                "section_not_visible" if not context.actions.resolve_in(section, observation).found else None
+            )
+            if unavailable:
+                message = "内容红包区域尚未确认，不能判断是否有可领奖励"
+                artifacts = () if observation is None else context.diagnostics.capture(
+                    f"{self.spec.identity.app_id}-内容红包区域未确认", observation=observation,
+                    metadata={**context.diagnostic_metadata("daily", "领取内容红包", message, 0),
+                              "reason_code": unavailable},
+                )
+                return StepOutcome(
+                    WorkflowStatus.PARTIAL if claimed else WorkflowStatus.NO_PROGRESS, message,
+                    {"claimed_count": claimed, "reward_state": "unconfirmed", "reason_code": unavailable}, artifacts,
+                )
             candidate = next(((index, resolved.target) for index, goal in enumerate(pending)
                               if context.daily_action_status(f"content_reward:{index}") is DailyActionStatus.NOT_STARTED
                               and (resolved := context.actions.resolve_in(goal, observation)).found

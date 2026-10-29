@@ -2582,6 +2582,8 @@ def test_audio_navigation_declines_ad_retention_before_clicking_its_background_c
 def test_baidu_pending_red_packet_requires_its_section_and_a_receipt_without_repeating(result_page, spec_factory):
     def nodes(s):
         if s.taps:
+            if result_page == 'receipt' and s.backs:
+                return (label('section', '看文章视频最高43200金币'), label('claimed', '已领取'))
             if result_page == 'ad':
                 s.activity = ActivityInfo(spec.identity.package_name, 'NadRewardVideoActivityV2')
             return (label('result', '金币到账' if result_page == 'receipt' else '领取处理中'),)
@@ -2604,6 +2606,10 @@ def test_baidu_pending_red_packet_requires_its_section_and_a_receipt_without_rep
     assert len([e for e in context.events.events if e.event_type == 'reward.claim.confirmed']) == int(result_page == 'receipt')
     if result_page in {'unknown', 'ad'}:
         assert context.daily_action_status('content_reward:0') is DailyActionStatus.UNCERTAIN
+    if result_page in {'preserved', 'wrong_section'}:
+        assert outcome.status is WorkflowStatus.NO_PROGRESS
+        assert outcome.outputs['reason_code'] == ('preserved_panel' if result_page == 'preserved' else 'section_not_visible')
+        assert context.daily_action_status('content_reward:0') is DailyActionStatus.NOT_STARTED
     assert context.daily_value('optional_ad_effort_seconds') is None
 
 
@@ -2612,6 +2618,8 @@ def test_baidu_pending_red_packet_requires_its_section_and_a_receipt_without_rep
 def test_baidu_pending_red_packet_realigns_the_carousel_once_without_resetting_claims(spec_factory, stuck):
     def nodes(s):
         if s.taps:
+            if s.backs:
+                return (label('section', '看文章视频最高43200金币'), label('claimed', '已领取'))
             return (label('receipt', '金币到账'),)
         bounds = Rect(.354, .414, .360, .438) if not s.phase or stuck else Rect(.23, .414, .34, .438)
         return (label('section', '看文章视频最高43200金币'),
@@ -2649,6 +2657,29 @@ def test_baidu_pending_red_packet_keeps_confirmed_receipt_when_later_navigation_
     assert outcome.outputs['claimed_count'] == 1
     assert session.taps == session.backs == 1
     assert context.daily_action_status('content_reward:1') is DailyActionStatus.CONFIRMED
+
+
+@pytest.mark.parametrize('spec_factory', [baidu_audio_spec, baidu_lite_spec])
+def test_baidu_pending_red_packet_does_not_report_no_rewards_when_section_disappears(spec_factory):
+    context, session, spec = setup(lambda s: (
+        (label('receipt', '金币到账'),) if s.taps else
+        (label('section', '看文章视频最高43200金币'),
+         replace(label('pending', '待领取'), bounds=Rect(.08, .414, .18, .438)))
+    ), spec_factory=spec_factory)
+    navigator = Mock(return_value=True)
+    navigator.navigation = NavigationController(spec)
+    captured = []
+    context.diagnostics.capture = Mock(side_effect=lambda *a, **kw: captured.append(kw['observation']) or ())
+    task = (BaiduAudioPendingRewardTask(spec, navigator) if spec_factory is baidu_audio_spec
+            else BaiduPendingRewardTask(navigator))
+    outcome = task.run(context)
+    assert outcome.status is WorkflowStatus.PARTIAL
+    assert outcome.outputs['claimed_count'] == 1
+    assert outcome.outputs['reason_code'] == 'section_not_visible'
+    assert session.taps == session.backs == 1
+    assert context.daily_action_status('content_reward:0') is DailyActionStatus.CONFIRMED
+    assert len(captured) == 1
+    assert any(n.text == '金币到账' for n in captured[0].ui_nodes)
 
 
 @pytest.mark.parametrize('reveal_after', [0, 1, 2])

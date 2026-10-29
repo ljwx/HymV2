@@ -454,10 +454,10 @@ class AppSpecLayoutTest(unittest.TestCase):
         self.assertIn("退出或到账状态未完全确认", outcome.message)
         self.assertEqual("广告退出失败", outcome.outputs["ad_message"])
 
-    def test_baidu_pending_reward_distinguishes_navigation_failure_from_empty_list(self):
+    def test_baidu_pending_reward_distinguishes_navigation_failure_from_missing_observation(self):
         for ready, expected in (
             (False, WorkflowStatus.RETRYABLE_FAILURE),
-            (True, WorkflowStatus.SKIPPED),
+            (True, WorkflowStatus.NO_PROGRESS),
         ):
             with self.subTest(ready=ready):
                 navigator = MagicMock(return_value=ready)
@@ -473,6 +473,8 @@ class AppSpecLayoutTest(unittest.TestCase):
                 outcome = BaiduPendingRewardTask(navigator).run(context)
 
                 self.assertEqual(expected, outcome.status)
+                if ready:
+                    self.assertEqual("observation_unavailable", outcome.outputs["reason_code"])
                 actions.tap_resolved.assert_not_called()
                 actions.press.assert_not_called()
                 navigator.assert_called_once()
