@@ -107,6 +107,14 @@
     }
   },
   "devices": {
+    "NAB0220416035468": {
+      "apps": {
+        "fanqie_novel": {
+          "description": "连续多日观测收益很低，暂停主动浏览，保留签到及成熟奖励检查",
+          "options": {"daily_content_time_budget_seconds": 0}
+        }
+      }
+    },
     "P7C0218124002089": {
       "apps": {
         "hema_theater": {
