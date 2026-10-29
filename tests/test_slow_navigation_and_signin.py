@@ -263,6 +263,42 @@ def test_douyin_newcomer_modal_submits_only_the_actual_claim_and_migrates_old_pa
         assert session.taps == 1
 
 
+@pytest.mark.parametrize('panel,button,submits', [
+    (True, '立即签到+14900金币', True),
+    (False, '立即签到+14900金币', False),
+    (True, '签到提醒', False),
+])
+def test_douyin_newcomer_uses_local_button_ocr_only_with_its_panel(panel, button, submits):
+    context, session, spec = setup(lambda s: (
+        (label('done', '签到成功'),) if s.taps else
+        (label('title', '新人签到 领大额金币'),) if panel else ()
+    ), spec_factory=douyin_spec, check_in_state_timeout_seconds=0)
+    stage = next(s for s in spec.check_in.stages if s.stage_id == '提交新人签到')
+    spec = replace(spec, check_in=replace(
+        spec.check_in, stages=(stage,), success_targets=(text_target('done', '签到成功'),),
+        passive_success_targets=(), close_with_back=False,
+    ))
+    original = session.observe
+    def observe(request):
+        result = original(request)
+        return replace(result, observation=replace(
+            result.observation, screenshot=ImageFrame(1, 1, b'\0\0\0', 'BGR'),
+        ))
+    session.observe = observe
+    def recognize(frame, region):
+        # 同一完整文案在大区域只有 .5，局部达到 1；保持实际匹配门槛。
+        return (OcrText(button, Rect(.30, .65, .70, .673),
+                        1.0 if region == Rect(.22, .64, .76, .685) else .5, 'test'),)
+    context.actions.locator = HybridLocator(context.random, ocr_engine=SimpleNamespace(recognize=recognize))
+    result = CheckInTask(spec, lambda _: True).run(context)
+    assert session.taps == int(submits)
+    assert (result.status is WorkflowStatus.SUCCESS) == submits
+    if submits:
+        assert context.action_records.read('check_in')['submission_attempts'] == 1
+        CheckInTask(spec, lambda _: True).run(context)
+        assert session.taps == 1
+
+
 def test_contradictory_completion_cache_cannot_allow_a_third_submission():
     context, session, spec = pending_signin_context(lambda _: (
         label('eligible', '今日签到可领'), label('submit', '看视频签到'),

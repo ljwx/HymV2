@@ -462,6 +462,12 @@ def douyin_spec() -> AppSpec:
                                 mode="regex", region=Rect(0.18, 0.55, 0.82, 0.75),
                                 confidence=0.65,
                             ),
+                            ocr_locator(
+                                "新人立即签到按钮局部OCR", r"^立即签到\s*\+\s*\d+金币$",
+                                # 奖励日历与提醒开关会降低整块 OCR 置信度；只裁剪完整按钮文字。
+                                mode="regex", region=Rect(.22, .64, .76, .685),
+                                confidence=.65, priority=79,
+                            ),
                         ),
                     ),
                     state_markers=(
