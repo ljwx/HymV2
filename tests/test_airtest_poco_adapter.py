@@ -85,6 +85,7 @@ def test_empty_visual_failure_retains_foreground_and_screenshot_cause_without_fa
 from hym.adapters.airtest_poco import AirtestPocoDeviceAdapter, create_legacy_device_manager, _decode_png_frame
 from hym.core.models import (
     ActionStatus,
+    ActivityInfo,
     AppIdentity,
     DeviceDescriptor,
     HealthState,
@@ -384,6 +385,23 @@ class AirtestPocoDeviceAdapterTest(unittest.TestCase):
         result = self.adapter.observe(ObservationRequest(include_ui_tree=False, include_screenshot=True))
         self.assertIsNotNone(result.observation.screenshot)
         run_mock.assert_not_called()
+
+    @patch("hym.adapters.airtest_poco.subprocess.run")
+    def test_empty_adb_frame_keeps_command_stderr_without_retrying_or_reconnecting(self, run_mock):
+        run_mock.return_value = SimpleNamespace(stdout=b"", stderr=b"captureScreen failed: -22", returncode=0)
+        with patch.object(self.adapter, '_read_activity', return_value=ActivityInfo('com.example', 'Player')):
+            result = self.adapter.observe(ObservationRequest(
+                include_ui_tree=False, include_screenshot=True, timeout_seconds=2,
+            ))
+        self.assertEqual(ActionStatus.UNAVAILABLE, result.status)
+        self.assertFalse(result.retryable)
+        self.assertIsNone(result.observation)
+        warning = result.metadata['warnings'][0]
+        self.assertIn('stdout=0 bytes', warning)
+        self.assertIn('exit=0', warning)
+        self.assertIn('captureScreen failed: -22', warning)
+        self.assertEqual(1, run_mock.call_count)
+        self.assertEqual([], self.manager.dev.calls)
 
     def test_adb_screenshot_respects_requested_size_without_upscaling(self):
         try:

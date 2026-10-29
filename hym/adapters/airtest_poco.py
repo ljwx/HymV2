@@ -728,6 +728,14 @@ class AirtestPocoDeviceAdapter:
                 capture_output=True,
                 timeout=timeout,
             )
+            if not completed.stdout:
+                raw_stderr = getattr(completed, "stderr", b"") or b""
+                stderr = (raw_stderr.decode("utf-8", errors="replace")
+                          if isinstance(raw_stderr, bytes) else str(raw_stderr))
+                raise RuntimeError(
+                    f"ADB screencap 返回空数据 (exit={completed.returncode}, stdout=0 bytes, "
+                    f"stderr={stderr[:800]!r})"
+                )
             return (_decode_png_frame(completed.stdout) if max_size is None
                     else _decode_png_frame(completed.stdout, max_size=max_size))
         except Exception as error:
