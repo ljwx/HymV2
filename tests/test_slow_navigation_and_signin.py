@@ -1580,9 +1580,15 @@ def test_fanqie_observes_transient_submission_result_before_waiting(response):
     elif response in {'immediate_success', 'delayed_success'}:
         assert outcome.status is WorkflowStatus.SUCCESS
         assert context.daily_action_status('check_in') is DailyActionStatus.CONFIRMED
+        capture.assert_not_called()
     else:
         assert rejected == []
         assert context.daily_value('check_in') is None
+        post_submission = [call.kwargs['observation'] for call in capture.call_args_list
+                           if call.kwargs.get('metadata', {}).get('phase') == 'post_submission']
+        assert len(post_submission) == session.taps
+        assert all(any(observation is frame for frame in frames) for observation in post_submission)
+        assert len({observation.observation_id for observation in post_submission}) == session.taps
     assert session.taps <= 2
     if response != 'unrelated':
         assert session.taps == 1

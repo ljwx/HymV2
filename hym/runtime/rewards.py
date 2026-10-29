@@ -240,6 +240,7 @@ class CheckInTask:
             if target is not None
         )
         last_observation = None
+        submission_observations = []
 
         def match_state(observation):
             nonlocal last_observation
@@ -283,7 +284,10 @@ class CheckInTask:
                     return StepOutcome(
                         WorkflowStatus.RETRYABLE_FAILURE, "签到补交后仍未完成，停止本次无效等待",
                         outputs={"reward_state": "unconfirmed"},
-                        artifacts=self._capture_unrecognized(context, last_observation, committed=execution.committed),
+                        artifacts=self._capture_unrecognized(
+                            context, last_observation, committed=execution.committed,
+                            submission_observations=submission_observations,
+                        ),
                     )
                 context.emit(
                     "reward.check_in.pending_corrected", "纠正签到待确认状态",
@@ -373,6 +377,8 @@ class CheckInTask:
                     popup_targets + spec.rejection_targets + spec.not_done_targets + spec.success_targets,
                     include_screenshot=True,
                 )
+                if immediate is not None:
+                    submission_observations.append(immediate)
                 result = self._match_state(context, spec, (), immediate, committed=True)
                 if result is not None and result[0] in {"rejected", "success"}:
                     kind, _, target, resolved = result
@@ -392,7 +398,10 @@ class CheckInTask:
 
         # 未知状态也是需要排查的签到结果；普通“跳过”不会触发失败阈值采集。
         # 复用最后一次实际判断的观察，避免事后重采到已变化的页面。
-        artifacts = self._capture_unrecognized(context, last_observation, committed=execution.committed)
+        artifacts = self._capture_unrecognized(
+            context, last_observation, committed=execution.committed,
+            submission_observations=submission_observations,
+        )
         if execution.committed:
             execution.defer_confirmation(
                 reason="状态流结束后未见成功信号",
@@ -407,7 +416,7 @@ class CheckInTask:
         )
 
     @staticmethod
-    def _capture_unrecognized(context, observation, *, committed):
+    def _capture_unrecognized(context, observation, *, committed, submission_observations=()):
         artifacts = ()
         if observation is not None:
             artifacts = context.diagnostics.capture(
@@ -416,6 +425,17 @@ class CheckInTask:
                 metadata=context.diagnostic_metadata(
                     "daily", "每日签到", "未识别到有效签到状态", 0,
                 ),
+            )
+        # 仅在失败时保存已读过的提交后现场；最终帧可能已经错过瞬时提示。
+        saved = {observation.observation_id} if observation is not None else set()
+        for submitted in submission_observations:
+            if submitted.observation_id in saved:
+                continue
+            saved.add(submitted.observation_id)
+            artifacts += context.diagnostics.capture(
+                f"{context.app.app_id}-签到提交后观察", observation=submitted,
+                metadata={"phase": "post_submission", "observation_id": submitted.observation_id,
+                          "note": "提交后实际读取的观察，未识别为成功或拒绝；不能推断请求结果"},
             )
         context.emit(
             "reward.check_in.unrecognized", "签到状态未识别",
