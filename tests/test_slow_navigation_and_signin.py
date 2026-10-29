@@ -1690,6 +1690,29 @@ def test_budget_before_first_ready_video_is_skipped_but_unknown_content_is_not(r
         assert result.outputs['viewed'] == 0
 
 
+@pytest.mark.parametrize('seconds,viewed', [(3, 1), (100, 3)])
+def test_video_budget_stop_preserves_partial_progress_and_explains_why(seconds, viewed):
+    context, session, spec = setup(lambda _: (label('playing', '播放中'),),
+                                   spec_factory=douyin_spec, content_count_min=3, content_count_max=3,
+                                   content_time_budget_seconds=seconds, normal_duration_min=2,
+                                   normal_duration_max=2, normal_post_classification_min_seconds=0,
+                                   uninterested_video_probability=0, full_watch_attempt_probability=0)
+    marker = text_target('播放控件', '播放中')
+    video = replace(spec.video, feed_marker=marker, item_identity_targets=(), ad_markers=(),
+                    long_markers=(), normal_markers=(marker,), interaction=InteractionSpec())
+    spec = replace(spec, content=video, navigation=replace(spec.navigation, home_intercepts=()))
+    with patch.object(NavigationController, 'go_home', return_value=True):
+        result = VideoContentTask(spec.identity, video, NavigationController(spec)).run(context)
+    assert result.outputs['viewed'] == viewed
+    assert sum(e.event_type == 'content.item.finished' for e in context.events.events) == viewed
+    assert result.status is (WorkflowStatus.PARTIAL if viewed < 3 else WorkflowStatus.SUCCESS)
+    if viewed < 3:
+        assert result.outputs['reason_code'] == 'time_budget'
+        assert '时间预算' in result.message
+    else:
+        assert 'reason_code' not in result.outputs
+
+
 def test_successful_video_progress_allows_a_later_independent_recovery():
     context, session, spec = setup(lambda s: (label('playing', '播放中'),) if s.phase == 3 else (),
                                    spec_factory=douyin_spec, content_count_min=7, content_count_max=7,

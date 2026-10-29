@@ -248,9 +248,11 @@ class VideoContentTask:
             min(1.0, float(context.option("auto_advance_probability", 0.0))),
         )
         advance_guard = VideoAdvanceGuard(self.spec)
+        budget_stopped = False
         budget_stopped_before_first_item = False
         for index in range(next_index, count + 1):
             if not budget.allows():
+                budget_stopped = True
                 budget_stopped_before_first_item = index == next_index
                 break
             item_started = context.timing.clock.now()
@@ -465,6 +467,7 @@ class VideoContentTask:
             )
             if remaining > 0:
                 if not budget.allows(remaining):
+                    budget_stopped = True
                     budget_stopped_before_first_item = index == next_index
                     break
                 context.timing.clock.sleep(remaining)
@@ -516,10 +519,15 @@ class VideoContentTask:
                 {"requested": count},
             )
         context.clear_step_progress("浏览内容")
+        outputs = {"requested": count, "viewed": viewed, "normal": normal_count}
+        message = "视频浏览完成" if viewed >= count else "部分视频未能完成浏览"
+        if budget_stopped:
+            message = f"已浏览 {viewed} 项，达到时间预算，转去领取已有奖励"
+            outputs["reason_code"] = "time_budget"
         return StepOutcome(
             WorkflowStatus.SUCCESS if viewed >= count else WorkflowStatus.PARTIAL,
-            "视频浏览完成" if viewed >= count else "部分视频未能完成浏览",
-            {"requested": count, "viewed": viewed, "normal": normal_count},
+            message,
+            outputs,
         )
 
     @staticmethod
