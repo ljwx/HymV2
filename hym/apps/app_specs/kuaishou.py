@@ -202,9 +202,9 @@ def _scrolled_task_header():
     return target(
         "快手任务列表悬浮收益栏",
         regex_locator("任务列表悬浮金币栏文本", r"^金币\s*[:：]\s*\d[\d,]*$",
-                      region=Rect(0, .06, .20, .10)),
+                      region=Rect(0, .06, .28, .10)),
         ocr_locator("任务列表悬浮金币栏OCR", r"^金币\s*[:：]\s*\d[\d,]*$", mode="regex",
-                    region=Rect(0, .06, .20, .10), confidence=.45),
+                    region=Rect(0, .06, .28, .10), confidence=.45),
     )
 
 
@@ -508,6 +508,7 @@ def kuaishou_spec() -> AppSpec:
             task_marker=task_marker,
             task_preserve=(_video_signin_entry(task_row=False), text_target("快手保留签到弹层", "立即签到"),
                            _signin_success(), _chest_choice_marker()),
+            # 下翻列表已加载时先交给 App 导航恢复顶部，不能在公共验收处拦死。
             task_ready=(target(
                 "快手任务内容已加载",
                 regex_locator("任务内容文字", r"日常任务|看广告得金币|刷广告视频赚金币|到饭点领饭补|搜索看广告|搜索赚金币|看短剧领金币|每日种菜得金币|立即签到|看视频\s*[12]\s*分钟签到"),
@@ -516,7 +517,7 @@ def kuaishou_spec() -> AppSpec:
                     mode="regex", region=Rect(0.0, 0.23, 1.0, 0.9), confidence=0.4,
                 ),
                 metadata={"ui_tree_source": tree_source},
-            ),),
+            ), _scrolled_task_header()),
             task_intercepts=(friend_recommendation_popup, location_service_popup, invite_popup, cash_invite_popup,
                              coin_pool_popup, doubled_task_popup, _chest_receipt_popup()),
             launch_dismiss=(

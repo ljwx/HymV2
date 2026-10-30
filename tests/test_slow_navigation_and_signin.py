@@ -4002,7 +4002,7 @@ def test_scrolled_kuaishou_task_list_does_not_trigger_home_recovery():
         return replace(result, observation=replace(result.observation, screenshot=frame))
 
     def recognize(image, region):
-        return (header,) if region == Rect(0, .06, .20, .10) else (row,)
+        return (header,) if region == Rect(0, .06, .28, .10) else (row,)
 
     session.observe = observe
     context.actions = ActionController(context, HybridLocator(
@@ -4037,6 +4037,26 @@ def test_kuaishou_restores_list_top_without_dismissing_expected_signin(page):
     assert result is (page in {'scrolled', 'preserved'})
     assert len(session.swipe_gestures) == {'scrolled': 2, 'preserved': 0, 'foreign': 0, 'stuck': 4}[page]
     assert session.backs == session.taps == 0
+    assert all(g.end.y > g.start.y for g in session.swipe_gestures)
+
+
+@pytest.mark.parametrize('stuck', [False, True])
+def test_kuaishou_can_restore_scrolled_list_before_top_task_rows_are_visible(stuck):
+    def nodes(s):
+        if not stuck and len(s.swipe_gestures) >= 2:
+            return (label('task', '任务中心'), label('ready', '日常任务'))
+        return (
+            replace(label('sticky', '金币：11402'), bounds=Rect(.04, .071, .25, .088)),
+            label('body', '浏览内容领金币'),
+        )
+    context, session, spec = setup(nodes)
+    session.activity = ActivityInfo(spec.identity.package_name, 'KwaiYodaWebViewActivity')
+
+    result = KuaishouNavigationController(spec).go_task_page(context)
+
+    assert result is not stuck
+    assert len(session.swipe_gestures) == (4 if stuck else 2)
+    assert session.taps == session.backs == 0
     assert all(g.end.y > g.start.y for g in session.swipe_gestures)
 
 
