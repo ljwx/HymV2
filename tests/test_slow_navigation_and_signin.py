@@ -557,6 +557,36 @@ def test_douyin_wallet_pending_requires_a_complete_fresh_wallet_frame(case):
     assert session.taps == 0
 
 
+@pytest.mark.parametrize('missing', [None, 'wallet', 'earnings', 'amount'])
+def test_douyin_wallet_crop_reads_complete_titles_without_accepting_merged_labels(missing):
+    context, session, spec = setup(lambda _: (), spec_factory=douyin_spec)
+    context.mark_daily_action('check_in', DailyActionStatus.PENDING_CONFIRMATION)
+    session.clock.sleep(61)
+    # 真机宽区域将去实名／箭头拼进标题；局部识别保留完整文字且置信度为 1。
+    records = {
+        Rect(.05, .03, .55, .12): ('merged_wallet', '＜我的钱包 去实名', Rect(.048, .047, .434, .086), .3),
+        Rect(.10, .045, .32, .085): ('wallet', '我的钱包', Rect(.122, .052, .311, .077), 1),
+        Rect(.05, .15, .50, .32): ('merged_earnings', '累计金币收益＞', Rect(.094, .245, .406, .272), .5),
+        Rect(.08, .21, .37, .29): ('earnings', '累计金币收益', Rect(.094, .247, .364, .271), 1),
+        Rect(.05, .20, .46, .43): ('pending', '今日可领', Rect(.105, .370, .274, .394), 1),
+        Rect(.28, .20, .46, .43): ('amount', '10', Rect(.327, .372, .377, .390), 1),
+        Rect(.65, .20, .95, .43): ('claim', '领取', Rect(.756, .372, .833, .392), 1),
+    }
+    def recognize(frame, region):
+        row = records.get(region)
+        return () if row is None or row[0] == missing else (OcrText(row[1], row[2], row[3], 'vision'),)
+    context.actions.locator = HybridLocator(context.random, ocr_engine=SimpleNamespace(recognize=recognize))
+    observation = Observation(context.device_id, session.activity, screenshot=ImageFrame(1, 1, b'\0\0\0', 'BGR'))
+
+    state = DouyinCheckInTask(spec, lambda _: True)._match_state(
+        context, spec.check_in, (), observation, committed=True,
+    )
+
+    assert (state is not None and state[0] == 'not_done') is (missing is None)
+    assert session.observations == session.taps == 0
+    assert context.action_records.read('check_in')['correction_attempts'] == 0
+
+
 @pytest.mark.parametrize('claim_succeeds', [True, False])
 def test_douyin_wallet_corrects_pending_once_and_never_replays_again(claim_succeeds):
     def nodes(session):
