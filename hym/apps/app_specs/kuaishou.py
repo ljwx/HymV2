@@ -126,17 +126,17 @@ def _chest_receipt_popup():
 
 def _video_signin_entry(*, task_row=True):
     return target(
-        "快手看视频一分钟签到",
-        regex_locator("看视频签到文字描述", r"看视频\s*1\s*分钟签到"),
+        "快手看视频前置签到",
+        regex_locator("看视频签到文字描述", r"^看视频\s*[12]\s*分钟签到$"),
         ocr_locator(
-            "看视频签到OCR", r"看视频\s*1\s*分钟签到", mode="regex",
+            "看视频签到OCR", r"^看视频\s*[12]\s*分钟签到$", mode="regex",
             region=Rect(0.12, 0.60, 0.88, 0.82), confidence=0.5,
         ),
         # 新版任务行用明确的今日领取前置说明；仅从该说明定位同行右侧按钮，
         # 不将其他活动或签到后的通用“去看视频”当作前置签到。
         *(LocatorSpec(
             f"签到任务行观看入口{kind.value}", LocatorKind.ANCHOR_OFFSET,
-            r"^看视频\s*1\s*分钟领取今天奖励$",
+            r"^看视频\s*[12]\s*分钟领取今天奖励$",
             region=Rect(.30, .20, .78, .90), min_confidence=.65,
             options={"anchor_kind": kind.value, "anchor_options": {"mode": "regex"},
                      "offset_x": .32, "offset_y": -.014},
@@ -510,9 +510,9 @@ def kuaishou_spec() -> AppSpec:
                            _signin_success(), _chest_choice_marker()),
             task_ready=(target(
                 "快手任务内容已加载",
-                regex_locator("任务内容文字", r"日常任务|看广告得金币|刷广告视频赚金币|到饭点领饭补|搜索看广告|搜索赚金币|看短剧领金币|每日种菜得金币|立即签到|看视频\s*1\s*分钟签到"),
+                regex_locator("任务内容文字", r"日常任务|看广告得金币|刷广告视频赚金币|到饭点领饭补|搜索看广告|搜索赚金币|看短剧领金币|每日种菜得金币|立即签到|看视频\s*[12]\s*分钟签到"),
                 ocr_locator(
-                    "任务内容OCR", r"日常任务|看广告得金币|刷广告视频赚金币|到饭点领饭补|搜索看广告|搜索赚金币|看短剧领金币|每日种菜得金币|立即签到|看视频\s*1\s*分钟签到",
+                    "任务内容OCR", r"日常任务|看广告得金币|刷广告视频赚金币|到饭点领饭补|搜索看广告|搜索赚金币|看短剧领金币|每日种菜得金币|立即签到|看视频\s*[12]\s*分钟签到",
                     mode="regex", region=Rect(0.0, 0.23, 1.0, 0.9), confidence=0.4,
                 ),
                 metadata={"ui_tree_source": tree_source},
@@ -886,7 +886,7 @@ class KuaishouNavigationController(NavigationController):
 
 @dataclass(frozen=True, slots=True)
 class KuaishouCheckInTask(CheckInTask):
-    """一分钟视频签到需要完成观看并回到任务页核对，进入视频页不算成功。"""
+    """视频签到需要完成观看并回到任务页核对，进入视频页不算成功。"""
 
     def _run_states(self, context, spec, checkpoint):
         self._find_check_in_row(context, spec)
@@ -895,16 +895,18 @@ class KuaishouCheckInTask(CheckInTask):
             # 这个入口只恢复观看；未签到反证存在时允许恢复，不重放金币领取。
             context.mark_daily("check_in_video", {"status": "watching"})
             if not context.actions.tap_resolved(entry[1].target):
-                return StepOutcome.failure("一分钟签到入口点击失败，保留待确认状态")
+                return StepOutcome.failure("签到观看入口点击失败，保留待确认状态")
             assert self.app_spec.ad is not None and self.app_spec.video is not None
             markers = (*self.app_spec.ad.start_markers, self.app_spec.video.feed_marker)
             playback = context.actions.wait_for_any(markers, timeout=30)
             if playback is None:
-                return StepOutcome.failure("一分钟签到尚未进入可确认的视频播放页")
+                return StepOutcome.failure("签到观看尚未进入可确认的视频播放页")
             if playback[0].target_id != self.app_spec.video.feed_marker.target_id:
                 AdStateMachine().run(context, self.app_spec.ad)
             else:
-                if not self._watch_signin_video(context, spec):
+                minutes = re.search(r"看视频\s*([12])\s*分钟", entry[1].target.evidence or "")
+                required_seconds = int(minutes[1]) * 60 if minutes else 60
+                if not self._watch_signin_video(context, spec, required_seconds=required_seconds):
                     return StepOutcome.failure("签到观看未确认完成，保留待确认状态")
                 # 观看结束的浮标是返回签到领取的直接入口；先用明确完成态返回，
                 # 避免在慢设备上经首页标签重选后丢失这个前置任务的上下文。
@@ -925,13 +927,17 @@ class KuaishouCheckInTask(CheckInTask):
             checkpoint = DailyActionStatus.NOT_STARTED
         return CheckInTask._run_states(self, context, spec, checkpoint)
 
-    def _watch_signin_video(self, context, spec):
+    def _watch_signin_video(self, context, spec, *, required_seconds=60):
         """低频核对实际倒计时；正常翻页观看，不能把 sleep 时长当完成。"""
         countdown = _video_signin_countdown()
         finished = _video_signin_finished()
         video = self.app_spec.video
         deadline = context.timing.clock.now() + timedelta(
-            seconds=max(0.0, float(context.option("check_in_video_timeout_seconds", 180)))
+            # 慢设备观察与切换会暂停计时；只按明确前置时长扩大有界等待，
+            # 用户指定的上限仍优先，实际完成仍须倒计时或完成态佐证。
+            seconds=max(0.0, float(context.option(
+                "check_in_video_timeout_seconds", max(180, required_seconds * 2 + 60),
+            )))
         )
         targets = (*spec.not_done_targets, *spec.success_targets, countdown, finished, video.feed_marker,
                    *self.app_spec.ad.start_markers)

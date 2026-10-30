@@ -2885,10 +2885,11 @@ def test_standalone_task_page_does_not_tap_missing_bottom_tab_coordinate():
     assert session.backs == 1
 
 
-def test_expected_video_signin_popup_is_preserved():
+@pytest.mark.parametrize('minutes', [1, 2])
+def test_expected_video_signin_popup_is_preserved(minutes):
     context, session, spec = setup(lambda s: TASK + (
         label('close', description='关闭弹窗'),
-        label('signin', description='看视频1分钟签到'),
+        label('signin', description=f'看视频{minutes}分钟签到'),
     ))
     assert NavigationController(spec).go_task_page(context)
     assert session.taps == session.backs == 0
@@ -3768,20 +3769,23 @@ def test_video_checks_canvas_popup_before_counting_background_feed_and_reuses_fr
     assert session.screenshots == 2
 
 
-def test_video_signin_uses_remaining_countdown_instead_of_fixed_sleep():
+@pytest.mark.parametrize('duration,required_seconds', [(70, 60), (230, 120)])
+def test_video_signin_uses_remaining_countdown_instead_of_fixed_sleep(duration, required_seconds):
     context, session, spec = setup(lambda s: ())
     started = session.clock.now()
     feed = replace(label('feed'), resource_id='com.kuaishou.nebula:id/follow_avatar_view')
 
     def nodes(s):
         elapsed = (s.clock.now() - started).total_seconds()
-        timer = replace(label('timer', '00:00' if elapsed >= 70 else '00:45'),
+        timer = replace(label('timer', '00:00' if elapsed >= duration else '02:00'),
                         bounds=Rect(.80, .48, .96, .53))
         return feed, timer
 
     session.nodes = nodes
-    assert KuaishouCheckInTask(spec, lambda _: True)._watch_signin_video(context, spec.check_in)
-    assert (session.clock.now() - started).total_seconds() >= 70
+    assert KuaishouCheckInTask(spec, lambda _: True)._watch_signin_video(
+        context, spec.check_in, required_seconds=required_seconds,
+    )
+    assert (session.clock.now() - started).total_seconds() >= duration
     assert context.daily_value('check_in') is None
     assert session.screenshots == 0
 
@@ -3800,7 +3804,21 @@ def test_signin_search_preserves_visible_video_prerequisite(entry_kind):
     assert context.action_records.read('check_in')['submission_attempts'] == 0
 
 
-@pytest.mark.parametrize('caption', ['看视频1分钟领取今天奖励', '连续签到14天得11.4元', '去看视频'])
+def test_two_minute_signin_honors_explicit_watch_timeout_without_confirming():
+    context, session, spec = setup(lambda s: (), check_in_video_timeout_seconds=20)
+    feed = replace(label('feed'), resource_id='com.kuaishou.nebula:id/follow_avatar_view')
+    session.nodes = lambda s: (feed, replace(label('timer', '01:50'), bounds=Rect(.80, .48, .96, .53)))
+    started = session.clock.now()
+    assert not KuaishouCheckInTask(spec, lambda _: True)._watch_signin_video(
+        context, spec.check_in, required_seconds=120,
+    )
+    assert (session.clock.now() - started).total_seconds() == 20
+    assert context.daily_value('check_in') is None
+    assert context.action_records.read('check_in')['submission_attempts'] == 0
+
+
+@pytest.mark.parametrize('caption', ['看视频1分钟领取今天奖励', '看视频2分钟领取今天奖励',
+                                     '看视频20分钟领取今天奖励', '连续签到14天得11.4元', '去看视频'])
 def test_kuaishou_task_row_signin_requires_the_explicit_today_prerequisite(caption):
     from hym.apps.app_specs.kuaishou import _video_signin_entry
     bounds = Rect(.352, .808, .750, .824)
@@ -3810,7 +3828,7 @@ def test_kuaishou_task_row_signin_requires_the_explicit_today_prerequisite(capti
     observation = Observation(session.descriptor.device_id, session.activity,
                               ui_nodes=tuple(session.nodes(session)))
     result = context.actions.resolve_in(_video_signin_entry(), observation)
-    assert result.found is (caption == '看视频1分钟领取今天奖励')
+    assert result.found is (caption in {'看视频1分钟领取今天奖励', '看视频2分钟领取今天奖励'})
     if result.found:
         assert .80 < result.target.point.x < .94
         assert .78 < result.target.point.y < .83
@@ -3966,7 +3984,8 @@ def test_kuaishou_restores_list_top_without_dismissing_expected_signin(page):
     assert all(g.end.y > g.start.y for g in session.swipe_gestures)
 
 
-def test_interrupted_video_can_resume_without_replaying_claim_action():
+@pytest.mark.parametrize('minutes', [1, 2])
+def test_interrupted_video_can_resume_without_replaying_claim_action(minutes):
     context, session, spec = setup(lambda s: ())
     context.mark_daily_action('check_in', DailyActionStatus.UNCERTAIN)
     started = session.clock.now()
@@ -3974,7 +3993,7 @@ def test_interrupted_video_can_resume_without_replaying_claim_action():
 
     def nodes(s):
         if s.taps == 0:
-            return TASK + (label('entry', description='看视频1分钟签到'),)
+            return TASK + (label('entry', description=f'看视频{minutes}分钟签到'),)
         if s.taps >= 2:
             return TASK + (label('done', '签到成功'),)
         if (s.clock.now() - started).total_seconds() >= 10:
