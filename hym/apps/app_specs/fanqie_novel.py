@@ -423,24 +423,16 @@ def fanqie_novel_spec() -> AppSpec:
                     (
                         target(
                             "番茄小说签到按钮",
-                            text_locator("去签到文本", "去签到"),
-                            text_locator("立即签到文本", "立即签到", priority=21),
-                            ocr_locator("去签到OCR", "去签到", confidence=0.45),
-                            ocr_locator("立即签到OCR", "立即签到", confidence=0.4, priority=22),
-                            text_locator(
-                                "签到领金币入口",
-                                "签到领金币",
-                                contains=True,
-                                region=Rect(0.02, 0.12, 0.70, 0.42),
-                                priority=23,
-                            ),
+                            # “去签到”也属于 188 元现金活动，不能单凭通用按钮认领普通签到。
+                            # 点击明确的普通签到行标题；自动弹出的今日签到面板仍由上一阶段领取。
+                            regex_locator("普通金币签到行文本", r"^(?:每日签到|签到领金币)$",
+                                          region=Rect(.02, .10, .70, .88)),
                             ocr_locator(
                                 "签到入口OCR",
-                                r"去签到|立即签到|签到领金币",
+                                r"^(?:每日签到|签到领金币)$",
                                 mode="regex",
-                                region=Rect(0.02, 0.10, 0.98, 0.55),
-                                confidence=0.35,
-                                priority=24,
+                                region=Rect(.02, .10, .70, .88),
+                                confidence=.45,
                             ),
                         ),
                     ),
