@@ -88,6 +88,33 @@ def _signin_panel() -> PopupDismissSpec:
     )
 
 
+def _completed_signin_panel() -> PopupDismissSpec:
+    """仅关闭已领取的签到结果，任务列表里的明日预告不算弹层。"""
+    return PopupDismissSpec(
+        marker=target(
+            "百度极速版已完成签到弹层",
+            regex_locator(
+                "完成签到弹层标题文本", r"^明日签到\s*[+＋]\s*\d+\s*金币$",
+                region=Rect(.15, .16, .86, .23),
+            ),
+            ocr_locator(
+                "完成签到弹层标题OCR", r"^明日签到\s*[+＋]\s*\d+\s*金币$", mode="regex",
+                region=Rect(.15, .16, .86, .23), confidence=.5,
+            ),
+        ),
+        close_target=target(
+            "百度极速版关闭已完成签到弹层",
+            replace(desc_locator("完成签到弹层关闭描述", "关闭"), region=Rect(.79, .13, .92, .19)),
+            ocr_locator(
+                "完成签到弹层关闭OCR", r"[×Xx✕✖]", mode="regex",
+                region=Rect(.79, .13, .92, .19), confidence=.3,
+            ),
+            # 2026-10-30 真机结果层：此坐标仅在上方完整标题命中后生效。
+            coordinate_locator("完成签到弹层关闭坐标", Point(.857, .164), priority=210),
+        ),
+    )
+
+
 def baidu_lite_spec() -> AppSpec:
     package_name = "com.baidu.searchbox.lite"
     profile = ObservationProfile(UiTreeSource.APPLICATION)
@@ -875,8 +902,8 @@ class BaiduLiteNavigationController(NavigationController):
 def create_plugin() -> ComposedAppPlugin:
     spec = baidu_lite_spec()
     navigation = BaiduLiteNavigationController(spec, spec.navigation.home_intercepts)
-    # 使用同一导航实现，只有浏览任务额外关闭签到面板；签到流程仍保留并领取。
-    content_popups = (*spec.navigation.home_intercepts, _signin_panel())
+    # 浏览时清理两种签到面板；签到本身仍保留待领取面板和完成凭据。
+    content_popups = (*spec.navigation.home_intercepts, _signin_panel(), _completed_signin_panel())
     content_navigation = replace(
         navigation, spec=replace(spec, navigation=replace(spec.navigation, home_intercepts=content_popups)),
         video_popups=content_popups,
@@ -957,12 +984,14 @@ def create_plugin() -> ComposedAppPlugin:
         max_dismissals=6,
         check_after_entry=True,
     )
-    pending = BaiduPendingRewardTask(task_page)
-    chest = BaiduChestRewardTask(spec, task_page)
+    # 签到先读取完成凭据；其他步骤再关闭结果层，避免遮住已达标红包。
+    reward_task_page = replace(task_page, popups=(_completed_signin_panel(), *task_page.popups))
+    pending = BaiduPendingRewardTask(reward_task_page)
+    chest = BaiduChestRewardTask(spec, reward_task_page)
     tasks = create_daily_task_set(
         spec,
         navigation=navigation,
-        task_page_navigator=task_page,
+        task_page_navigator=reward_task_page,
         content_handler=VideoContentTask(spec.identity, spec.video, content_navigation).run,
     )
     tasks = replace(

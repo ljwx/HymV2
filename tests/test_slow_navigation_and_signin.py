@@ -4513,6 +4513,36 @@ def test_lite_completed_signin_panel_is_closed_without_tapping_meal_or_reward_bu
     assert session.taps == 0
 
 
+@pytest.mark.parametrize('scene', ['completed', 'pending', 'task_preview'])
+def test_lite_reward_navigation_closes_only_the_completed_signin_modal(scene):
+    from hym.apps.app_specs.baidu_lite import create_plugin, _completed_signin_panel
+    caption = ('领取今日奖励' if scene == 'pending' else '明日签到+888金币')
+    bounds = Rect(.25, .70, .75, .74) if scene == 'task_preview' else Rect(.25, .18, .75, .21)
+    context, session, spec = setup(lambda s: (
+        label('task', '任务系统'), label('section', '看文章视频'),
+        *((replace(label('caption', caption), bounds=bounds),) if not s.taps else ()),
+    ), spec_factory=baidu_lite_spec)
+    plugin = create_plugin()
+    navigator = plugin.workflow.tasks.balance.__self__.go_task_page
+    clicked = []
+    original = session.tap
+    def tap(point, duration):
+        clicked.append(point)
+        return original(point, duration)
+    session.tap = tap
+
+    assert navigator(context)
+
+    assert clicked == ([Point(.857, .164)] if scene == 'completed' else [])
+    assert session.backs == 0
+    assert context.action_records.read('check_in')['submission_attempts'] == 0
+    # 签到自身要先读取完成凭据，不能把结果层当干扰提前吞掉。
+    signin = plugin.workflow.tasks.check_in.__self__
+    assert _completed_signin_panel().marker.target_id not in {
+        p.marker.target_id for p in signin.go_task_page.task_page.popups
+    }
+
+
 def test_fanqie_chest_obstruction_is_closed_before_signin_without_submitting_an_ad():
     context, session, spec = setup(lambda s: (
         (label('done', '明日再来'),) if s.taps >= 3 else
