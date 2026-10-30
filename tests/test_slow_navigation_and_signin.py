@@ -9,7 +9,7 @@ from hym.apps.app_specs.common import TaskPagePopupNavigator, text_target
 from hym.apps.app_specs.kuaishou import KuaishouCheckInTask, KuaishouChestRewardTask, KuaishouNavigationController, kuaishou_spec
 from hym.apps.app_specs.fanqie_novel import FanqieNovelBalancePageNavigator, FanqieNovelCheckInTask, FanqieNovelContentTask, FanqieNovelMealSubsidyTask, fanqie_novel_spec, _chest_choice_panel, _jump_game_popup, _sign_in_panel
 from hym.apps.app_specs.hema_theater import HemaCheckInPageNavigator, HemaCheckInTask, HemaNavigationController, hema_theater_spec
-from hym.apps.app_specs.douyin import DouyinBalancePageNavigator, DouyinPendingWatchRewardTask, DouyinRegularCheckInTask, douyin_spec
+from hym.apps.app_specs.douyin import DouyinBalancePageNavigator, DouyinCheckInTask, DouyinPendingWatchRewardTask, DouyinRegularCheckInTask, douyin_spec
 from hym.apps.app_specs.baidu_audio import BaiduAudioCheckInTask, BaiduAudioPendingRewardTask, BaiduAudioTaskPageNavigator, BaiduAudioWorkflowBuilder, baidu_audio_spec
 from hym.apps.app_specs.baidu_lite import BaiduCheckInNavigator, BaiduChestRewardTask, BaiduLiteNavigationController, BaiduPendingRewardTask, baidu_lite_spec
 from hym.apps.specs import AdSpec, BalanceAssetSpec, CheckInStageSpec, InteractionSpec, PopupDismissSpec
@@ -511,6 +511,8 @@ def test_douyin_pending_signin_reopens_wallet_for_confirmation_without_resubmitt
                     bounds=Rect(.16, .80, .71, .84)),
         )
     context, session, spec = setup(nodes, spec_factory=douyin_spec, check_in_state_timeout_seconds=0)
+    context.mark_daily_action('check_in', DailyActionStatus.PENDING_CONFIRMATION,
+                              stage_id='领取今日签到金币', target_id='抖音钱包今日领取')
     context.mark_daily_action('check_in', DailyActionStatus.UNCERTAIN,
                               stage_id='领取今日签到金币', target_id='抖音钱包今日领取')
 
@@ -523,6 +525,60 @@ def test_douyin_pending_signin_reopens_wallet_for_confirmation_without_resubmitt
     stages = [e.data['stage_id'] for e in context.events.events
               if e.event_type == 'reward.check_in.stage.matched']
     assert stages == ['打开钱包签到页']
+
+
+def pending_wallet_nodes():
+    return tuple(replace(label(name, text), bounds=rect) for name, text, rect in (
+        ('wallet', '我的钱包', Rect(.10, .05, .32, .08)),
+        ('earnings', '累计金币收益', Rect(.10, .24, .40, .27)),
+        ('pending', '今日可领', Rect(.10, .37, .27, .39)),
+        ('amount', '10', Rect(.32, .37, .38, .39)),
+        ('claim', '领取', Rect(.75, .37, .83, .39)),
+    ))
+
+
+@pytest.mark.parametrize('case', ['pending', 'young', 'zero', 'foreign', 'wallet', 'earnings', 'pending_caption', 'amount', 'claim'])
+def test_douyin_wallet_pending_requires_a_complete_fresh_wallet_frame(case):
+    context, session, spec = setup(lambda _: (), spec_factory=douyin_spec)
+    context.mark_daily_action('check_in', DailyActionStatus.PENDING_CONFIRMATION)
+    session.clock.sleep(5 if case == 'young' else 61)
+    nodes = pending_wallet_nodes()
+    if case in {'wallet', 'earnings', 'amount', 'claim', 'pending_caption'}:
+        nodes = tuple(n for n in nodes if n.node_id != ('pending' if case == 'pending_caption' else case))
+    if case == 'zero':
+        nodes = tuple(replace(n, text='0') if n.node_id == 'amount' else n for n in nodes)
+    activity = ActivityInfo('other.app') if case == 'foreign' else session.activity
+    observation = Observation(context.device_id, activity, ui_nodes=nodes)
+    state = DouyinCheckInTask(spec, lambda _: True)._match_state(
+        context, spec.check_in, (), observation, committed=True,
+    )
+    assert (state is not None and state[0] == 'not_done') is (case == 'pending')
+    assert context.action_records.read('check_in')['correction_attempts'] == 0
+    assert session.taps == 0
+
+
+@pytest.mark.parametrize('claim_succeeds', [True, False])
+def test_douyin_wallet_corrects_pending_once_and_never_replays_again(claim_succeeds):
+    def nodes(session):
+        if claim_succeeds and session.taps:
+            return (replace(label('receipt', '今日已领'), bounds=Rect(.72, .31, .87, .33)),)
+        return pending_wallet_nodes()
+    context, session, spec = setup(nodes, spec_factory=douyin_spec, check_in_state_timeout_seconds=0)
+    context.mark_daily_action('check_in', DailyActionStatus.PENDING_CONFIRMATION,
+                              stage_id='领取今日签到金币', target_id='抖音钱包今日领取')
+    context.mark_daily_action('check_in', DailyActionStatus.UNCERTAIN,
+                              stage_id='领取今日签到金币', target_id='抖音钱包今日领取')
+    session.clock.sleep(61)
+    task = DouyinCheckInTask(spec, lambda _: True)
+    outcome = task.run(context)
+    assert (outcome.status is WorkflowStatus.SUCCESS) is claim_succeeds
+    assert session.taps == 1
+    assert context.action_records.read('check_in')['submission_attempts'] == 2
+    assert context.action_records.read('check_in')['correction_attempts'] == 1
+    session.clock.sleep(1900)
+    task.run(context)
+    assert session.taps == 1
+    assert context.action_records.read('check_in')['submission_attempts'] == 2
 
 
 @pytest.mark.parametrize('popup_factory', [_jump_game_popup, _sign_in_panel])

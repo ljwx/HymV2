@@ -86,7 +86,7 @@ from hym.core.pages import ObservationProfile, PageSpec
 from hym.core.targets import LocatorKind, LocatorSpec
 from hym.runtime.context import AppContext, DailyActionStatus
 from hym.runtime.navigation import NavigationController
-from hym.runtime.rewards import BalanceTask, CheckInTask
+from hym.runtime.rewards import BalanceTask, CheckInTask, _confirmation_grace_elapsed
 from hym.runtime.navigation_budget import navigation_operation
 from hym.runtime.workflow import StepDefinition, StepOutcome
 
@@ -1048,6 +1048,34 @@ class DouyinWorkflowBuilder:
 @dataclass(frozen=True, slots=True)
 class DouyinCheckInTask(CheckInTask):
     """使用公共状态等待，不为同一次签到额外睡眠、导航和重放状态流。"""
+
+    def _match_state(self, context, spec, stages, observation, *, committed):
+        state = CheckInTask._match_state(self, context, spec, stages, observation, committed=committed)
+        if (state is not None or not committed or observation is None
+                or observation.activity.package_name != self.app_spec.identity.package_name
+                or not _confirmation_grace_elapsed(context)):
+            return state
+        if any(p.marker is not None and context.actions.resolve_in(p.marker, observation).found
+               for p in self.app_spec.navigation.task_intercepts):
+            return None
+        # 钱包“天天金币”与新人签到有独立界面。只有标题、收益卡、今日可领、
+        # 正数金额和领取按钮在同一帧成立时，才允许公共账本的唯一补交。
+        # 不把累计收益、泛化“领取”或残留的单行文案当作未到账反证。
+        def exact(name, text, region):
+            return target(name, text_locator(name + "文本", text, region=region),
+                          ocr_locator(name + "OCR", text, mode="exact", region=region, confidence=.65))
+        pending = exact("抖音钱包今日仍可领", "今日可领", Rect(.05, .20, .46, .43))
+        amount = target("抖音钱包今日正数金币",
+                        regex_locator("今日正数金币文本", r"^[1-9]\d*$", region=Rect(.28, .20, .46, .43)),
+                        ocr_locator("今日正数金币OCR", r"^[1-9]\d*$", mode="regex",
+                                    region=Rect(.28, .20, .46, .43), confidence=.65))
+        markers = (exact("抖音钱包标题", "我的钱包", Rect(.05, .03, .55, .12)),
+                   exact("抖音钱包累计收益", "累计金币收益", Rect(.05, .15, .50, .32)),
+                   pending, amount, exact("抖音钱包仍可领取按钮", "领取", Rect(.65, .20, .95, .43)))
+        if not all(context.actions.resolve_in(marker, observation).found for marker in markers):
+            return None
+        retry_spec = replace(spec, not_done_targets=(pending,), retry_pending_once_if_not_done=True)
+        return CheckInTask._match_state(self, context, retry_spec, (), observation, committed=True)
 
 
 @dataclass(frozen=True, slots=True)
