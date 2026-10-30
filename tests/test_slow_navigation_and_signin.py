@@ -581,6 +581,38 @@ def test_douyin_wallet_corrects_pending_once_and_never_replays_again(claim_succe
     assert context.action_records.read('check_in')['submission_attempts'] == 2
 
 
+@pytest.mark.parametrize('scene', ['receipt', 'claim', 'still_pending', 'stuck'])
+def test_douyin_pending_confirmation_returns_from_scrolled_list_before_opening_wallet(scene):
+    def nodes(s):
+        if not s.taps or scene == 'stuck':
+            return (replace(label('top', '返回顶部'), bounds=Rect(.80, .07, .95, .10)),)
+        if s.taps == 1:
+            return (
+                label('title', '天天领金币'),
+                replace(label('description', description='今日签到立即领10金币，做任务最高领34461金币'),
+                        bounds=Rect(.16, .80, .71, .84)),
+            )
+        if scene == 'receipt' or scene == 'claim' and s.taps >= 3:
+            return (replace(label('claimed', '今日已领'), bounds=Rect(.72, .31, .87, .33)),)
+        return pending_wallet_nodes()
+    context, session, spec = setup(nodes, spec_factory=douyin_spec, check_in_state_timeout_seconds=0)
+    context.mark_daily_action('check_in', DailyActionStatus.PENDING_CONFIRMATION,
+                              stage_id='领取今日签到金币', target_id='抖音钱包今日领取')
+    context.mark_daily_action('check_in', DailyActionStatus.UNCERTAIN)
+    session.clock.sleep(61)
+
+    outcome = DouyinCheckInTask(spec, lambda _: True).run(context)
+
+    assert (outcome.status is WorkflowStatus.SUCCESS) is (scene in {'receipt', 'claim'})
+    assert session.taps == {'receipt': 2, 'claim': 3, 'still_pending': 3, 'stuck': 1}[scene]
+    record = context.action_records.read('check_in')
+    assert record['submission_attempts'] == (2 if scene in {'claim', 'still_pending'} else 1)
+    assert record['correction_attempts'] == int(scene in {'claim', 'still_pending'})
+    stages = [e.data['stage_id'] for e in context.events.events
+              if e.event_type == 'reward.check_in.stage.matched']
+    assert stages[:2] == (['回到任务页顶部'] if scene == 'stuck' else ['回到任务页顶部', '打开钱包签到页'])
+
+
 @pytest.mark.parametrize('popup_factory', [_jump_game_popup, _sign_in_panel])
 @pytest.mark.parametrize('close_present', [True, False])
 def test_fanqie_close_description_never_resolves_an_unrelated_clickable_button(popup_factory, close_present):

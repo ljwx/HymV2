@@ -446,6 +446,7 @@ def douyin_spec() -> AppSpec:
                     "回到任务页顶部",
                     (_return_to_top(),),
                     commit_action=False,
+                    reopen_for_confirmation=True,
                     wait_seconds=2.0,
                 ),
                 CheckInStageSpec(
@@ -684,7 +685,8 @@ def douyin_spec() -> AppSpec:
                 ),
             ),
             close_with_back=True,
-            max_transitions=4,
+            # 返顶、打开钱包、两次反证、唯一补交、到账，另留一次干扰处置。
+            max_transitions=6,
             # 冷启动可能先展示昨日缓存的“明天领”；只用当前明确的去签到按钮反证。
             revalidate_cached=True,
             not_done_targets=(target(
