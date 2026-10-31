@@ -1357,6 +1357,7 @@ def test_douyin_requires_visible_bottom_reward_label_and_supports_moved_tab(left
 
 @pytest.mark.parametrize('text,bounds,found', [
     ('赚钱', Rect(.68, .953, .78, .975), True),
+    ('赚钱', Rect(.738, .063, .805, .081), True),
     ('赚钱', Rect(.45, .40, .55, .43), False),
     ('+', Rect(.45, .953, .55, .975), False),
 ])
@@ -1367,9 +1368,23 @@ def test_douyin_visual_task_entry_does_not_tap_camera_or_body_copy(text, bounds,
     result = context.actions.resolve_in(spec.navigation.task_entry, observation)
     assert result.found is found
     if found:
-        assert result.target.strategy_id == '赚钱入口OCR'
+        assert result.target.strategy_id == ('顶部赚钱入口OCR' if bounds.bottom < .10 else '赚钱入口OCR')
         assert result.target.point.x > .65
     assert session.taps == session.backs == 0
+
+
+def test_douyin_uses_top_reward_entry_when_bottom_center_is_camera():
+    node = replace(label('reward', '赚钱'), bounds=Rect(.738, .063, .805, .081))
+    context, session, spec = setup(lambda _: (
+        node, replace(label('camera', '+'), bounds=Rect(.45, .953, .55, .975)),
+    ), spec_factory=douyin_spec)
+
+    with patch.object(session, 'tap', wraps=session.tap) as tap:
+        assert context.actions.tap_target(spec.navigation.task_entry, timeout=0)
+
+    assert session.taps == 1
+    assert tap.call_args.args[0].y < .10
+    assert tap.call_args.args[0].x > .65
 
 
 def test_douyin_centered_task_title_is_not_cut_off_or_confused_with_feed():

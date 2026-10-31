@@ -166,6 +166,7 @@ def douyin_spec() -> AppSpec:
         "抖音任务入口",
         text_locator("赚钱底栏文本", "赚钱", region=Rect(0.18, 0.90, 0.82, 1.0), priority=10),
         replace(desc_locator("赚钱底栏描述", "赚钱", priority=11), region=Rect(.18, .90, .82, 1.0)),
+        text_locator("顶部赚钱入口文本", "赚钱", region=Rect(.68, .045, .84, .09), priority=12),
         ocr_locator(
             "赚钱入口OCR",
             "赚钱",
@@ -174,6 +175,8 @@ def douyin_spec() -> AppSpec:
             confidence=0.45,
             priority=20,
         ),
+        ocr_locator("顶部赚钱入口OCR", "赚钱", mode="exact",
+                    region=Rect(.68, .045, .84, .09), confidence=.65, priority=21),
         image_locator("任务标签图片", "douyin/main_task_tab.png"),
         # 同一设备的底栏会切成中间“+”拍摄按钮，不能在未识别入口时盲点中间。
         required=True,
