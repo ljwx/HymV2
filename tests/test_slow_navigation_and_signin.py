@@ -3583,6 +3583,52 @@ def test_douyin_cash_compact_crop_keeps_amount_format_and_confidence_requirement
     assert session.taps == session.backs == 0
 
 
+def test_lite_closes_episode_picker_before_back_to_task_source():
+    context, session, spec = setup(lambda s: (
+        (replace(label('home', '百度'), bounds=Rect(.06, .95, .16, .99)),) if s.phase >= 2 else ()
+    ), spec_factory=baidu_lite_spec)
+    original = session.observe
+
+    def observe(request):
+        session.activity = ActivityInfo(spec.identity.package_name,
+            'MainActivity' if session.phase >= 2 else 'CollectionFlowActivity')
+        result = original(request)
+        texts = (
+            OcrText('简介', Rect(.04, .42, .12, .44), 1, 'vision'),
+            OcrText('选集', Rect(.17, .42, .26, .44), 1, 'vision'),
+        ) if session.phase == 0 and request.include_screenshot else ()
+        return replace(result, observation=replace(result.observation, ocr_texts=texts))
+
+    session.observe = observe
+    with patch.object(session, 'tap', wraps=session.tap) as tap:
+        reached = BaiduLiteNavigationController(spec).go_home(context)
+
+    assert reached
+    assert session.taps == session.backs == 1
+    assert tap.call_args.args[0] == Point(.95, .32)
+
+
+@pytest.mark.parametrize('scene', ['player_footer', 'missing_intro', 'foreign', 'activity_changed'])
+def test_lite_episode_picker_close_requires_owned_activity_and_both_visible_tabs(scene):
+    context, session, spec = setup(lambda _: (), spec_factory=baidu_lite_spec)
+    package = 'other.app' if scene == 'foreign' else spec.identity.package_name
+    current = Observation(context.device_id, ActivityInfo(package, 'CollectionFlowActivity'))
+    texts = (OcrText('选集', Rect(.17, .42, .26, .44), 1, 'vision'),)
+    if scene != 'missing_intro':
+        texts += (OcrText('简介', Rect(.04, .42, .12, .44), 1, 'vision'),)
+    if scene == 'player_footer':
+        texts = tuple(replace(text, bounds=Rect(.2, .94, .3, .97)) for text in texts)
+    visual = replace(current, ocr_texts=texts)
+    if scene == 'activity_changed':
+        visual = replace(visual, activity=ActivityInfo(spec.identity.package_name, 'MainActivity'))
+    context.actions.with_screenshot = Mock(return_value=visual)
+
+    assert not BaiduLiteNavigationController(spec)._dismiss_episode_picker(context, current)
+    assert session.taps == session.backs == 0
+    if scene == 'foreign':
+        context.actions.with_screenshot.assert_not_called()
+
+
 def test_douyin_balance_returns_to_account_card_before_reading_scrolled_task_numbers():
     def nodes(s):
         if not s.taps:
