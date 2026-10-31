@@ -63,8 +63,8 @@ class StubActions:
     def needs_screenshot(self, targets):
         return False
 
-    def wait_for_any(self, targets, *, timeout):
-        return self.resolve_many(targets)
+    def wait_until(self, targets, evaluate, *, timeout):
+        return evaluate(self.observe(include_ui_tree=True, include_screenshot=False))
 
     def resolve_many(self, targets, *, include_screenshot=False):
         self.screenshot_requests.append(include_screenshot)
@@ -79,10 +79,10 @@ class StubActions:
 
     def resolve_in(self, target_spec, observation):
         if target_spec.target_id == self.start_target.target_id:
-            if self.always_on_ad or self.observation_count == 1:
+            if self.always_on_ad or self.observation_count <= 2:
                 return _found(target_spec, observation.observation_id)
         if target_spec.target_id == self.exit_target.target_id:
-            if not self.always_on_ad and self.observation_count >= 2:
+            if not self.always_on_ad and self.observation_count >= 3:
                 return _found(target_spec, observation.observation_id)
         return ResolveResult(ResolveStatus.NOT_FOUND)
 
@@ -121,8 +121,8 @@ class ExitPromptActions:
     def needs_screenshot(self, targets):
         return False
 
-    def wait_for_any(self, targets, *, timeout):
-        return self.resolve_many(targets)
+    def wait_until(self, targets, evaluate, *, timeout):
+        return evaluate(self.observe(include_ui_tree=True, include_screenshot=False))
 
     def resolve_many(self, targets, *, include_screenshot=False):
         for target_spec in targets:
@@ -260,7 +260,7 @@ class AdStateMachineTest(unittest.TestCase):
         outcome = AdStateMachine().run(context, self.spec)
 
         self.assertEqual(WorkflowStatus.RETRYABLE_FAILURE, outcome.status)
-        self.assertEqual(2, actions.observation_count)
+        self.assertEqual(3, actions.observation_count)
         self.assertEqual(2, len(actions.pressed))
         self.assertEqual([35], context.timing.clock.sleeps)
         self.assertTrue(any(args[0] == "ad.recovery.required" for args, _ in context.events))

@@ -5,7 +5,7 @@ from datetime import timedelta
 
 from hym.apps.specs import AdExitStrategy, AdSpec
 from hym.core.events import EventLevel
-from hym.core.models import SystemKey, WorkflowStatus
+from hym.core.models import Observation, SystemKey, WorkflowStatus
 from hym.runtime.context import AppContext
 from hym.runtime.workflow import StepOutcome
 
@@ -26,15 +26,35 @@ class AdStateMachine:
         )
         needs_screenshot = actions.needs_screenshot(page_targets)
         # 广告启动也按状态等待，慢设备不再受固定三次短轮询限制。
-        entered = actions.wait_for_any(
+        last_observation: Observation | None = None
+
+        def entry_in(observation: Observation):
+            nonlocal last_observation
+            last_observation = observation
+            return _first_match(actions, spec.start_markers, observation)
+
+        entered = actions.wait_until(
             spec.start_markers,
+            entry_in,
             timeout=max(0.0, float(context.option(
                 "ad_entry_timeout_seconds",
                 context.option("page_ready_timeout_seconds", spec.entry_attempts * 2.0),
             ))),
         )
         if entered is None:
-            return StepOutcome.failure("没有识别到广告播放页")
+            # 保存作出失败判断的原帧，恢复首页后再截图会丢失广告入口现场。
+            # 未取得观察时不额外读取设备，避免诊断延长慢设备的超时。
+            artifacts = () if last_observation is None else context.diagnostics.capture(
+                f"{context.app.app_id}-广告入口未确认", observation=last_observation,
+            )
+            outputs = {"reason_code": "ad_entry_not_recognized",
+                       "observation_id": last_observation.observation_id if last_observation else None}
+            context.emit(
+                "ad.entry.unconfirmed", "广告入口未确认", "等待结束仍未识别到广告播放页，保留原观察",
+                level=EventLevel.WARNING, workflow_id="daily", step_id="ad",
+                status="retryable_failure", data=outputs, artifacts=artifacts,
+            )
+            return StepOutcome(WorkflowStatus.RETRYABLE_FAILURE, "没有识别到广告播放页", outputs, artifacts)
 
         stage_waited = False
         back_attempts = 0

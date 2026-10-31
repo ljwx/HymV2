@@ -3812,6 +3812,60 @@ def test_ad_entry_waits_for_delayed_player_before_starting_reward_wait(options, 
     assert delay <= wait_started[0] <= 25
 
 
+def test_ad_entry_timeout_preserves_last_judged_frame_without_another_device_read():
+    context, session, _ = setup(lambda _: (), ad_entry_timeout_seconds=2)
+    original = session.observe
+    observed = []
+
+    def observe(request):
+        result = original(request)
+        observed.append(result.observation)
+        return result
+
+    session.observe = observe
+    saved = object()
+    counts_at_capture = []
+
+    def capture(name, *, observation):
+        counts_at_capture.append(session.observations)
+        assert observation is observed[-1]
+        return (saved,)
+
+    context.diagnostics.capture = capture
+    ad = AdSpec(start_markers=(text_target('广告播放', '广告倒计时'),),
+                exit_targets=(), continue_targets=(), next_sequences=(),
+                close_targets=(), final_close_targets=())
+
+    outcome = AdStateMachine().run(context, ad)
+
+    assert outcome.status is WorkflowStatus.RETRYABLE_FAILURE
+    assert outcome.artifacts == (saved,)
+    assert counts_at_capture == [session.observations]
+    assert len(observed) > 1
+    assert outcome.outputs['observation_id'] == observed[-1].observation_id
+    event = next(e for e in context.events.events if e.event_type == 'ad.entry.unconfirmed')
+    assert event.artifacts == outcome.artifacts
+    assert event.data['observation_id'] == observed[-1].observation_id
+    assert session.taps == session.backs == 0
+
+
+def test_ad_entry_timeout_without_observation_does_not_trigger_fresh_capture():
+    context, session, _ = setup(lambda _: ())
+    context.actions.wait_until = Mock(return_value=None)
+    context.diagnostics.capture = Mock()
+    ad = AdSpec(start_markers=(text_target('广告播放', '广告倒计时'),),
+                exit_targets=(), continue_targets=(), next_sequences=(),
+                close_targets=(), final_close_targets=())
+
+    outcome = AdStateMachine().run(context, ad)
+
+    assert outcome.status is WorkflowStatus.RETRYABLE_FAILURE
+    assert outcome.outputs['observation_id'] is None
+    assert outcome.artifacts == ()
+    context.diagnostics.capture.assert_not_called()
+    assert session.observations == session.taps == session.backs == 0
+
+
 def test_wait_timeout_is_bounded_and_visual_fallback_is_throttled():
     context, session, spec = setup(lambda s: ())
     context.actions = ActionController(context, HybridLocator(
