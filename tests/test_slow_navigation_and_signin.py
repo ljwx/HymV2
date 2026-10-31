@@ -2044,6 +2044,36 @@ def test_hema_episode_ocr_excludes_back_arrow_before_using_player_return():
     assert any(e.event_type == 'navigation.player.back' for e in context.events.events)
 
 
+@pytest.mark.parametrize('scene', ['task', 'body', 'foreign'])
+def test_hema_task_header_ocr_separates_adjacent_tabs_without_accepting_body_copy(scene):
+    context, session, spec = setup(lambda _: (), spec_factory=hema_theater_spec)
+    if scene == 'foreign':
+        session.activity = ActivityInfo('other.app', 'MainActivity')
+    header = OcrText('福利中心', Rect(.04, .076, .256, .103), 1, 'test')
+    joined = OcrText('福利中心 福利商城', Rect(.04, .076, .489, .103), .5, 'test')
+    body = OcrText('福利中心', Rect(.04, .40, .256, .43), 1, 'test')
+    def recognize(image, region):
+        item = body if scene == 'body' else joined if region is None or region.right > .45 else header
+        return (item,) if region is None or (
+            region.left <= item.bounds.center.x <= region.right
+            and region.top <= item.bounds.center.y <= region.bottom
+        ) else ()
+    context.actions.locator = HybridLocator(context.random, ocr_engine=SimpleNamespace(recognize=recognize))
+    original = session.observe
+    def observe(request):
+        result = original(request)
+        if request.include_screenshot:
+            return replace(result, observation=replace(result.observation, screenshot=ImageFrame(1, 1, b'123')))
+        return result
+    session.observe = observe
+    if scene == 'task':
+        assert HemaNavigationController(spec).go_task_page(context)
+        assert session.clock.sleeps == []
+    else:
+        assert not context.actions.match_page(spec.navigation.task_page).matched
+    assert session.taps == session.backs == 0
+
+
 def test_hema_fullscreen_return_waits_for_delayed_episode_controls():
     context, session, spec = setup(lambda _: (), spec_factory=hema_theater_spec)
     session.activity = ActivityInfo(spec.identity.package_name, 'NewPlayDetailActivity')

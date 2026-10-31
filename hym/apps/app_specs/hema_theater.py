@@ -396,7 +396,8 @@ def hema_theater_spec() -> AppSpec:
             "福利中心页头OCR",
             "福利中心",
             mode="exact",
-            region=Rect(0.0, 0.04, 0.55, 0.15),
+            # 相邻“福利商城”会与页头合并成一行；只裁左侧页签，保留精确匹配。
+            region=Rect(0.0, 0.04, 0.30, 0.12),
             confidence=0.45,
         ),
         required=True,
