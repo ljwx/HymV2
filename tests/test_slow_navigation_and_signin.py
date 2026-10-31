@@ -2967,6 +2967,35 @@ def test_partial_fanqie_ad_requires_real_signin_completion():
     assert session.taps == 2
 
 
+@pytest.mark.parametrize('scene', ['panel', 'absent', 'foreign'])
+def test_fanqie_leaves_uncertain_signin_panel_without_replaying_or_confirming_claim(scene):
+    context, session, spec = setup(lambda s: (
+        (label('panel', '今日签到可领'),) if scene != 'absent' and not s.taps
+        else (label('task', '福利中心'),)
+    ), spec_factory=fanqie_novel_spec)
+    context.mark_daily_action('check_in', DailyActionStatus.PENDING_CONFIRMATION)
+    context.mark_daily_action('check_in', DailyActionStatus.UNCERTAIN)
+    before = context.action_records.read('check_in')
+    if scene == 'foreign':
+        session.activity = ActivityInfo('other.app', 'MainActivity')
+    failure = StepOutcome.failure('签到已提交但仍未确认')
+    with patch.object(CheckInTask, 'run', return_value=failure), patch.object(
+        session, 'tap', wraps=session.tap,
+    ) as tap:
+        result = FanqieNovelCheckInTask(spec, lambda _: True).run(context)
+
+    assert result is failure
+    assert context.action_records.read('check_in') == before
+    assert context.daily_value('check_in') is None
+    assert session.backs == 0
+    assert session.taps == int(scene == 'panel')
+    if scene == 'panel':
+        assert tap.call_args.args[0] == Point(.50, .767)
+        current = context.actions.observe(include_ui_tree=True, include_screenshot=False)
+        assert not context.actions.resolve_in(_sign_in_panel().marker, current).found
+    assert not any(e.event_type == 'reward.check_in.recorded' for e in context.events.events)
+
+
 def test_fanqie_promotion_and_streak_are_not_completion_evidence():
     context, session, spec = setup(lambda _: (
         label('streak', '已连续签到3天'), label('offer', '今日签到领300金币'),

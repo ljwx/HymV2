@@ -671,7 +671,20 @@ class FanqieNovelCheckInTask(CheckInTask):
             self.app_spec.navigation,
             task_intercepts=(*self.app_spec.navigation.task_intercepts, obstruction),
         ))
-        return CheckInTask.run(replace(self, app_spec=scoped_spec), context)
+        outcome = CheckInTask.run(replace(self, app_spec=scoped_spec), context)
+        if context.daily_action_status("check_in") is DailyActionStatus.UNCERTAIN:
+            # 确认已结束，未成功的签到面板不应继续遮住饭点补贴等独立任务。
+            # 保留提交检查点和失败凭据；关闭面板不代表签到成功，也不补交。
+            panel = _sign_in_panel()
+            observation = context.actions.observe_for(
+                (panel.marker, panel.close_target), include_screenshot=True,
+            )
+            if observation is not None and observation.activity.package_name == context.app.package_name:
+                closed = NavigationController.dismiss_popup_in(context, (panel,), observation)
+                if closed:
+                    NavigationController(self.app_spec).emit_popup_dismissed(context, closed)
+                    context.timing.operation_delay()
+        return outcome
 
     def _run_states(self, context, spec, checkpoint):
         # 只有明确看见福利列表下部、且没有签到状态/预期面板时才恢复起点。
