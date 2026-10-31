@@ -1592,7 +1592,7 @@ class AppSpecLayoutTest(unittest.TestCase):
         }
         exit_targets = {target.target_id for target in spec.ad.exit_targets}
 
-        self.assertIn("赚钱底栏坐标", task_entry_strategies)
+        self.assertNotIn("赚钱底栏坐标", task_entry_strategies)
         self.assertIn("新版已签描述", task_marker_strategies)
         self.assertIn("钱包今日已领文本", sign_in_strategies)
         self.assertIn("赚钱入口OCR", task_entry_strategies)

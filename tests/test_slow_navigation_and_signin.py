@@ -1343,17 +1343,33 @@ def test_douyin_shared_activity_and_viewpager_are_not_proof_of_video_feed():
     assert not context.actions.resolve_in(spec.navigation.home_marker, current).found
 
 
-def test_douyin_uses_visible_bottom_reward_label_and_keeps_coordinate_as_last_fallback():
-    node = replace(label('reward', '赚钱'), bounds=Rect(.45, .953, .55, .975))
+@pytest.mark.parametrize('left', [.22, .45, .68])
+def test_douyin_requires_visible_bottom_reward_label_and_supports_moved_tab(left):
+    node = replace(label('reward', '赚钱'), bounds=Rect(left, .953, left + .10, .975))
     context, session, spec = setup(lambda _: (node,), spec_factory=douyin_spec)
     assert context.actions.tap_target(spec.navigation.task_entry, timeout=0)
     observation = Observation(session.descriptor.device_id, session.activity, ui_nodes=(node,))
     result = context.actions.resolve_in(spec.navigation.task_entry, observation)
     assert result.target.strategy_id == '赚钱底栏文本'
     assert .95 < result.target.point.y < .98
-    fallback = context.actions.resolve_in(spec.navigation.task_entry, replace(observation, ui_nodes=()))
-    assert fallback.target.strategy_id == '赚钱底栏坐标'
-    assert .95 < fallback.target.point.y < .98
+    assert not context.actions.resolve_in(spec.navigation.task_entry, replace(observation, ui_nodes=())).found
+
+
+@pytest.mark.parametrize('text,bounds,found', [
+    ('赚钱', Rect(.68, .953, .78, .975), True),
+    ('赚钱', Rect(.45, .40, .55, .43), False),
+    ('+', Rect(.45, .953, .55, .975), False),
+])
+def test_douyin_visual_task_entry_does_not_tap_camera_or_body_copy(text, bounds, found):
+    context, session, spec = setup(lambda _: (), spec_factory=douyin_spec)
+    observation = Observation(context.device_id, session.activity,
+                              ocr_texts=(OcrText(text, bounds, 1, 'vision'),))
+    result = context.actions.resolve_in(spec.navigation.task_entry, observation)
+    assert result.found is found
+    if found:
+        assert result.target.strategy_id == '赚钱入口OCR'
+        assert result.target.point.x > .65
+    assert session.taps == session.backs == 0
 
 
 def test_douyin_centered_task_title_is_not_cut_off_or_confused_with_feed():

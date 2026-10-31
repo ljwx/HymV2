@@ -33,7 +33,7 @@
 - 首页：底部“首页” + 视频流标记（user_avatar/顶部“推荐”任选），且不能出现任务页标记。
 - 已确认处于视频流时不重复点击“首页”，避免在单视频和视频列表之间切换。
 - “检测到更新”弹窗点击“以后再说”，并排除为可操作首页，避免在遮罩下浏览。
-- 任务入口：已校准的赚钱底栏坐标，兼容图片和底部“赚钱”OCR；任务页：“金币收益”/
+- 任务入口：识别底部“赚钱”文字、描述或图片，支持底栏位置变化；不盲点中间拍摄按钮。任务页：“金币收益”/
   “现金收益”的文字或描述，以及新版“今日签到立即领…金币，做任务最高领…金币”描述，
   兼容“已签到N天”/标题“赚钱任务”/新版签到或看视频任务 OCR。
   列表下翻时先点“返回顶部”，再识别签到。
@@ -164,17 +164,18 @@ def douyin_spec() -> AppSpec:
     )
     task_entry = target(
         "抖音任务入口",
-        text_locator("赚钱底栏文本", "赚钱", region=Rect(0.38, 0.90, 0.62, 1.0), priority=10),
+        text_locator("赚钱底栏文本", "赚钱", region=Rect(0.18, 0.90, 0.82, 1.0), priority=10),
+        replace(desc_locator("赚钱底栏描述", "赚钱", priority=11), region=Rect(.18, .90, .82, 1.0)),
         ocr_locator(
             "赚钱入口OCR",
             "赚钱",
             mode="exact",
-            region=Rect(0.38, 0.90, 0.62, 1.0),
+            region=Rect(0.18, 0.90, 0.82, 1.0),
             confidence=0.45,
             priority=20,
         ),
         image_locator("任务标签图片", "douyin/main_task_tab.png"),
-        coordinate_locator("赚钱底栏坐标", Point(0.50, 0.965), priority=90),
+        # 同一设备的底栏会切成中间“+”拍摄按钮，不能在未识别入口时盲点中间。
         required=True,
     )
     task_marker = target(
