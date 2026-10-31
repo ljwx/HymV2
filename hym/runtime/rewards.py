@@ -14,6 +14,7 @@ from hym.apps.specs import (
     WithdrawalSpec,
 )
 from hym.core.events import EventLevel
+from hym.core.navigation import NavigationResult
 from hym.core.models import Observation, Point, SwipeGesture, SystemKey, WorkflowStatus
 from hym.core.targets import ResolveResult, TargetSpec
 from hym.runtime.ads import AdStateMachine
@@ -601,7 +602,11 @@ class BalanceTask:
             context.daily_value("balance_navigation_failed")
         )
         navigation_limit = max(1, int(option("balance_navigation_attempts_per_day", 3)))
-        if navigation_failures >= navigation_limit:
+        # 其他任务在本轮重新验收了任务页时，允许余额走正常导航复核。
+        # 不清空累计失败；复核再次失败会写入失败结果，后续仍受上限约束。
+        previous_navigation = context.step_progress("navigation.task").get("last_result")
+        recovered = isinstance(previous_navigation, NavigationResult) and previous_navigation.reached
+        if navigation_failures >= navigation_limit and not recovered:
             return StepOutcome.skipped("今日余额页面导航失败次数已达上限，保留采集额度")
         navigation = navigate_task_page(context, self.go_task_page)
         if not navigation:

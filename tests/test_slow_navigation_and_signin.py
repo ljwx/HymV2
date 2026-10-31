@@ -17,6 +17,7 @@ from hym.apps.targets import ocr_locator, target, text_locator
 from hym.core.config import AppRunSettings, BehaviorSettings
 from hym.core.events import InMemoryEventSink
 from hym.core.models import ActionResult, ActionStatus, ActivityInfo, ArtifactRef, DeviceDescriptor, ImageFrame, Observation, ObservationResult, OcrText, Point, Rect, UiNode, WorkflowStatus
+from hym.core.navigation import NavigationResult, NavigationStatus
 from hym.locators.hybrid import HybridLocator
 from hym.core.pages import PageSpec
 from hym.runtime.actions import ActionController
@@ -135,6 +136,45 @@ def test_balance_waits_only_for_incomplete_fields_and_records_one_complete_frame
     if mode == 'ready':
         assert session.screenshots == 1
     assert session.taps == session.backs == 0
+
+
+@pytest.mark.parametrize('last_status', [None, NavigationStatus.REACHED, NavigationStatus.EXHAUSTED])
+def test_balance_failure_cap_allows_revalidation_only_after_another_task_recovered(last_status):
+    context, session, spec = setup(lambda _: (label('coin', '123'), label('cash', '4.56')),
+                                  record_balance_each_run=True)
+    original = session.observe
+    def observe(request):
+        result = original(request)
+        return replace(result, observation=replace(result.observation, screenshot=ImageFrame(1, 1, b'123')))
+    session.observe = observe
+    context.mark_daily('balance_navigation_failed', 3)
+    if last_status is not None:
+        context.step_progress('navigation.task')['last_result'] = NavigationResult(last_status)
+    spec = replace(spec, balance=replace(spec.balance, assets=(
+        BalanceAssetSpec('coin', '金币', text_target('coin', '123'), unit='金币'),
+        BalanceAssetSpec('cash', '现金', text_target('cash', '4.56'), scale=2, unit='元'),
+    ), enter_target=None, close_with_back=False, page_marker=None))
+    navigate = Mock(return_value=True)
+    outcome = BalanceTask(spec, navigate).run(context)
+    recovered = last_status is NavigationStatus.REACHED
+    assert outcome.status is (WorkflowStatus.SUCCESS if recovered else WorkflowStatus.SKIPPED)
+    assert navigate.call_count == int(recovered)
+    assert context.daily_value('balance_navigation_failed')['value'] == 3
+    assert len([e for e in context.events.events if e.event_type == 'reward.balance.recorded']) == int(recovered)
+    assert session.taps == session.backs == 0
+
+
+def test_balance_revalidation_failure_restores_cap_without_resetting_daily_history():
+    context, _, spec = setup(lambda _: (), record_balance_each_run=True)
+    context.mark_daily('balance_navigation_failed', 3)
+    context.step_progress('navigation.task')['last_result'] = NavigationResult(NavigationStatus.REACHED)
+    navigate = Mock(return_value=False)
+    task = BalanceTask(spec, navigate)
+    assert task.run(context).status is WorkflowStatus.RETRYABLE_FAILURE
+    assert context.daily_value('balance_navigation_failed')['value'] == 4
+    assert task.run(context).status is WorkflowStatus.SKIPPED
+    assert navigate.call_count == 1
+    assert context.daily_value('balance') is None
 
 
 @pytest.mark.parametrize('scene', ['unrelated', 'misaligned', 'signin', 'foreign'])
