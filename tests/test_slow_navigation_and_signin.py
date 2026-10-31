@@ -3583,15 +3583,17 @@ def test_douyin_cash_compact_crop_keeps_amount_format_and_confidence_requirement
     assert session.taps == session.backs == 0
 
 
-def test_lite_closes_episode_picker_before_back_to_task_source():
+@pytest.mark.parametrize('close_to_home', [False, True])
+def test_lite_closes_episode_picker_before_back_to_task_source(close_to_home):
+    home_phase = 1 if close_to_home else 2
     context, session, spec = setup(lambda s: (
-        (replace(label('home', '百度'), bounds=Rect(.06, .95, .16, .99)),) if s.phase >= 2 else ()
+        (replace(label('home', '百度'), bounds=Rect(.06, .95, .16, .99)),) if s.phase >= home_phase else ()
     ), spec_factory=baidu_lite_spec)
     original = session.observe
 
     def observe(request):
         session.activity = ActivityInfo(spec.identity.package_name,
-            'MainActivity' if session.phase >= 2 else 'CollectionFlowActivity')
+            'MainActivity' if session.phase >= home_phase else 'CollectionFlowActivity')
         result = original(request)
         texts = (
             OcrText('简介', Rect(.04, .42, .12, .44), 1, 'vision'),
@@ -3604,7 +3606,8 @@ def test_lite_closes_episode_picker_before_back_to_task_source():
         reached = BaiduLiteNavigationController(spec).go_home(context)
 
     assert reached
-    assert session.taps == session.backs == 1
+    assert session.taps == 1
+    assert session.backs == int(not close_to_home)
     assert tap.call_args.args[0] == Point(.95, .32)
 
 

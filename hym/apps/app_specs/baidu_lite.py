@@ -772,7 +772,8 @@ class BaiduLiteNavigationController(NavigationController):
                              package_name=self.spec.identity.package_name),
         )
         current = context.actions.observe(include_ui_tree=False, include_screenshot=False)
-        self._dismiss_episode_picker(context, current)
+        if self._dismiss_episode_picker(context, current):
+            current = context.actions.observe(include_ui_tree=False, include_screenshot=False)
         blockers = (self.spec.navigation.task_marker, *self.spec.navigation.task_preserve,
                     *(p.marker for p in self.spec.navigation.home_intercepts if p.marker is not None),
                     *(() if self.spec.ad is None else self.spec.ad.start_markers))
