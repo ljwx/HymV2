@@ -3765,6 +3765,27 @@ def test_douyin_cash_uses_local_crop_when_wide_ocr_has_low_confidence():
     assert resolved.target.strategy_id == '顶部现金数字局部OCR'
 
 
+@pytest.mark.parametrize('text,confidence,found', [
+    ('5.46', 1, True), ('5.46', .5, False), ('546', 1, False), ('5.4', 1, False),
+])
+def test_hema_cash_crop_preserves_decimal_and_confidence_requirements(text, confidence, found):
+    context, session, spec = setup(lambda _: (), spec_factory=hema_theater_spec)
+    def recognize(frame, region):
+        if region == Rect(.49, .152, .68, .20):
+            return (OcrText(text, Rect(.51, .16, .67, .19), confidence, 'vision'),)
+        # 2026-11-01 新机原图：金额和相邻标题、按钮置信度均为 .3。
+        return (OcrText('5.46', Rect(.51, .16, .67, .19), .3, 'vision'),)
+    context.actions.locator = HybridLocator(context.random, ocr_engine=SimpleNamespace(recognize=recognize))
+    observation = Observation(context.device_id, session.activity, screenshot=ImageFrame(1, 1, b'\0\0\0'))
+    cash = next(asset.target for asset in spec.balance.assets if asset.asset_key == 'cash')
+    result = context.actions.resolve_in(cash, observation)
+    assert result.found is found
+    if found:
+        assert result.target.evidence == '5.46'
+        assert result.target.strategy_id == '现金余额数字局部OCR'
+    assert session.taps == session.backs == 0
+
+
 @pytest.mark.parametrize('text,confidence,found', [('17.63', 1, True), ('17.63', .5, False), ('1763', 1, False)])
 def test_douyin_cash_compact_crop_keeps_amount_format_and_confidence_requirements(text, confidence, found):
     context, session, spec = setup(lambda _: (), spec_factory=douyin_spec)

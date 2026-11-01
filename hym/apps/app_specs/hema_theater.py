@@ -668,6 +668,16 @@ def hema_theater_spec() -> AppSpec:
                             region=Rect(0.48, 0.12, 0.82, 0.23),
                             confidence=0.4,
                         ),
+                        # 新机把金额、标题和提现按钮一起识别时置信度仅 .3；
+                        # 单独取金额，保留原区域兼容旧机，并要求完整两位小数。
+                        ocr_locator(
+                            "现金余额数字局部OCR",
+                            r"^\d+\.\d{2}$",
+                            mode="regex",
+                            region=Rect(.49, .152, .68, .20),
+                            confidence=.65,
+                            priority=81,
+                        ),
                     ),
                     scale=2,
                     unit="元",
