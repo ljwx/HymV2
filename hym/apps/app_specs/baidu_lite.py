@@ -284,6 +284,22 @@ def baidu_lite_spec() -> AppSpec:
         ),
     )
     chest_choice = chest_choice_popup("百度极速版")
+    boost_popup = PopupDismissSpec(
+        marker=target(
+            "百度极速版阅读翻倍推广面板",
+            text_locator("阅读翻倍推广标题文本", "送你一个翻倍特权",
+                         region=Rect(.25, .27, .77, .31)),
+            ocr_locator("阅读翻倍推广标题OCR", "送你一个翻倍特权", mode="exact",
+                        region=Rect(.25, .27, .77, .31), confidence=.65),
+        ),
+        close_target=target(
+            "百度极速版关闭阅读翻倍推广",
+            replace(desc_locator("阅读翻倍推广关闭描述", "关闭"), region=Rect(.79, .25, .86, .29)),
+            ocr_locator("阅读翻倍推广关闭OCR", r"^[×Xx✕✖]$", mode="regex",
+                        region=Rect(.79, .25, .86, .29), confidence=.3),
+            coordinate_locator("阅读翻倍推广右上关闭坐标", Point(.827, .269)),
+        ),
+    )
     update_popup = PopupDismissSpec(
         marker=target(
             "百度极速版版本更新弹窗",
@@ -328,10 +344,10 @@ def baidu_lite_spec() -> AppSpec:
             home_tab=home_tab,
             task_entry=task_entry,
             task_marker=task_marker,
-            launch_intercepts=(tutorial, update_popup, chest_choice),
+            launch_intercepts=(tutorial, update_popup, chest_choice, boost_popup),
             # 该弹窗也会在浏览途中出现，不能只在进入视频页时检查一次。
-            home_intercepts=(tutorial, continuous_watch_popup, update_popup, navigation_ad_exit, navigation_ad, chest_choice),
-            task_intercepts=(update_popup, navigation_ad_exit, navigation_ad, chest_choice),
+            home_intercepts=(tutorial, continuous_watch_popup, update_popup, navigation_ad_exit, navigation_ad, chest_choice, boost_popup),
+            task_intercepts=(update_popup, navigation_ad_exit, navigation_ad, chest_choice, boost_popup),
             task_preserve=(_signin_panel().marker,),
             reselect_home_tab=True,
             select_home_tab_before_task=False,

@@ -1496,6 +1496,23 @@ def test_baidu_ad_recovery_preserves_only_the_identified_free_pool_panel():
     navigation.recover_home.assert_called_once_with(context)
 
 
+@pytest.mark.parametrize('title,expected', [('送你一个翻倍特权', True), ('阅读奖励已到账', False)])
+def test_baidu_closes_reading_boost_promotion_without_starting_the_ad(title, expected):
+    context, session, spec = setup(lambda _: (
+        replace(label('boost', title), bounds=Rect(.30, .28, .70, .30)),
+        replace(label('ad', '看广告立即领特权'), bounds=Rect(.25, .61, .75, .67)),
+    ), spec_factory=baidu_lite_spec)
+    popup = next(p for p in spec.navigation.task_intercepts if p.marker.target_id == '百度极速版阅读翻倍推广面板')
+    observation = context.actions.observe_for((popup.marker, popup.close_target), include_screenshot=True)
+    with patch.object(session, 'tap', wraps=session.tap) as tap:
+        closed = NavigationController.dismiss_popup_in(context, (popup,), observation)
+    assert bool(closed) is expected
+    assert session.taps == int(expected)
+    if expected:
+        assert .79 < tap.call_args.args[0].x < .86
+        assert .25 < tap.call_args.args[0].y < .29
+
+
 def test_baidu_free_pool_step_is_after_ads_before_balance_and_can_be_selected_by_user():
     from hym.core.config import FlowStepSettings
     from hym.core.control import TaskScope
