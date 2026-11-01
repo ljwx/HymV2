@@ -62,7 +62,7 @@
       "description": "百度极速版",
       "steps": [
         "每日签到", "领取已有内容红包", "浏览内容", "领取内容红包",
-        "领取任务页宝箱", "广告奖励", "记录余额", "更新提现信息"
+        "领取任务页宝箱", "广告奖励", "领取聚财基础金币", "记录余额", "更新提现信息"
       ],
       "options": {"content_time_budget_seconds": 180, "daily_content_time_budget_seconds": 180, "optional_ad_time_budget_seconds": 90}
     },

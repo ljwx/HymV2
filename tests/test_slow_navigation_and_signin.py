@@ -11,7 +11,7 @@ from hym.apps.app_specs.fanqie_novel import FanqieNovelBalancePageNavigator, Fan
 from hym.apps.app_specs.hema_theater import HemaCheckInPageNavigator, HemaCheckInTask, HemaNavigationController, hema_theater_spec
 from hym.apps.app_specs.douyin import DouyinBalancePageNavigator, DouyinCheckInTask, DouyinPendingWatchRewardTask, DouyinRegularCheckInTask, douyin_spec
 from hym.apps.app_specs.baidu_audio import BaiduAudioCheckInTask, BaiduAudioPendingRewardTask, BaiduAudioTaskPageNavigator, BaiduAudioWorkflowBuilder, baidu_audio_spec
-from hym.apps.app_specs.baidu_lite import BaiduCheckInNavigator, BaiduChestRewardTask, BaiduLiteNavigationController, BaiduPendingRewardTask, baidu_lite_spec
+from hym.apps.app_specs.baidu_lite import BaiduCheckInNavigator, BaiduChestRewardTask, BaiduCoinPoolRewardTask, BaiduLiteNavigationController, BaiduPendingRewardTask, baidu_lite_spec, create_plugin as create_baidu_lite_plugin
 from hym.apps.specs import AdSpec, BalanceAssetSpec, CheckInStageSpec, InteractionSpec, PopupDismissSpec
 from hym.apps.targets import ocr_locator, target, text_locator
 from hym.core.config import AppRunSettings, BehaviorSettings
@@ -1425,6 +1425,87 @@ def test_douyin_uses_top_reward_entry_when_bottom_center_is_camera():
     assert session.taps == 1
     assert tap.call_args.args[0].y < .10
     assert tap.call_args.args[0].x > .65
+
+
+def baidu_pool_nodes(session):
+    if session.phase:
+        return (label('receipt', '领取成功'),)
+    return (
+        replace(label('pool', '574金币已备好！'), bounds=Rect(.18, .225, .78, .26)),
+        replace(label('free', '直接领取'), bounds=Rect(.38, .70, .62, .73)),
+    )
+
+
+def test_baidu_pool_claims_free_option_once_and_requires_a_receipt():
+    context, session, spec = setup(baidu_pool_nodes, spec_factory=baidu_lite_spec)
+    task = BaiduCoinPoolRewardTask(spec, Mock())
+    assert task.run(context).status is WorkflowStatus.SUCCESS
+    assert task.run(context).status is WorkflowStatus.ALREADY_DONE
+    assert session.taps == 1 and session.backs == 0
+    assert context.daily_action_status('coin_pool_reward') is DailyActionStatus.CONFIRMED
+    assert context.action_records.read('coin_pool_reward')['submission_attempts'] == 1
+
+
+@pytest.mark.parametrize('title_confidence,expected', [(.5, True), (.3, False)])
+def test_baidu_pool_accepts_observed_complete_title_only_with_reliable_free_button(title_confidence, expected):
+    context, session, spec = setup(lambda _: (), spec_factory=baidu_lite_spec)
+    observation = Observation(context.device_id, session.activity, ocr_texts=(
+        OcrText('574金币已备好！', Rect(.16, .222, .775, .265), title_confidence, 'macos_vision'),
+        OcrText('直接领取', Rect(.378, .701, .632, .730), 1, 'macos_vision'),
+    ))
+    assert BaiduCoinPoolRewardTask(spec, Mock())._visible(context, observation) is expected
+    assert session.taps == session.backs == 0
+
+
+@pytest.mark.parametrize('variant', ['no_title', 'no_free', 'foreign'])
+def test_baidu_pool_requires_its_own_title_free_button_and_app(variant):
+    def nodes(session):
+        all_nodes = baidu_pool_nodes(session)
+        return all_nodes[1:] if variant == 'no_title' else all_nodes[:1] if variant == 'no_free' else all_nodes
+    context, session, spec = setup(nodes, spec_factory=baidu_lite_spec)
+    if variant == 'foreign':
+        session.activity = ActivityInfo('another.app', 'MainActivity')
+    assert BaiduCoinPoolRewardTask(spec, Mock()).run(context).status is WorkflowStatus.SKIPPED
+    assert session.taps == session.backs == 0
+
+
+@pytest.mark.parametrize('false_receipt', [False, True])
+def test_baidu_pool_unchanged_panel_is_not_success_and_is_not_submitted_again(false_receipt):
+    def nodes(session):
+        panel = baidu_pool_nodes(SimpleNamespace(phase=0))
+        return (*panel, label('other-receipt', '领取成功')) if false_receipt else panel
+    context, session, spec = setup(nodes, spec_factory=baidu_lite_spec)
+    task = BaiduCoinPoolRewardTask(spec, Mock())
+    assert task.run(context).status is WorkflowStatus.NO_PROGRESS
+    observations = session.observations
+    assert task.run(context).status is WorkflowStatus.NO_PROGRESS
+    assert session.observations == observations
+    assert session.taps == 1
+    assert context.daily_action_status('coin_pool_reward') is DailyActionStatus.UNCERTAIN
+
+
+def test_baidu_ad_recovery_preserves_only_the_identified_free_pool_panel():
+    context, session, spec = setup(baidu_pool_nodes, spec_factory=baidu_lite_spec)
+    navigation = Mock()
+    task = BaiduCoinPoolRewardTask(spec, navigation)
+    task.recover_after_ad(context)
+    navigation.recover_home.assert_not_called()
+    assert session.taps == session.backs == 0
+    session.phase = 1
+    task.recover_after_ad(context)
+    navigation.recover_home.assert_called_once_with(context)
+
+
+def test_baidu_free_pool_step_is_after_ads_before_balance_and_can_be_selected_by_user():
+    from hym.core.config import FlowStepSettings
+    from hym.core.control import TaskScope
+    context, _, _ = setup(baidu_pool_nodes, spec_factory=baidu_lite_spec)
+    plugin = create_baidu_lite_plugin()
+    ids = [step.step_id for step in plugin.build_workflow(context).steps]
+    assert ids.index('广告奖励') < ids.index('领取聚财基础金币') < ids.index('记录余额')
+    context.settings = replace(context.settings, flow_steps=(FlowStepSettings('领取聚财基础金币'),))
+    steps = plugin.build_workflow(context).steps
+    assert [step.step_id for step in steps if step.task_scope is not TaskScope.SETUP] == ['领取聚财基础金币']
 
 
 def test_douyin_centered_task_title_is_not_cut_off_or_confused_with_feed():

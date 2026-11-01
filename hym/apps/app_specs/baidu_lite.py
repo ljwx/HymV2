@@ -22,6 +22,7 @@ from dataclasses import dataclass, replace
 
 from hym.apps.app_specs.common import TaskPagePopupNavigator, text_target
 from hym.apps.app_specs.baidu_common import BaiduContentRewardTask, balance_header, chest_choice_popup, restore_rewards_header, scrolled_rewards_header
+from hym.apps.daily import DailyWorkflowBuilder
 from hym.apps.plugin import (
     ComposedAppPlugin,
     create_daily_plugin,
@@ -57,9 +58,9 @@ from hym.core.pages import ObservationProfile, PageSpec
 from hym.core.targets import LocatorKind
 from hym.runtime.ads import AdStateMachine
 from hym.runtime.reward_policy import run_optional_ad
-from hym.runtime.context import AppContext
+from hym.runtime.context import AppContext, DailyActionStatus
 from hym.runtime.navigation import NavigationController
-from hym.runtime.rewards import CheckInTask
+from hym.runtime.rewards import AdRewardTask, CheckInTask
 from hym.runtime.video import VideoContentTask
 from hym.runtime.workflow import StepDefinition, StepOutcome
 
@@ -585,6 +586,109 @@ class BaiduCheckInNavigator:
 
 
 @dataclass(frozen=True, slots=True)
+class BaiduCoinPoolRewardTask:
+    """聚财面板的免费档独立领取，不能把选择面板当成广告播放页。"""
+
+    spec: AppSpec
+    navigation: NavigationController
+
+    @staticmethod
+    def targets():
+        return (
+            target("百度极速版聚财金币已备好",
+                   regex_locator("聚财金币标题文本", r"^\d+\s*金币已备好[!！]?$",
+                                 region=Rect(.16, .215, .85, .265)),
+                   ocr_locator("聚财金币标题OCR", r"^\d+\s*金币已备好[!！]?$", mode="regex",
+                               region=Rect(.16, .215, .85, .265), confidence=.45)),
+            target("百度极速版聚财免费领取",
+                   text_locator("聚财直接领取文本", "直接领取", region=Rect(.18, .68, .83, .76)),
+                   ocr_locator("聚财直接领取OCR", "直接领取", mode="exact",
+                               region=Rect(.18, .68, .83, .76), confidence=.65)),
+        )
+
+    def _visible(self, context, observation):
+        return (observation is not None
+                and observation.activity.package_name == self.spec.identity.package_name
+                and all(context.actions.resolve_in(goal, observation).found for goal in self.targets()))
+
+    def recover_after_ad(self, context):
+        observation = context.actions.observe_for(self.targets(), include_screenshot=True)
+        if self._visible(context, observation):
+            context.emit("navigation.reward.panel_preserved", "保留免费奖励面板",
+                         "广告入口出现聚财免费档，保留给独立领取步骤", status="preserved")
+            return
+        self.navigation.recover_home(context)
+
+    def run(self, context):
+        action = "coin_pool_reward"
+        status = context.daily_action_status(action)
+        if status is DailyActionStatus.CONFIRMED:
+            return StepOutcome(WorkflowStatus.ALREADY_DONE, "今天已确认聚财基础金币")
+        if status is not DailyActionStatus.NOT_STARTED:
+            return StepOutcome.unconfirmed("聚财基础金币已提交待确认，不重复领取")
+        goals = self.targets()
+        receipt = target(
+            "百度极速版聚财领取回执",
+            regex_locator("聚财到账文本", r"^(?:金币到账|领取成功|恭喜获得)(?:\s*\d+\s*金币)?$"),
+            ocr_locator("聚财到账OCR", r"^(?:金币到账|领取成功|恭喜获得)(?:\s*\d+\s*金币)?$",
+                        mode="regex", region=Rect(.10, .15, .90, .75), confidence=.65),
+        )
+        observation = context.actions.observe_for(goals, include_screenshot=True)
+        if not self._visible(context, observation):
+            return StepOutcome.skipped("当前没有已确认的聚财免费领取面板")
+        resolved = context.actions.resolve_in(goals[1], observation)
+        context.mark_daily_action(action, DailyActionStatus.PENDING_CONFIRMATION,
+                                  evidence_target_id=goals[0].target_id)
+        if not context.actions.tap_resolved(resolved.target):
+            context.mark_daily_action(action, DailyActionStatus.UNCERTAIN)
+            return StepOutcome.unconfirmed("聚财免费领取输入未确认，保留提交记录")
+        last = observation
+        def received(current):
+            nonlocal last
+            if current is not None:
+                last = current
+            return current if (current is not None
+                and current.activity.package_name == self.spec.identity.package_name
+                and not context.actions.resolve_in(goals[0], current).found
+                and context.actions.resolve_in(receipt, current).found) else None
+        confirmed = context.actions.wait_until((goals[0], receipt), received, timeout=8)
+        if confirmed is None:
+            context.mark_daily_action(action, DailyActionStatus.UNCERTAIN)
+            artifacts = context.diagnostics.capture("百度聚财免费领取待确认", observation=last) if last else ()
+            return StepOutcome.unconfirmed("聚财基础金币已提交，尚未取得到账回执", artifacts=artifacts)
+        context.mark_daily_action(action, DailyActionStatus.CONFIRMED,
+                                  evidence_target_id=receipt.target_id)
+        context.record_reward("baidu_coin_pool", "聚财基础金币已取得到账回执",
+                              workflow_id="daily", step_id="领取聚财基础金币",
+                              evidence_target_id=receipt.target_id)
+        return StepOutcome.success("聚财基础金币免费领取完成")
+
+
+@dataclass(frozen=True, slots=True)
+class BaiduLiteWorkflowBuilder:
+    base: DailyWorkflowBuilder
+    coin_pool: BaiduCoinPoolRewardTask
+
+    @property
+    def tasks(self):
+        return self.base.tasks
+
+    @property
+    def navigation(self):
+        return self.base.navigation
+
+    def build(self, context):
+        definition = self.base.build(context)
+        steps = list(definition.steps)
+        index = next((i for i, step in enumerate(steps) if step.step_id == "记录余额"), len(steps))
+        steps.insert(index, StepDefinition(
+            "领取聚财基础金币", "领取聚财基础金币", self.coin_pool.run,
+            task_scope=TaskScope.FULL_ONLY,
+        ))
+        return replace(definition, steps=tuple(steps))
+
+
+@dataclass(frozen=True, slots=True)
 class BaiduChestRewardTask:
     """处理任务页右下角宝箱及当前版本的二选一奖励。"""
 
@@ -1017,6 +1121,7 @@ def create_plugin() -> ComposedAppPlugin:
     reward_task_page = replace(task_page, popups=(_completed_signin_panel(), *task_page.popups))
     pending = BaiduPendingRewardTask(reward_task_page)
     chest = BaiduChestRewardTask(spec, reward_task_page)
+    coin_pool = BaiduCoinPoolRewardTask(spec, navigation)
     tasks = create_daily_task_set(
         spec,
         navigation=navigation,
@@ -1025,6 +1130,7 @@ def create_plugin() -> ComposedAppPlugin:
     )
     tasks = replace(
         tasks,
+        ad_reward=AdRewardTask(spec, reward_task_page, coin_pool.recover_after_ad).run,
         # 弹窗可在导航结束后才出现，签到状态循环也使用相同干扰规则。
         check_in=CheckInTask(
             replace(spec, navigation=replace(
@@ -1033,7 +1139,7 @@ def create_plugin() -> ComposedAppPlugin:
             BaiduCheckInNavigator(spec, task_page),
         ).run,
     )
-    return create_daily_plugin(
+    plugin = create_daily_plugin(
         spec,
         navigation=navigation,
         tasks=tasks,
@@ -1055,3 +1161,4 @@ def create_plugin() -> ComposedAppPlugin:
             ),
         ),
     )
+    return ComposedAppPlugin(spec, BaiduLiteWorkflowBuilder(plugin.workflow, coin_pool))
