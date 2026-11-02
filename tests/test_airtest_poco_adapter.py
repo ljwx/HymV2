@@ -837,7 +837,7 @@ class AirtestPocoDeviceAdapterTest(unittest.TestCase):
 
         self.assertTrue(connected.succeeded)
         self.assertEqual("2147483647", self.manager.dev.screen_off_timeout)
-        self.assertIn(("wake",), self.manager.dev.calls)
+        self.assertIn(("keyevent", "WAKEUP"), self.manager.dev.calls)
 
         disconnected = self.adapter.disconnect()
 
@@ -870,7 +870,7 @@ class AirtestPocoDeviceAdapterTest(unittest.TestCase):
         self.assertIn("后台重启尚未停止", result.message)
         self.assertTrue(self.manager.poco.agent.stopped)
         self.assertIn(("disconnect",), self.manager.dev.calls)
-        self.assertNotIn(("wake",), self.manager.dev.calls)
+        self.assertNotIn(("keyevent", "WAKEUP"), self.manager.dev.calls)
         self.assertIsNone(self.adapter._manager)
 
     @patch("hym.adapters.airtest_poco.sleep")
@@ -888,6 +888,22 @@ class AirtestPocoDeviceAdapterTest(unittest.TestCase):
         self.manager.get_screen_size = lambda: self.fail("不应触发已失效的 Poco 通道")
 
         self.assertTrue(self.adapter.unlock().succeeded)
+
+    def test_connection_and_unlock_do_not_install_helper_for_a_locked_device(self):
+        # Airtest wake/unlock 可能因非安全锁屏未立即消失而安装 Yosemite；
+        # 不依赖辅助 APK，初始化也不能让解锁留在安装等待中。
+        self.manager.dev.wake = Mock(side_effect=AssertionError("would install Yosemite"))
+        self.manager.dev.unlock = Mock(side_effect=AssertionError("would use helper"))
+        self.manager.dev.is_locked = Mock(return_value=True)
+
+        self.assertTrue(self.adapter.connect().succeeded)
+        self.assertTrue(self.adapter.unlock().succeeded)
+
+        self.manager.dev.wake.assert_not_called()
+        self.manager.dev.unlock.assert_not_called()
+        self.assertEqual(2, self.manager.dev.calls.count(("keyevent", "WAKEUP")))
+        self.assertIn(("shell", "wm dismiss-keyguard"), self.manager.dev.calls)
+        self.assertEqual(["swipe_up_unlock"], self.manager.started)
 
     def test_health_check_uses_input_resolution_when_poco_is_unavailable(self):
         original_shell = self.manager.dev.shell

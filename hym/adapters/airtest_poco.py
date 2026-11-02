@@ -325,7 +325,9 @@ class AirtestPocoDeviceAdapter:
             return
         previous = str(shell("settings get system screen_off_timeout")).strip()
         self._screen_off_timeout = previous if previous and previous != "null" else None
-        manager.dev.wake()
+        # Airtest wake() 会在锁屏未立即消失时安装 Yosemite；系统唤醒键即可亮屏，
+        # 解锁留给 unlock，避免慢设备连接被无关的辅助 APK 安装阻塞。
+        manager.dev.keyevent("WAKEUP")
         shell("settings put system screen_off_timeout 2147483647")
 
     def _restore_screen_timeout(self, manager: Any) -> None:
@@ -480,10 +482,11 @@ class AirtestPocoDeviceAdapter:
 
     def unlock(self) -> ActionResult:
         def execute(manager) -> None:
-            manager.dev.wake()
+            manager.dev.keyevent("WAKEUP")
             self._dismiss_emui_proximity_overlay(manager)
             if manager.dev.is_locked():
-                manager.dev.unlock()
+                # 只请求系统取消非安全锁屏，不进入 Airtest 的辅助 APK 兜底。
+                manager.dev.shell("wm dismiss-keyguard")
                 manager.swipe_up_unlock()
 
         return self._run_action("unlock", execute)
