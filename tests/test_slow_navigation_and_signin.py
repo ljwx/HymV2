@@ -687,6 +687,31 @@ def test_fanqie_weekly_signin_claim_requires_its_own_coin_panel(title):
     assert context.action_records.read('check_in')['submission_attempts'] == 0
 
 
+@pytest.mark.parametrize('confirm_visible', [True, False])
+def test_hema_ad_exit_confirmation_takes_priority_over_the_ad_behind_it(confirm_visible):
+    context, session, spec = setup(lambda _: (), spec_factory=hema_theater_spec)
+    texts = [OcrText('15秒更快拿奖', Rect(.20, .29, .80, .33), 1, 'vision')]
+    if confirm_visible:
+        texts.extend((
+            OcrText('观看满15秒即可获得奖励', Rect(.261, .449, .737, .470), 1, 'vision'),
+            OcrText('放弃奖励离开', Rect(.170, .557, .428, .578), 1, 'vision'),
+            OcrText('抓住奖励机会', Rect(.57, .557, .83, .578), 1, 'vision'),
+        ))
+    observation = Observation(context.device_id, session.activity, ocr_texts=tuple(texts))
+
+    close = NavigationController.find_popup_close_in(context, spec.navigation.home_intercepts, observation)
+
+    assert close is not None
+    if confirm_visible:
+        assert close.target_id == '河马剧场确认放弃奖励离开'
+        assert close.point.x < .48 and .54 < close.point.y < .59
+        assert context.actions.resolve_in(spec.ad.exit_prompt_markers[0], observation).found
+        assert context.actions.resolve_in(spec.ad.exit_prompt_close_targets[0], observation).found
+    else:
+        assert close.target_id == '河马剧场关闭更快拿奖广告'
+    assert session.observations == session.taps == 0
+
+
 @pytest.mark.parametrize('scene', ['receipt', 'claim', 'still_pending', 'stuck'])
 def test_douyin_pending_confirmation_returns_from_scrolled_list_before_opening_wallet(scene):
     def nodes(s):

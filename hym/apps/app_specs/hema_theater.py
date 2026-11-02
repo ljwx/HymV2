@@ -426,6 +426,21 @@ def hema_theater_spec() -> AppSpec:
         "河马剧场广告关闭坐标兜底",
         coordinate_locator("广告右上角关闭坐标", Point(0.93, 0.085)),
     )
+    exit_confirmation = PopupDismissSpec(
+        marker=target(
+            "河马剧场广告退出确认",
+            regex_locator("退出确认奖励说明文本", r"^观看满\s*\d+\s*秒即可获得奖励$",
+                          region=Rect(.20, .44, .80, .51)),
+            ocr_locator("退出确认奖励说明OCR", r"^观看满\s*\d+\s*秒即可获得奖励$", mode="regex",
+                        region=Rect(.20, .44, .80, .51), confidence=.65),
+        ),
+        close_target=target(
+            "河马剧场确认放弃奖励离开",
+            text_locator("放弃奖励离开文本", "放弃奖励离开", region=Rect(.12, .54, .48, .59)),
+            ocr_locator("放弃奖励离开OCR", "放弃奖励离开", mode="exact",
+                        region=Rect(.12, .54, .48, .59), confidence=.65),
+        ),
+    )
     ad = AdSpec(
         start_markers=(
             target(
@@ -460,6 +475,8 @@ def hema_theater_spec() -> AppSpec:
         next_sequences=(),
         close_targets=(ad_close,),
         final_close_targets=(ad_close, ad_close_fallback),
+        exit_prompt_markers=(exit_confirmation.marker,),
+        exit_prompt_close_targets=(exit_confirmation.close_target,),
         exit_targets=(task_marker, feed_marker),
         exit_strategy=AdExitStrategy.CLOSE_FIRST,
         completion_wait_seconds=60.0,
@@ -530,7 +547,9 @@ def hema_theater_spec() -> AppSpec:
             task_preserve=(signin_panel,),
             launch_intercepts=(youth_mode, pending_reward),
             # 播放器是正常内容页面，不能作为弹窗交给视频循环关闭。
-            home_intercepts=(youth_mode, pending_reward, limited_offer, faster_reward),
+            # 退出确认覆盖在广告上方；必须先关最上层，不能一直点背后的叉号。
+            home_intercepts=(exit_confirmation, youth_mode, pending_reward, limited_offer, faster_reward),
+            task_intercepts=(exit_confirmation,),
             reselect_home_tab=False,
             select_home_tab_before_task=False,
             home_page=PageSpec(
