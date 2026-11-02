@@ -433,12 +433,19 @@ def hema_theater_spec() -> AppSpec:
                           region=Rect(.20, .44, .80, .51)),
             ocr_locator("退出确认奖励说明OCR", r"^观看满\s*\d+\s*秒即可获得奖励$", mode="regex",
                         region=Rect(.20, .44, .80, .51), confidence=.65),
+            regex_locator("提前领奖挽留标题文本", r"^点击进入浏览\s*\d+\s*秒\s*提前领奖$",
+                          region=Rect(.06, .31, .92, .355)),
+            ocr_locator("提前领奖挽留标题OCR", r"^点击进入浏览\s*\d+\s*秒\s*提前领奖$", mode="regex",
+                        region=Rect(.06, .31, .92, .355), confidence=.45),
         ),
         close_target=target(
             "河马剧场确认放弃奖励离开",
             text_locator("放弃奖励离开文本", "放弃奖励离开", region=Rect(.12, .54, .48, .59)),
             ocr_locator("放弃奖励离开OCR", "放弃奖励离开", mode="exact",
                         region=Rect(.12, .54, .48, .59), confidence=.65),
+            text_locator("残忍离开文本", "残忍离开", region=Rect(.34, .76, .66, .80)),
+            ocr_locator("残忍离开OCR", "残忍离开", mode="exact",
+                        region=Rect(.34, .76, .66, .80), confidence=.65),
         ),
     )
     ad = AdSpec(
