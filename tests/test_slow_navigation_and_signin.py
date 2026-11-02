@@ -3803,6 +3803,31 @@ def test_douyin_cash_compact_crop_keeps_amount_format_and_confidence_requirement
     assert session.taps == session.backs == 0
 
 
+@pytest.mark.parametrize('text,confidence,found', [
+    ('5.96', 1, True), ('5.96', .5, False), ('596', 1, False), ('5.9', 1, False),
+])
+def test_douyin_lower_account_amount_keeps_decimal_and_confidence_requirements(text, confidence, found):
+    context, session, spec = setup(lambda _: (), spec_factory=douyin_spec)
+    def recognize(frame, region):
+        if region == Rect(.48, .175, .68, .21):
+            return (OcrText(text, Rect(.483, .178, .669, .210), confidence, 'vision'),)
+        # 新机原图：宽区域完整金额置信度仅 .5，旧局部区域截断金额。
+        if region == Rect(.42, .14, .72, .21):
+            return (OcrText('5.96', Rect(.497, .178, .669, .210), .5, 'vision'),)
+        return ()
+    context.actions.locator = HybridLocator(context.random, ocr_engine=SimpleNamespace(recognize=recognize))
+    observation = Observation(context.device_id, session.activity, screenshot=ImageFrame(1, 1, b'\0\0\0'))
+    cash = next(asset.target for asset in spec.balance.assets if asset.asset_key == 'cash')
+
+    result = context.actions.resolve_in(cash, observation)
+
+    assert result.found is found
+    if found:
+        assert result.target.evidence == '5.96'
+        assert result.target.strategy_id == '下移账户现金数字局部OCR'
+    assert session.observations == session.taps == session.backs == 0
+
+
 @pytest.mark.parametrize('close_to_home', [False, True])
 def test_lite_closes_episode_picker_before_back_to_task_source(close_to_home):
     home_phase = 1 if close_to_home else 2

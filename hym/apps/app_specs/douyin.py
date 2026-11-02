@@ -764,6 +764,14 @@ def douyin_spec() -> AppSpec:
                             region=Rect(.49, .16, .71, .195),
                             confidence=.65, priority=78,
                         ),
+                        ocr_locator(
+                            "下移账户现金数字局部OCR",
+                            r"^\d+\.\d{2}$", mode="regex",
+                            # 新版账户卡片金额下移；旧局部区域会截断小数。
+                            # 2026-11-02 原图 5.96：宽区域 .5，此区域为 1.0。
+                            region=Rect(.48, .175, .68, .21),
+                            confidence=.65, priority=80,
+                        ),
                     ),
                     scale=2,
                     unit="元",
