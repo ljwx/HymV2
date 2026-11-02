@@ -1079,10 +1079,11 @@ class DouyinCheckInTask(CheckInTask):
         # 钱包“天天金币”与新人签到有独立界面。只有标题、收益卡、今日可领、
         # 正数金额和领取按钮在同一帧成立时，才允许公共账本的唯一补交。
         # 不把累计收益、泛化“领取”或残留的单行文案当作未到账反证。
-        def exact(name, text, region, *, crop=None):
+        def exact(name, text, region, *, crops=()):
             return target(name, text_locator(name + "文本", text, region=region),
-                          *((ocr_locator(name + "局部OCR", text, mode="exact", region=crop,
-                                         confidence=.65, priority=79),) if crop is not None else ()),
+                          *(ocr_locator(name + f"局部OCR{index}", text, mode="exact", region=crop,
+                                        confidence=.65, priority=79)
+                            for index, crop in enumerate(crops)),
                           ocr_locator(name + "OCR", text, mode="exact", region=region, confidence=.65))
         pending = exact("抖音钱包今日仍可领", "今日可领", Rect(.05, .20, .46, .43))
         amount = target("抖音钱包今日正数金币",
@@ -1091,10 +1092,12 @@ class DouyinCheckInTask(CheckInTask):
                                     region=Rect(.28, .20, .46, .43), confidence=.65))
         # 原图宽裁剪会把相邻“去实名”和收益箭头合并进标题；局部仍要求完整文字。
         markers = (exact("抖音钱包标题", "我的钱包", Rect(.05, .03, .55, .12),
-                         crop=Rect(.10, .045, .32, .085)),
+                         crops=(Rect(.10, .045, .32, .085),)),
                    exact("抖音钱包累计收益", "累计金币收益", Rect(.05, .15, .50, .32),
-                         crop=Rect(.08, .21, .37, .29)),
-                   pending, amount, exact("抖音钱包仍可领取按钮", "领取", Rect(.65, .20, .95, .43)))
+                         # 紧凑钱包卡片标题在 .18 附近，旧裁剪只读到下方累计数字。
+                         crops=(Rect(.08, .21, .37, .29), Rect(.08, .175, .37, .215))),
+                   pending, amount, exact("抖音钱包仍可领取按钮", "领取", Rect(.65, .20, .95, .43),
+                                          crops=(Rect(.68, .29, .91, .35),)))
         if not all(context.actions.resolve_in(marker, observation).found for marker in markers):
             return None
         retry_spec = replace(spec, not_done_targets=(pending,), retry_pending_once_if_not_done=True)

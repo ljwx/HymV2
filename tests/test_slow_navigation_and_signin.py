@@ -597,8 +597,9 @@ def test_douyin_wallet_pending_requires_a_complete_fresh_wallet_frame(case):
     assert session.taps == 0
 
 
-@pytest.mark.parametrize('missing', [None, 'wallet', 'earnings', 'amount'])
-def test_douyin_wallet_crop_reads_complete_titles_without_accepting_merged_labels(missing):
+@pytest.mark.parametrize('layout', ['tall', 'compact'])
+@pytest.mark.parametrize('missing', [None, 'wallet', 'earnings', 'pending', 'amount', 'claim'])
+def test_douyin_wallet_crop_reads_complete_titles_without_accepting_merged_labels(missing, layout):
     context, session, spec = setup(lambda _: (), spec_factory=douyin_spec)
     context.mark_daily_action('check_in', DailyActionStatus.PENDING_CONFIRMATION)
     session.clock.sleep(61)
@@ -612,6 +613,16 @@ def test_douyin_wallet_crop_reads_complete_titles_without_accepting_merged_label
         Rect(.28, .20, .46, .43): ('amount', '10', Rect(.327, .372, .377, .390), 1),
         Rect(.65, .20, .95, .43): ('claim', '领取', Rect(.756, .372, .833, .392), 1),
     }
+    if layout == 'compact':
+        # 2026-11-02 旧机实图：收益标题与领取按钮都上移，宽按钮区无 OCR 结果。
+        records.update({
+            Rect(.08, .21, .37, .29): ('total', '21', Rect(.094, .226, .169, .253), 1),
+            Rect(.08, .175, .37, .215): ('earnings', '累计金币收益', Rect(.094, .183, .364, .207), 1),
+            Rect(.05, .20, .46, .43): ('pending', '今日可领', Rect(.105, .305, .277, .329), 1),
+            Rect(.28, .20, .46, .43): ('amount', '12', Rect(.327, .307, .377, .325), 1),
+            Rect(.68, .29, .91, .35): ('claim', '领取', Rect(.758, .307, .832, .326), 1),
+        })
+        records.pop(Rect(.65, .20, .95, .43))
     def recognize(frame, region):
         row = records.get(region)
         return () if row is None or row[0] == missing else (OcrText(row[1], row[2], row[3], 'vision'),)
