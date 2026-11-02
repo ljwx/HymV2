@@ -688,16 +688,17 @@ def test_fanqie_weekly_signin_claim_requires_its_own_coin_panel(title):
 
 
 @pytest.mark.parametrize('confirm_visible', [True, False])
-@pytest.mark.parametrize('kind', ['standard', 'early'])
+@pytest.mark.parametrize('kind', ['standard', 'full', 'early'])
 def test_hema_ad_exit_confirmation_takes_priority_over_the_ad_behind_it(confirm_visible, kind):
     context, session, spec = setup(lambda _: (), spec_factory=hema_theater_spec)
     texts = [OcrText('15秒更快拿奖', Rect(.20, .29, .80, .33), 1, 'vision')]
     if confirm_visible:
         texts.extend((
-            OcrText('观看满15秒即可获得奖励', Rect(.261, .449, .737, .470), 1, 'vision'),
+            OcrText('完整观看即可获得奖励' if kind == 'full' else '观看满15秒即可获得奖励',
+                    Rect(.261, .449, .737, .470), 1, 'vision'),
             OcrText('放弃奖励离开', Rect(.170, .557, .428, .578), 1, 'vision'),
             OcrText('抓住奖励机会', Rect(.57, .557, .83, .578), 1, 'vision'),
-        ) if kind == 'standard' else (
+        ) if kind != 'early' else (
             OcrText('点击进入浏览5秒 提前领奖', Rect(.104, .318, .896, .349), .5, 'vision'),
             OcrText('残忍离开', Rect(.425, .767, .575, .785), 1, 'vision'),
             OcrText('提前领奖', Rect(.40, .59, .61, .62), 1, 'vision'),
@@ -709,7 +710,7 @@ def test_hema_ad_exit_confirmation_takes_priority_over_the_ad_behind_it(confirm_
     assert close is not None
     if confirm_visible:
         assert close.target_id == '河马剧场确认放弃奖励离开'
-        if kind == 'standard':
+        if kind != 'early':
             assert close.point.x < .48 and .54 < close.point.y < .59
         else:
             assert .34 < close.point.x < .66 and .76 < close.point.y < .80
