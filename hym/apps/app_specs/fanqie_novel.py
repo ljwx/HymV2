@@ -135,6 +135,16 @@ def _jump_game_popup() -> PopupDismissSpec:
     )
 
 
+def _weekly_sign_in_panel() -> TargetSpec:
+    return target(
+        "番茄小说七日金币签到面板",
+        regex_locator("七日金币签到标题文本", r"^7天签到得\s*\d+\s*金币$",
+                      region=Rect(.18, .24, .80, .28)),
+        ocr_locator("七日金币签到标题OCR", r"^7天签到得\s*\d+\s*金币$", mode="regex",
+                    region=Rect(.18, .24, .80, .28), confidence=.65),
+    )
+
+
 def _sign_in_panel() -> PopupDismissSpec:
     """任务页保留签到面板；离开福利中心阅读时才关闭。"""
     return PopupDismissSpec(
@@ -143,6 +153,7 @@ def _sign_in_panel() -> PopupDismissSpec:
             text_locator("今日签到可领面板文本", "今日签到可领"),
             ocr_locator("今日签到可领面板OCR", "今日签到可领", mode="exact",
                         region=Rect(.08, .28, .42, .38), confidence=.4),
+            *_weekly_sign_in_panel().locators,
         ),
         close_target=target(
             "番茄小说离开签到面板",
@@ -404,6 +415,17 @@ def fanqie_novel_spec() -> AppSpec:
                             region=Rect(0.08, 0.28, 0.42, 0.38), confidence=0.4),
             ),),
             stages=(
+                CheckInStageSpec(
+                    "领取七日签到金币",
+                    (target(
+                        "番茄小说七日签到直接领取",
+                        text_locator("七日签到立即领取文本", "立即领取",
+                                     region=Rect(.35, .62, .66, .655)),
+                        ocr_locator("七日签到立即领取OCR", "立即领取", mode="exact",
+                                    region=Rect(.35, .62, .66, .655), confidence=.65),
+                    ),),
+                    state_markers=(_weekly_sign_in_panel(),), wait_seconds=2.0,
+                ),
                 CheckInStageSpec(
                     "领取免费签到金币",
                     (target(

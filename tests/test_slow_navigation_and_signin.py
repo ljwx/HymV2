@@ -662,6 +662,31 @@ def test_douyin_wallet_corrects_pending_once_and_never_replays_again(claim_succe
     assert context.action_records.read('check_in')['submission_attempts'] == 2
 
 
+@pytest.mark.parametrize('title', ['7天签到得32816金币', '7天签到得100金币', '领取购物优惠券', None])
+def test_fanqie_weekly_signin_claim_requires_its_own_coin_panel(title):
+    context, session, spec = setup(lambda _: (), spec_factory=fanqie_novel_spec)
+    texts = [OcrText('立即领取', Rect(.420, .628, .583, .648), 1, 'vision')]
+    if title:
+        texts.append(OcrText(title, Rect(.231, .244, .761, .272), 1, 'vision'))
+    observation = Observation(context.device_id, session.activity, ocr_texts=tuple(texts))
+
+    state = FanqieNovelCheckInTask(spec, lambda _: True)._match_state(
+        context, spec.check_in, spec.check_in.stages, observation, committed=False,
+    )
+
+    if title and title.startswith('7天签到得'):
+        assert state is not None and state[0] == 'action'
+        assert state[1].stage_id == '领取七日签到金币'
+        assert state[1].commit_action and not state[1].ad_after_action
+        assert state[3].target.evidence == '立即领取'
+        assert NavigationController.find_preserved_layer(context, spec.navigation.task_preserve, observation)
+        assert NavigationController.find_popup_close_in(context, spec.navigation.task_intercepts, observation) is None
+    else:
+        assert state is None
+    assert session.observations == session.taps == 0
+    assert context.action_records.read('check_in')['submission_attempts'] == 0
+
+
 @pytest.mark.parametrize('scene', ['receipt', 'claim', 'still_pending', 'stuck'])
 def test_douyin_pending_confirmation_returns_from_scrolled_list_before_opening_wallet(scene):
     def nodes(s):
