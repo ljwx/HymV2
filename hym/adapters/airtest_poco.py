@@ -166,6 +166,8 @@ class AirtestPocoDeviceAdapter:
         self._manager = manager
         self._last_activity = ActivityInfo()
         self._screen_off_timeout: str | None = None
+        self._screen_timeout_saved = False
+        self._emui_proximity_mode: str | None = None
         self._poco_tree_unavailable_until = 0.0
         self._poco_disabled = False
         self._airtest_screenshot_unavailable_until = 0.0
@@ -194,12 +196,15 @@ class AirtestPocoDeviceAdapter:
                 )
             self._stop_poco_background_restart()
             self._enable_keep_awake(self._manager)
+            self._suppress_emui_proximity(self._manager)
             return ActionResult.success("connect", started_at=started)
         except Exception as error:
             # 初始化中途失败也要释放已经建立的线程、转发及输入通道。
             manager = self._manager
             if manager is not None:
                 for cleanup in (
+                    lambda: self._restore_emui_proximity(manager),
+                    lambda: self._restore_screen_timeout(manager),
                     self._stop_poco,
                     lambda: self._disconnect_airtest(manager),
                     lambda: self._cleanup_airtest_helpers(manager),
@@ -240,6 +245,7 @@ class AirtestPocoDeviceAdapter:
         errors: list[str] = []
         if manager is not None:
             operations = (
+                ("恢复防误触设置", lambda: self._restore_emui_proximity(manager)),
                 ("恢复息屏设置", lambda: self._restore_screen_timeout(manager)),
                 ("停止 Poco", self._stop_poco),
                 ("释放 Airtest 通道", lambda: self._disconnect_airtest(manager)),
@@ -328,12 +334,37 @@ class AirtestPocoDeviceAdapter:
             return
         previous = str(shell("settings get system screen_off_timeout")).strip()
         self._screen_off_timeout = previous if previous and previous != "null" else None
+        self._screen_timeout_saved = True
         # Airtest wake() 会在锁屏未立即消失时安装 Yosemite；系统唤醒键即可亮屏，
         # 解锁留给 unlock，避免慢设备连接被无关的辅助 APK 安装阻塞。
         manager.dev.keyevent("WAKEUP")
         shell("settings put system screen_off_timeout 2147483647")
 
+    def _suppress_emui_proximity(self, manager: Any) -> None:
+        if not self.descriptor.metadata.get("suppress_emui_proximity_during_run", False):
+            return
+        shell = manager.dev.shell
+        previous = str(shell("settings get system touch_disable_mode")).strip()
+        # 仅处理设备实际提供的 EMUI 开关，不在其他系统创建设置项。
+        if previous not in {"0", "1"}:
+            return
+        self._emui_proximity_mode = previous
+        if previous == "1":
+            shell("settings put system touch_disable_mode 0")
+            if str(shell("settings get system touch_disable_mode")).strip() != "0":
+                raise DeviceSettingNotApplied("运行期间关闭系统防误触未生效")
+
+    def _restore_emui_proximity(self, manager: Any) -> None:
+        if self._emui_proximity_mode is not None:
+            manager.dev.shell(f"settings put system touch_disable_mode {self._emui_proximity_mode}")
+            actual = str(manager.dev.shell("settings get system touch_disable_mode")).strip()
+            if actual != self._emui_proximity_mode:
+                raise DeviceSettingNotApplied("恢复系统防误触设置未生效")
+            self._emui_proximity_mode = None
+
     def _restore_screen_timeout(self, manager: Any) -> None:
+        if not self._screen_timeout_saved:
+            return
         shell = getattr(getattr(manager, "dev", None), "shell", None)
         if not callable(shell):
             return
@@ -341,6 +372,7 @@ class AirtestPocoDeviceAdapter:
             shell("settings delete system screen_off_timeout")
         else:
             shell(f"settings put system screen_off_timeout {self._screen_off_timeout}")
+        self._screen_timeout_saved = False
         self._screen_off_timeout = None
 
     def health_check(self) -> HealthReport:

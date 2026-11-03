@@ -767,6 +767,7 @@
       "connection": "192.168.31.46:5555",
       "model": "BKL-AL20",
       "metadata": {
+        "suppress_emui_proximity_during_run": true,
         "media_volume_max_percent": 25,
         "tap_backend": "adb",
         "swipe_backend": "adb",

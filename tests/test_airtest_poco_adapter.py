@@ -112,6 +112,7 @@ class StubDev:
         self.current_volume = 4
         self.apply_direct_volume_set = True
         self.screen_off_timeout = "30000"
+        self.touch_disable_mode = "1"
         self.activity_output = (
             "topResumedActivity=ActivityRecord{123456 u0 "
             "com.example/com.example.RealActivity t123}"
@@ -164,6 +165,11 @@ class StubDev:
             return ""
         if command == "settings get system screen_off_timeout":
             return self.screen_off_timeout
+        if command == "settings get system touch_disable_mode":
+            return self.touch_disable_mode
+        if command.startswith("settings put system touch_disable_mode "):
+            self.touch_disable_mode = command.rsplit(" ", 1)[-1]
+            return ""
         if command.startswith("settings put system screen_off_timeout "):
             self.screen_off_timeout = command.rsplit(" ", 1)[-1]
             return ""
@@ -975,6 +981,40 @@ class AirtestPocoDeviceAdapterTest(unittest.TestCase):
         self.manager.get_screen_size = lambda: self.fail("不应触发已失效的 Poco 通道")
 
         self.assertTrue(self.adapter.unlock().succeeded)
+
+    def test_proximity_suppression_is_opt_in_and_restores_original_setting(self):
+        for previous in ("1", "0", "null"):
+            with self.subTest(previous=previous):
+                self.manager.dev.touch_disable_mode = previous
+                adapter = AirtestPocoDeviceAdapter(DeviceDescriptor("device-1", metadata={
+                    "suppress_emui_proximity_during_run": True,
+                }), manager=self.manager)
+                self.assertTrue(adapter.connect().succeeded)
+                self.assertEqual("0" if previous == "1" else previous, self.manager.dev.touch_disable_mode)
+                self.assertTrue(adapter.disconnect().succeeded)
+                self.assertEqual(previous, self.manager.dev.touch_disable_mode)
+
+        self.manager.dev.calls.clear()
+        self.assertTrue(self.adapter.connect().succeeded)
+        self.assertFalse(any("touch_disable_mode" in str(call) for call in self.manager.dev.calls))
+
+    def test_connect_failure_restores_proximity_setting_before_releasing_channels(self):
+        shell = self.manager.dev.shell
+        reads = iter(["1", "1", "1"])
+        self.manager.dev.shell = Mock(side_effect=lambda command: (
+            next(reads) if command == "settings get system touch_disable_mode" else shell(command)
+        ))
+        adapter = AirtestPocoDeviceAdapter(DeviceDescriptor("device-1", metadata={
+            "suppress_emui_proximity_during_run": True,
+        }), manager=self.manager)
+
+        result = adapter.connect()
+
+        self.assertFalse(result.succeeded)
+        self.assertIn("关闭系统防误触未生效", result.message)
+        self.assertEqual("1", self.manager.dev.touch_disable_mode)
+        self.assertEqual("30000", self.manager.dev.screen_off_timeout)
+        self.assertIsNone(adapter._manager)
 
     def test_connection_and_unlock_do_not_install_helper_for_a_locked_device(self):
         # Airtest wake/unlock 可能因非安全锁屏未立即消失而安装 Yosemite；
