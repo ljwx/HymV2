@@ -458,6 +458,21 @@ def hema_theater_spec() -> AppSpec:
                         region=Rect(.34, .76, .66, .80), confidence=.65),
         ),
     )
+    completed_ad = PopupDismissSpec(
+        marker=target(
+            "河马广告已经获得奖励页头",
+            text_locator("已经获得奖励页头文本", "已经获得奖励", contains=True,
+                         region=Rect(.54, .095, .82, .145)),
+            ocr_locator("已经获得奖励页头OCR", "已经获得奖励",
+                        region=Rect(.54, .095, .82, .145), confidence=.65),
+        ),
+        close_target=target(
+            "河马关闭已发奖广告",
+            text_locator("已发奖广告关闭文本", "关闭", region=Rect(.84, .095, .97, .145)),
+            ocr_locator("已发奖广告关闭局部OCR", "关闭", mode="exact",
+                        region=Rect(.84, .095, .97, .145), confidence=.65),
+        ),
+    )
     ad = AdSpec(
         start_markers=(
             target(
@@ -481,6 +496,7 @@ def hema_theater_spec() -> AppSpec:
             ),
         ),
         completion_markers=(
+            completed_ad.marker,
             target(
                 "河马剧场广告奖励到账",
                 text_locator("广告奖励已领取文本", "已领取", contains=True),
@@ -490,8 +506,8 @@ def hema_theater_spec() -> AppSpec:
         ),
         continue_targets=(),
         next_sequences=(),
-        close_targets=(ad_close,),
-        final_close_targets=(ad_close, ad_close_fallback),
+        close_targets=(completed_ad.close_target, ad_close),
+        final_close_targets=(completed_ad.close_target, ad_close, ad_close_fallback),
         exit_prompt_markers=(exit_confirmation.marker,),
         exit_prompt_close_targets=(exit_confirmation.close_target,),
         exit_targets=(task_marker, feed_marker),
@@ -578,8 +594,8 @@ def hema_theater_spec() -> AppSpec:
             launch_intercepts=(youth_mode, pending_reward),
             # 播放器是正常内容页面，不能作为弹窗交给视频循环关闭。
             # 退出确认覆盖在广告上方；必须先关最上层，不能一直点背后的叉号。
-            home_intercepts=(exit_confirmation, ad_login, youth_mode, pending_reward, limited_offer, faster_reward),
-            task_intercepts=(exit_confirmation, ad_login),
+            home_intercepts=(exit_confirmation, completed_ad, ad_login, youth_mode, pending_reward, limited_offer, faster_reward),
+            task_intercepts=(exit_confirmation, completed_ad, ad_login),
             reselect_home_tab=False,
             select_home_tab_before_task=False,
             home_page=PageSpec(

@@ -2268,6 +2268,24 @@ def test_hema_player_return_tracks_the_current_episode_header_height(header_boun
     assert tapped == [Point(.06, header_bounds.center.y)]
 
 
+@pytest.mark.parametrize('scene', ['header', 'body', 'missing'])
+def test_hema_completed_ad_close_requires_the_reward_header_in_the_top_toolbar(scene):
+    context, session, spec = setup(lambda _: (), spec_factory=hema_theater_spec)
+    popup = next(p for p in spec.navigation.home_intercepts
+                 if p.close_target.target_id == '河马关闭已发奖广告')
+    texts = (OcrText('关闭', Rect(.85, .108, .93, .123), .99, 'test'),)
+    if scene != 'missing':
+        bounds = Rect(.59, .108, .81, .123) if scene == 'header' else Rect(.59, .51, .81, .53)
+        texts += (OcrText('已经获得奖励', bounds, .99, 'test'),)
+    observation = Observation(context.device_id, session.activity, ocr_texts=texts)
+    result = NavigationController(spec).dismiss_popup_in(context, (popup,), observation)
+    assert result == ('河马关闭已发奖广告' if scene == 'header' else None)
+    assert session.taps == int(scene == 'header')
+    assert popup in spec.navigation.task_intercepts
+    assert popup.marker in spec.ad.completion_markers
+    assert popup.close_target in spec.ad.close_targets
+
+
 @pytest.mark.parametrize('scene', ['task', 'body', 'foreign'])
 def test_hema_task_header_ocr_separates_adjacent_tabs_without_accepting_body_copy(scene):
     context, session, spec = setup(lambda _: (), spec_factory=hema_theater_spec)
