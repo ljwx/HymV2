@@ -3590,6 +3590,23 @@ def test_kuaishou_signin_receipt_close_matches_actual_canvas_and_preserves_pendi
     assert popup not in spec.navigation.task_intercepts  # 签到先读取凭据，不能被公共导航抢先关闭。
 
 
+@pytest.mark.parametrize('text,y,confidence,found', [
+    ('京东登录注册', .088, 1, True), ('京东登录注册', .088, .5, False),
+    ('京东登录注册', .14, 1, False), ('今日签到可领', .088, 1, False),
+])
+def test_hema_closes_sdk_login_header_without_tapping_form_or_signin(text, y, confidence, found):
+    context, session, spec = setup(lambda _: (), spec_factory=hema_theater_spec)
+    observation = Observation(context.device_id, ActivityInfo(spec.identity.package_name, 'com.qq.e.ads.PortraitADActivity'),
+        ocr_texts=(OcrText(text, Rect(.38, y - .008, .62, y + .008), confidence, 'vision'),))
+    close = NavigationController.find_popup_close_in(context, spec.navigation.home_intercepts, observation)
+    assert (close is not None) is found
+    if found:
+        assert close.target_id == '河马关闭京东广告登录页'
+        assert .93 < close.point.x < .95 and .08 < close.point.y < .10
+        assert any(p.close_target.target_id == close.target_id for p in spec.navigation.task_intercepts)
+    assert session.taps == session.backs == session.observations == 0
+
+
 @pytest.mark.parametrize('text,y,found', [
     ('查看商品详情＞', .675, True), ('查看商品详情', .675, True),
     ('立即签到', .675, False), ('查看商品详情', .85, False), ('查看商品详情＞', .55, False),

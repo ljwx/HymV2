@@ -1133,6 +1133,7 @@ class AppSpecLayoutTest(unittest.TestCase):
         self.assertEqual(
             (
                 "河马剧场广告退出确认",
+                "河马广告京东登录落地页",
                 "河马剧场青少年模式弹层",
                 "河马剧场待领取奖励弹层",
                 "河马剧场广告限时福利遮挡",

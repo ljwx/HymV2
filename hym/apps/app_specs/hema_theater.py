@@ -546,6 +546,19 @@ def hema_theater_spec() -> AppSpec:
             coordinate_locator("更快拿奖广告右上关闭坐标", Point(.91, .102)),
         ),
     )
+    ad_login = PopupDismissSpec(
+        marker=target(
+            "河马广告京东登录落地页",
+            text_locator("广告顶部京东登录标题", "京东登录注册", region=Rect(.32, .075, .68, .105)),
+            ocr_locator("广告顶部京东登录标题OCR", "京东登录注册", mode="exact",
+                        region=Rect(.32, .075, .68, .105), confidence=.65),
+        ),
+        close_target=target(
+            "河马关闭京东广告登录页",
+            # SDK 页头右上叉号；只在顶部完整标题命中时关闭，不处理登录表单。
+            coordinate_locator("京东广告页头关闭", Point(.943, .087)),
+        ),
+    )
     return AppSpec(
         identity=AppIdentity("hema_theater", package_name, "河马剧场", "3.11.1"),
         display_name="河马剧场",
@@ -558,8 +571,8 @@ def hema_theater_spec() -> AppSpec:
             launch_intercepts=(youth_mode, pending_reward),
             # 播放器是正常内容页面，不能作为弹窗交给视频循环关闭。
             # 退出确认覆盖在广告上方；必须先关最上层，不能一直点背后的叉号。
-            home_intercepts=(exit_confirmation, youth_mode, pending_reward, limited_offer, faster_reward),
-            task_intercepts=(exit_confirmation,),
+            home_intercepts=(exit_confirmation, ad_login, youth_mode, pending_reward, limited_offer, faster_reward),
+            task_intercepts=(exit_confirmation, ad_login),
             reselect_home_tab=False,
             select_home_tab_before_task=False,
             home_page=PageSpec(
