@@ -229,9 +229,6 @@ class HemaNavigationController(NavigationController):
                 package_name=self.spec.identity.package_name,
             ),
         )
-        back = target(
-            "河马全屏播放器返回", coordinate_locator("全屏左上角返回", Point(.06, .058)),
-        )
         header = target(
             "河马全屏剧集页头",
             regex_locator("剧集页头文本", r"^第\s*\d+\s*集$", region=Rect(.02, .03, .38, .12)),
@@ -262,6 +259,16 @@ class HemaNavigationController(NavigationController):
             if state is not None and state[0]:
                 observation = state[1]
         if observation is not None:
+            heading = context.actions.resolve_in(header, observation)
+            if heading.target is None:
+                return False
+            # 页头随状态栏和机型上下移动；返回箭头与已识别的剧集标题同高。
+            # 固定 y=.058 在 ANA 上会点击状态栏，播放器仍停留在原页。
+            back = target(
+                "河马全屏播放器返回", coordinate_locator(
+                    "剧集标题同高返回", Point(.06, heading.target.point.y),
+                ),
+            )
             resolved = context.actions.resolve_in(back, observation)
             if resolved.target is None or not context.actions.tap_resolved(resolved.target):
                 return False

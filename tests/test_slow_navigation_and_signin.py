@@ -2252,6 +2252,22 @@ def test_hema_episode_ocr_excludes_back_arrow_before_using_player_return():
     assert any(e.event_type == 'navigation.player.back' for e in context.events.events)
 
 
+@pytest.mark.parametrize('header_bounds', [Rect(.1, .045, .21, .075), Rect(.1, .078, .21, .098)])
+def test_hema_player_return_tracks_the_current_episode_header_height(header_bounds):
+    context, session, spec = setup(lambda _: (), spec_factory=hema_theater_spec)
+    session.activity = ActivityInfo(spec.identity.package_name, 'NewPlayDetailActivity')
+    session.nodes = lambda _: (replace(label('episode', '第4集'), bounds=header_bounds),)
+    tapped = []
+    original = session.tap
+    def tap(point, duration):
+        tapped.append(point)
+        return original(point, duration)
+    session.tap = tap
+    with patch.object(NavigationController, 'go_home', return_value=True):
+        assert HemaNavigationController(spec).go_home(context)
+    assert tapped == [Point(.06, header_bounds.center.y)]
+
+
 @pytest.mark.parametrize('scene', ['task', 'body', 'foreign'])
 def test_hema_task_header_ocr_separates_adjacent_tabs_without_accepting_body_copy(scene):
     context, session, spec = setup(lambda _: (), spec_factory=hema_theater_spec)
