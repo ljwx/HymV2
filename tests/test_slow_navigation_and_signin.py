@@ -3874,12 +3874,13 @@ def test_douyin_cash_compact_crop_keeps_amount_format_and_confidence_requirement
 
 
 @pytest.mark.parametrize('text,confidence,found', [
-    ('5.96', 1, True), ('5.96', .5, False), ('596', 1, False), ('5.9', 1, False),
+    ('5.96', 1, True), ('6.01', 1, True), ('6.01', .5, False),
+    ('5.96', .5, False), ('596', 1, False), ('5.9', 1, False),
 ])
 def test_douyin_lower_account_amount_keeps_decimal_and_confidence_requirements(text, confidence, found):
     context, session, spec = setup(lambda _: (), spec_factory=douyin_spec)
     def recognize(frame, region):
-        if region == Rect(.48, .175, .68, .21):
+        if region == Rect(.48, .17, .69, .215):
             return (OcrText(text, Rect(.483, .178, .669, .210), confidence, 'vision'),)
         # 新机原图：宽区域完整金额置信度仅 .5，旧局部区域截断金额。
         if region == Rect(.42, .14, .72, .21):
@@ -3893,7 +3894,7 @@ def test_douyin_lower_account_amount_keeps_decimal_and_confidence_requirements(t
 
     assert result.found is found
     if found:
-        assert result.target.evidence == '5.96'
+        assert result.target.evidence == text
         assert result.target.strategy_id == '下移账户现金数字局部OCR'
     assert session.observations == session.taps == session.backs == 0
 
