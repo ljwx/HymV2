@@ -4,10 +4,13 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 import logging
 from math import floor
+from pathlib import Path
 import re
 import subprocess
+from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 from typing import Any
+from uuid import uuid4
 from xml.etree import ElementTree
 
 from hym.adapters.observation_io import ReadDeadline, ObservationReadTimeout, bounded_poco_read
@@ -725,6 +728,8 @@ class AirtestPocoDeviceAdapter:
         if deadline is not None:
             timeout = deadline.remaining(timeout)
         try:
+            if self.descriptor.metadata.get("adb_screenshot_transport") == "file":
+                return self._capture_screenshot_file(serial, timeout, max_size)
             completed = subprocess.run(
                 ["adb", "-s", serial, "exec-out", "screencap", "-p"],
                 check=True,
@@ -745,6 +750,40 @@ class AirtestPocoDeviceAdapter:
             if primary_error is not None:
                 raise RuntimeError(f"Airtest 截图失败: {primary_error}; 独立 ADB 截图失败: {error}") from error
             raise
+
+    @staticmethod
+    def _capture_screenshot_file(serial: str, timeout: float, max_size: int | None) -> ImageFrame:
+        """文件通道避开 exec-out 大帧传输卡住；所有读取共用本次剩余预算。"""
+        cleanup_expires = monotonic() + timeout
+        expires = cleanup_expires - min(.5, timeout / 10)
+        remote = f"/data/local/tmp/hym-screenshot-{uuid4().hex}.png"
+        command = ["adb", "-s", serial]
+
+        def run(arguments):
+            remaining = expires - monotonic()
+            if remaining <= 0:
+                raise ObservationReadTimeout("文件截图读取预算已用完")
+            return subprocess.run([*command, *arguments], check=True, capture_output=True,
+                                  stdin=subprocess.DEVNULL, timeout=remaining)
+
+        try:
+            with TemporaryDirectory(prefix="hym-screenshot-") as directory:
+                local = Path(directory) / "frame.png"
+                run(["shell", "screencap", "-p", remote])
+                run(["pull", remote, str(local)])
+                raw = local.read_bytes()
+                if not raw:
+                    raise RuntimeError("ADB 文件截图返回空数据")
+                return _decode_png_frame(raw, max_size=max_size) if max_size is not None else _decode_png_frame(raw)
+        finally:
+            # 只删除本次随机生成的文件。清理失败不能覆盖原始读取错误或触发重连。
+            try:
+                remaining = cleanup_expires - monotonic()
+                if remaining > 0:
+                    subprocess.run([*command, "shell", "rm", "-f", remote], check=True,
+                                   capture_output=True, stdin=subprocess.DEVNULL, timeout=min(1.0, remaining))
+            except Exception:
+                logging.getLogger(__name__).warning("清理临时截图失败: %s", remote)
 
     def _run_action(self, operation: str, callback: Callable[[Any], None]) -> ActionResult:
         started = utc_now()

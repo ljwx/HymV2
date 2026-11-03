@@ -120,7 +120,8 @@
         "allow_partial_observation_on_ui_tree_failure": true,
         "skip_system_ui_tree_after_poco_failure": true,
         "screenshot_via_adb_subprocess": true,
-        "screenshot_timeout_seconds": 10.0
+        "screenshot_timeout_seconds": 10.0,
+        "adb_screenshot_transport": "file"
       },
       "apps": [
         {
@@ -775,7 +776,8 @@
         "allow_partial_observation_on_ui_tree_failure": true,
         "skip_system_ui_tree_after_poco_failure": true,
         "screenshot_via_adb_subprocess": true,
-        "screenshot_timeout_seconds": 10.0
+        "screenshot_timeout_seconds": 10.0,
+        "adb_screenshot_transport": "file"
       },
       "options": {
         "page_wait_seconds": 5.0,

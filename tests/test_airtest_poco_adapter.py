@@ -1,5 +1,6 @@
 import unittest
 import sys
+import subprocess
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -385,6 +386,72 @@ class AirtestPocoDeviceAdapterTest(unittest.TestCase):
         result = self.adapter.observe(ObservationRequest(include_ui_tree=False, include_screenshot=True))
         self.assertIsNotNone(result.observation.screenshot)
         run_mock.assert_not_called()
+
+    @patch("hym.adapters.airtest_poco._decode_png_frame")
+    @patch("hym.adapters.airtest_poco.subprocess.run")
+    def test_file_screenshot_uses_current_frame_and_cleans_both_temporary_files(self, run_mock, decode_mock):
+        from pathlib import Path
+
+        paths = []
+        def capture(command, **kwargs):
+            if "pull" in command:
+                paths.append(Path(command[-1]))
+                paths[-1].write_bytes(b"current-frame")
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+        run_mock.side_effect = capture
+        frame = ImageFrame(1, 1, b"\x00\x00\x00")
+        decode_mock.return_value = frame
+        adapter = AirtestPocoDeviceAdapter(
+            DeviceDescriptor("device-1", connection="serial-1", metadata={
+                "screenshot_via_adb_subprocess": True, "adb_screenshot_transport": "file",
+            }), manager=self.manager,
+        )
+
+        result = adapter.observe(ObservationRequest(include_ui_tree=False, include_screenshot=True))
+
+        self.assertIs(result.observation.screenshot, frame)
+        decode_mock.assert_called_once_with(b"current-frame")
+        self.assertFalse(paths[0].exists())
+        commands = [call.args[0] for call in run_mock.call_args_list]
+        remote = commands[0][-1]
+        self.assertTrue(remote.startswith("/data/local/tmp/hym-screenshot-"))
+        self.assertEqual(["adb", "-s", "serial-1", "shell", "rm", "-f", remote], commands[-1])
+        self.assertFalse(any("exec-out" in command for command in commands))
+        self.assertEqual([("shell", "dumpsys activity activities")], self.manager.dev.calls)
+
+    @patch("hym.adapters.airtest_poco.monotonic")
+    @patch("hym.adapters.airtest_poco.subprocess.run")
+    def test_file_screenshot_timeout_keeps_one_budget_and_still_cleans_up(self, run_mock, clock_mock):
+        clock = [100.0]
+        clock_mock.side_effect = lambda: clock[0]
+        def capture(command, **kwargs):
+            if "screencap" in command:
+                clock[0] += 2
+            elif "pull" in command:
+                self.assertAlmostEqual(4.5, kwargs["timeout"])
+                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+        run_mock.side_effect = capture
+
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.adapter._capture_screenshot_file("serial-1", 7, None)
+
+        self.assertEqual(3, run_mock.call_count)
+        self.assertEqual(["shell", "rm", "-f"], run_mock.call_args.args[0][3:6])
+        self.assertEqual([], self.manager.dev.calls)
+
+    @patch("hym.adapters.airtest_poco.subprocess.run")
+    def test_file_screenshot_cannot_reuse_an_empty_or_missing_capture(self, run_mock):
+        from pathlib import Path
+
+        def capture(command, **kwargs):
+            if "pull" in command:
+                Path(command[-1]).touch()
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+        run_mock.side_effect = capture
+        with self.assertRaisesRegex(RuntimeError, "空数据"):
+            self.adapter._capture_screenshot_file("serial-1", 7, None)
+        self.assertEqual(["shell", "rm", "-f"], run_mock.call_args.args[0][3:6])
 
     @patch("hym.adapters.airtest_poco.subprocess.run")
     def test_empty_adb_frame_keeps_command_stderr_without_retrying_or_reconnecting(self, run_mock):
