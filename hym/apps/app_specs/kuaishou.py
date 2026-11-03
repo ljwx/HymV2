@@ -475,14 +475,11 @@ def kuaishou_spec() -> AppSpec:
         ),
         close_target=target(
             "快手关闭商品详情推广",
-            # 实际旧机卡片：底部详情锚点上方的右侧叉号；不点击商品或背景底栏。
-            LocatorSpec(
-                "商品卡片详情上方关闭OCR", LocatorKind.ANCHOR_OFFSET,
-                r"^查看商品详情[＞>〉]?$", region=Rect(.28, .64, .72, .70), min_confidence=.45,
-                options={"anchor_kind": LocatorKind.OCR_TEXT.value,
-                         "anchor_options": {"mode": "regex"},
-                         "offset_x": .375, "offset_y": -.36},
-            ),
+            # 两机卡片宽高不同；只识别实际叉号，不能沿用详情按钮的固定偏移。
+            image_locator("商品卡片新机叉号", "kuaishou/product_card_close_ana.png",
+                          region=Rect(.78, .28, .92, .38), confidence=.90),
+            image_locator("商品卡片旧机叉号", "kuaishou/product_card_close_bkl.png",
+                          region=Rect(.78, .28, .92, .38), confidence=.90, priority=71),
         ),
     )
 

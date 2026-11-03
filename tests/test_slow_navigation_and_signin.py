@@ -3612,10 +3612,11 @@ def test_hema_closes_sdk_login_header_without_tapping_form_or_signin(text, y, co
     ('立即签到', .675, False), ('查看商品详情', .85, False), ('查看商品详情＞', .55, False),
 ])
 def test_kuaishou_product_promotion_targets_close_and_preserves_business_panels(text, y, found):
+    from hym.core.models import ImageMatch
     context, session, spec = setup(lambda _: ())
     observation = Observation(context.device_id, session.activity, ocr_texts=(
         OcrText(text, Rect(.336, y - .012, .661, y + .012), .5, 'vision'),
-    ))
+    ), image_matches=(ImageMatch('kuaishou/product_card_close_bkl.png', Rect(.86, .30, .89, .33), .99, 'opencv'),))
     close = NavigationController.find_popup_close_in(context, spec.navigation.home_intercepts, observation)
     assert (close is not None) is found
     if found:
@@ -3625,6 +3626,15 @@ def test_kuaishou_product_promotion_targets_close_and_preserves_business_panels(
         assert marker in spec.navigation.home_page.forbidden_markers
         assert spec.navigation.home_intercepts[0] in spec.navigation.task_intercepts
         assert spec.navigation.home_intercepts[0] in spec.navigation.launch_intercepts
+    assert session.taps == session.backs == session.observations == 0
+
+
+def test_kuaishou_product_title_without_visible_close_does_not_use_a_coordinate_guess():
+    context, session, spec = setup(lambda _: ())
+    observation = Observation(context.device_id, session.activity, ocr_texts=(
+        OcrText('查看商品详情', Rect(.336, .66, .661, .69), 1, 'vision'),
+    ))
+    assert NavigationController.find_popup_close_in(context, spec.navigation.home_intercepts, observation) is None
     assert session.taps == session.backs == session.observations == 0
 
 
