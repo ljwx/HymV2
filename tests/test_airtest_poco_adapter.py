@@ -145,6 +145,10 @@ class StubDev:
         self.calls.append(("is_locked",))
         return False
 
+    def is_screenon(self):
+        self.calls.append(("is_screenon",))
+        return True
+
     def unlock(self):
         self.calls.append(("unlock",))
 
@@ -961,7 +965,7 @@ class AirtestPocoDeviceAdapterTest(unittest.TestCase):
         # 不依赖辅助 APK，初始化也不能让解锁留在安装等待中。
         self.manager.dev.wake = Mock(side_effect=AssertionError("would install Yosemite"))
         self.manager.dev.unlock = Mock(side_effect=AssertionError("would use helper"))
-        self.manager.dev.is_locked = Mock(return_value=True)
+        self.manager.dev.is_locked = Mock(side_effect=[True, False])
 
         self.assertTrue(self.adapter.connect().succeeded)
         self.assertTrue(self.adapter.unlock().succeeded)
@@ -971,6 +975,33 @@ class AirtestPocoDeviceAdapterTest(unittest.TestCase):
         self.assertEqual(2, self.manager.dev.calls.count(("keyevent", "WAKEUP")))
         self.assertIn(("shell", "wm dismiss-keyguard"), self.manager.dev.calls)
         self.assertEqual(["swipe_up_unlock"], self.manager.started)
+
+    @patch("hym.adapters.airtest_poco.sleep")
+    def test_unlock_retries_if_slow_device_falls_asleep_during_unlock(self, sleep_mock):
+        self.manager.dev.is_screenon = Mock(side_effect=[False, True])
+        self.manager.dev.is_locked = Mock(side_effect=[True, True, False])
+
+        result = self.adapter.unlock()
+
+        self.assertTrue(result.succeeded)
+        self.assertEqual(2, self.manager.dev.calls.count(("keyevent", "WAKEUP")))
+        self.assertEqual(["swipe_up_unlock"] * 2, self.manager.started)
+        sleep_mock.assert_called_once_with(.3)
+
+    @patch("hym.adapters.airtest_poco.sleep")
+    def test_unlock_does_not_report_success_when_device_stays_locked(self, sleep_mock):
+        self.manager.dev.is_locked = Mock(return_value=True)
+        self.manager.dev.wake = Mock(side_effect=AssertionError("would install Yosemite"))
+        self.manager.dev.unlock = Mock(side_effect=AssertionError("would use helper"))
+
+        result = self.adapter.unlock()
+
+        self.assertFalse(result.succeeded)
+        self.assertFalse(result.retryable)
+        self.assertIn("仍处于息屏或锁屏", result.message)
+        self.assertEqual(2, self.manager.dev.calls.count(("keyevent", "WAKEUP")))
+        self.manager.dev.wake.assert_not_called()
+        self.manager.dev.unlock.assert_not_called()
 
     def test_health_check_uses_input_resolution_when_poco_is_unavailable(self):
         original_shell = self.manager.dev.shell

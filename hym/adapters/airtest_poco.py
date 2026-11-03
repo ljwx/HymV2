@@ -485,12 +485,19 @@ class AirtestPocoDeviceAdapter:
 
     def unlock(self) -> ActionResult:
         def execute(manager) -> None:
-            manager.dev.keyevent("WAKEUP")
-            self._dismiss_emui_proximity_overlay(manager)
-            if manager.dev.is_locked():
-                # 只请求系统取消非安全锁屏，不进入 Airtest 的辅助 APK 兜底。
-                manager.dev.shell("wm dismiss-keyguard")
-                manager.swipe_up_unlock()
+            for attempt in range(2):
+                manager.dev.keyevent("WAKEUP")
+                self._dismiss_emui_proximity_overlay(manager)
+                if manager.dev.is_locked():
+                    # 只请求系统取消非安全锁屏，不进入 Airtest 的辅助 APK 兜底。
+                    manager.dev.shell("wm dismiss-keyguard")
+                    manager.swipe_up_unlock()
+                # 慢设备可能在检查锁屏或滑动期间再次息屏；命令完成不代表已就绪。
+                if manager.dev.is_screenon() and not manager.dev.is_locked():
+                    return
+                if attempt == 0:
+                    sleep(.3)
+            raise DeviceSettingNotApplied("解锁后设备仍处于息屏或锁屏状态，停止启动应用")
 
         return self._run_action("unlock", execute)
 
