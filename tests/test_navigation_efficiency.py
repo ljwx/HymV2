@@ -544,7 +544,8 @@ class NavigationEfficiencyTest(unittest.TestCase):
         self.assertEqual([SystemKey.BACK], actions.pressed)
 
     def test_popup_is_checked_only_after_home_is_missing(self):
-        close_target = self.spec.navigation.home_intercepts[0].close_target
+        close_target = next(p.close_target for p in self.spec.navigation.home_intercepts
+                            if p.close_target.target_id == "快手确认离开")
         actions = StubActions(
             [
                 {close_target.target_id},
@@ -559,6 +560,18 @@ class NavigationEfficiencyTest(unittest.TestCase):
 
         self.assertEqual(2, actions.observation_count)
         self.assertEqual([close_target.target_id], actions.tapped)
+        self.assertEqual([], actions.pressed)
+
+    def test_product_card_above_home_is_closed_before_background_navigation(self):
+        popup = next(p for p in self.spec.navigation.home_intercepts
+                     if p.close_target.target_id == "快手关闭商品详情推广")
+        home = {target.target_id for target in self.spec.navigation.home_page.markers}
+        actions = StubActions([home | {popup.marker.target_id, popup.close_target.target_id}, home])
+
+        self.assertTrue(self.navigation.go_home(_context(actions)))
+
+        self.assertEqual([popup.close_target.target_id], actions.tapped)
+        self.assertEqual(2, actions.observation_count)  # 关闭后必须取得新的无弹窗首页。
         self.assertEqual([], actions.pressed)
 
     def test_task_page_uses_visible_home_tab_before_back(self):

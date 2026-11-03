@@ -465,6 +465,27 @@ def kuaishou_spec() -> AppSpec:
         ),
     )
 
+    product_card_popup = PopupDismissSpec(
+        marker=target(
+            "快手商品详情推广弹窗",
+            regex_locator("商品卡片详情文本", r"^查看商品详情[＞>〉]?$",
+                          region=Rect(.28, .64, .72, .70)),
+            ocr_locator("商品卡片详情局部OCR", r"^查看商品详情[＞>〉]?$", mode="regex",
+                        region=Rect(.28, .64, .72, .70), confidence=.45),
+        ),
+        close_target=target(
+            "快手关闭商品详情推广",
+            # 实际旧机卡片：底部详情锚点上方的右侧叉号；不点击商品或背景底栏。
+            LocatorSpec(
+                "商品卡片详情上方关闭OCR", LocatorKind.ANCHOR_OFFSET,
+                r"^查看商品详情[＞>〉]?$", region=Rect(.28, .64, .72, .70), min_confidence=.45,
+                options={"anchor_kind": LocatorKind.OCR_TEXT.value,
+                         "anchor_options": {"mode": "regex"},
+                         "offset_x": .375, "offset_y": -.36},
+            ),
+        ),
+    )
+
     friend_recommendation_popup = PopupDismissSpec(
         marker=target(
             "快手朋友推荐弹窗",
@@ -518,7 +539,7 @@ def kuaishou_spec() -> AppSpec:
                 ),
                 metadata={"ui_tree_source": tree_source},
             ), _scrolled_task_header()),
-            task_intercepts=(friend_recommendation_popup, location_service_popup, invite_popup, cash_invite_popup,
+            task_intercepts=(product_card_popup, friend_recommendation_popup, location_service_popup, invite_popup, cash_invite_popup,
                              coin_pool_popup, doubled_task_popup, _chest_receipt_popup()),
             launch_dismiss=(
                 target(
@@ -527,9 +548,10 @@ def kuaishou_spec() -> AppSpec:
                     metadata={"ui_tree_source": tree_source},
                 ),
             ),
-            launch_intercepts=(friend_recommendation_popup, location_service_popup, invite_popup, cash_invite_popup, coin_pool_popup,
+            launch_intercepts=(product_card_popup, friend_recommendation_popup, location_service_popup, invite_popup, cash_invite_popup, coin_pool_popup,
                                doubled_task_popup),
             home_intercepts=(
+                product_card_popup,
                 PopupDismissSpec(
                     close_target=text_target(
                         "快手确认离开",
@@ -550,7 +572,7 @@ def kuaishou_spec() -> AppSpec:
                 package_name,
                 # 作者主页也会保留底栏容器，必须同时看到“首页”标签才算首页。
                 (home_marker, home_tab),
-                forbidden_markers=(task_marker, friend_recommendation_popup.marker,
+                forbidden_markers=(task_marker, product_card_popup.marker, friend_recommendation_popup.marker,
                                    invite_popup.marker, cash_invite_marker),
                 activity_patterns=(r"HomeActivity$",),
                 minimum_markers=2,

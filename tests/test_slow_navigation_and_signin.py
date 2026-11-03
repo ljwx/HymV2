@@ -3590,6 +3590,27 @@ def test_kuaishou_signin_receipt_close_matches_actual_canvas_and_preserves_pendi
     assert popup not in spec.navigation.task_intercepts  # 签到先读取凭据，不能被公共导航抢先关闭。
 
 
+@pytest.mark.parametrize('text,y,found', [
+    ('查看商品详情＞', .675, True), ('查看商品详情', .675, True),
+    ('立即签到', .675, False), ('查看商品详情', .85, False), ('查看商品详情＞', .55, False),
+])
+def test_kuaishou_product_promotion_targets_close_and_preserves_business_panels(text, y, found):
+    context, session, spec = setup(lambda _: ())
+    observation = Observation(context.device_id, session.activity, ocr_texts=(
+        OcrText(text, Rect(.336, y - .012, .661, y + .012), .5, 'vision'),
+    ))
+    close = NavigationController.find_popup_close_in(context, spec.navigation.home_intercepts, observation)
+    assert (close is not None) is found
+    if found:
+        assert close.target_id == '快手关闭商品详情推广'
+        assert .86 < close.point.x < .89 and .30 < close.point.y < .33
+        marker = spec.navigation.home_intercepts[0].marker
+        assert marker in spec.navigation.home_page.forbidden_markers
+        assert spec.navigation.home_intercepts[0] in spec.navigation.task_intercepts
+        assert spec.navigation.home_intercepts[0] in spec.navigation.launch_intercepts
+    assert session.taps == session.backs == session.observations == 0
+
+
 def test_kuaishou_download_upsell_can_be_closed_without_accepting_the_extra_reward():
     context, _, spec = setup(lambda _: ())
     observation = Observation('slow-device', ActivityInfo(spec.identity.package_name, 'AwardVideoPlayActivity'),
