@@ -946,13 +946,29 @@ class AirtestPocoDeviceAdapterTest(unittest.TestCase):
 
     @patch("hym.adapters.airtest_poco.sleep")
     def test_unlock_dismisses_emui_proximity_overlay_with_bounded_swipes(self, sleep_mock):
-        self.manager.dev.activity_output = "mCurrentFocus=Window{123 u0 Emui:ProximityWnd}"
+        shell = self.manager.dev.shell
+        windows = iter(["Emui:ProximityWnd", "Emui:ProximityWnd", "正常应用窗口"])
+        self.manager.dev.shell = Mock(side_effect=lambda command: (
+            next(windows) if command == "dumpsys window windows" else shell(command)
+        ))
 
         result = self.adapter.unlock()
 
         self.assertTrue(result.succeeded)
-        swipe = ("shell", "input swipe 500 1760 830 1760 450")
+        swipe = ("shell", "input swipe 500 1850 830 1850 450")
         self.assertEqual(2, self.manager.dev.calls.count(swipe))
+        self.assertEqual(2, sleep_mock.call_count)
+
+    @patch("hym.adapters.airtest_poco.sleep")
+    def test_proximity_overlay_that_does_not_exit_cannot_report_unlock_success(self, sleep_mock):
+        self.manager.dev.activity_output = "mCurrentFocus=Window{123 u0 Emui:ProximityWnd}"
+
+        result = self.adapter.unlock()
+
+        self.assertFalse(result.succeeded)
+        self.assertFalse(result.retryable)
+        self.assertIn("防误触层仍未退出", result.message)
+        self.assertEqual(2, self.manager.dev.calls.count(("shell", "input swipe 500 1850 830 1850 450")))
         self.assertEqual(2, sleep_mock.call_count)
 
     def test_unlocked_device_does_not_read_poco_screen_size(self):

@@ -511,12 +511,15 @@ class AirtestPocoDeviceAdapter:
             if "Emui:ProximityWnd" not in window_state:
                 return
             width, height = AirtestPocoDeviceAdapter._input_size(manager)
+            # EMUI 的退出滑块在最下方圆点区域；.88 落在提示文字，手势不会生效。
             shell(
                 "input swipe "
-                f"{round(width * 0.50)} {round(height * 0.88)} "
-                f"{round(width * 0.83)} {round(height * 0.88)} 450"
+                f"{round(width * 0.50)} {round(height * 0.925)} "
+                f"{round(width * 0.83)} {round(height * 0.925)} 450"
             )
             sleep(0.5)
+        if "Emui:ProximityWnd" in str(shell("dumpsys window windows")):
+            raise DeviceSettingNotApplied("系统防误触层仍未退出，停止向被遮挡的应用发送操作")
 
     def observe(self, request: ObservationRequest) -> ObservationResult:
         if self._manager is None:
