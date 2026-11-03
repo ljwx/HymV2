@@ -86,6 +86,18 @@ class DurableHttpEventSink:
         with self._upload_lock:
             self._flush()
 
+    def close(self, timeout_seconds: float = 5.0) -> None:
+        """退出前有界补传尾部；与已有上传串行，超时仍保留本地队列。"""
+        # 不能只 join 旧线程：它可能刚读到空队列，最后一个 emit 随后才追加。
+        # 新收尾线程经过同一上传锁，再检查一次队列，覆盖这个退出竞态。
+        worker = threading.Thread(target=self._try_flush, daemon=True)
+        with self._lock:
+            self._worker = worker
+            worker.start()
+        worker.join(timeout=max(0.0, timeout_seconds))
+        if worker.is_alive():
+            print("运行数据上报收尾达到等待上限，未确认记录仍保留在本地队列", file=sys.stderr)
+
     def _flush(self) -> None:
         while True:
             with self._lock:

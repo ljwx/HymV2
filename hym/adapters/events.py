@@ -114,3 +114,15 @@ class CompositeEventSink:
                 self.errors.append(f"{type(sink).__name__}: {error}")
                 if self._strict:
                     raise
+
+    def close(self) -> None:
+        for sink in self._sinks:
+            close = getattr(sink, "close", None)
+            if not callable(close):
+                continue
+            try:
+                close()
+            except Exception as error:
+                self.errors.append(f"{type(sink).__name__}: {error}")
+                if self._strict:
+                    raise

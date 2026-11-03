@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -194,7 +195,7 @@ class DeviceWorker:
         observe_only: bool = False,
     ) -> int:
         try:
-            with self.lease:
+            with self.lease, self._event_sink_lifecycle():
                 if once:
                     if not self.session.connect():
                         return 2
@@ -310,6 +311,17 @@ class DeviceWorker:
                 status="failed",
             )
             return 3
+
+    @contextmanager
+    def _event_sink_lifecycle(self):
+        try:
+            yield
+        finally:
+            # 设备收尾事件也需入库；先有界等待上报，再释放设备租约。
+            # 网络超时仍保留持久化队列，交给后续运行续传。
+            close = getattr(getattr(self, "events", None), "close", None)
+            if callable(close):
+                close()
 
     def _run_observation_cycle(self) -> str:
         """只启动、观察和留存现场，不执行任何点击、滑动或业务状态写入。"""
