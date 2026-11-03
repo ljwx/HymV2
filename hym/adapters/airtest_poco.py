@@ -195,8 +195,9 @@ class AirtestPocoDeviceAdapter:
                     status=ActionStatus.UNAVAILABLE,
                 )
             self._stop_poco_background_restart()
-            self._enable_keep_awake(self._manager)
             self._suppress_emui_proximity(self._manager)
+            # EMUI 在亮屏时读取防误触开关；先设置，再唤醒，避免旧遮罩已创建。
+            self._enable_keep_awake(self._manager)
             return ActionResult.success("connect", started_at=started)
         except Exception as error:
             # 初始化中途失败也要释放已经建立的线程、转发及输入通道。

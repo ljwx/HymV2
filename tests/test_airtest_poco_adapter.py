@@ -989,10 +989,18 @@ class AirtestPocoDeviceAdapterTest(unittest.TestCase):
                 adapter = AirtestPocoDeviceAdapter(DeviceDescriptor("device-1", metadata={
                     "suppress_emui_proximity_during_run": True,
                 }), manager=self.manager)
+                wake_modes = []
+                keyevent = self.manager.dev.keyevent
+                self.manager.dev.keyevent = lambda key: (
+                    wake_modes.append(self.manager.dev.touch_disable_mode) if key == "WAKEUP" else None,
+                    keyevent(key),
+                )
                 self.assertTrue(adapter.connect().succeeded)
+                self.assertEqual(["0" if previous == "1" else previous], wake_modes)
                 self.assertEqual("0" if previous == "1" else previous, self.manager.dev.touch_disable_mode)
                 self.assertTrue(adapter.disconnect().succeeded)
                 self.assertEqual(previous, self.manager.dev.touch_disable_mode)
+                self.manager.dev.keyevent = keyevent
 
         self.manager.dev.calls.clear()
         self.assertTrue(self.adapter.connect().succeeded)
