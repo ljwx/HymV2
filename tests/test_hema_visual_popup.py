@@ -1,0 +1,40 @@
+"""The ten-second offer has a different header close from the fifteen-second ad."""
+from pathlib import Path
+
+import pytest
+
+from hym.apps.app_specs.hema_theater import hema_theater_spec
+from hym.core.models import ImageFrame, Observation, OcrText, Rect
+from hym.locators.hybrid import HybridLocator
+from hym.locators.vision import OpenCvTemplateMatcher
+from hym.runtime.navigation import NavigationController
+from test_slow_navigation_and_signin import setup
+
+
+@pytest.mark.parametrize('scene', ['header', 'body_close', 'missing_close', 'signin', 'low_title', 'body_title'])
+def test_short_hema_offer_requires_its_title_and_visible_header_close(scene):
+    cv2 = pytest.importorskip('cv2')
+    np = pytest.importorskip('numpy')
+    root = Path(__file__).resolve().parents[1]
+    context, session, spec = setup(lambda _: (), spec_factory=hema_theater_spec)
+    pixels = cv2.imread(str(root / 'tests/fixtures/hema_theater/short_reward_header.png'))
+    image = np.zeros((2340, 1080, 3), dtype=np.uint8)
+    if scene != 'missing_close':
+        x, y = (500, 1000) if scene == 'body_close' else (980, 100)
+        image[y:y + pixels.shape[0], x:x + pixels.shape[1]] = pixels
+    context.actions.locator = HybridLocator(
+        context.random, image_matcher=OpenCvTemplateMatcher(root / 'resource'))
+    observation = Observation(context.device_id, session.activity,
+        screenshot=ImageFrame(1080, 2340, image.tobytes()),
+        ocr_texts=(OcrText('明日签到可领' if scene == 'signin' else '10秒更快拿奖',
+                         Rect(.27, .50, .73, .54) if scene == 'body_title' else Rect(.27, .35, .73, .385),
+                         .5 if scene == 'low_title' else 1., 'test'),))
+
+    for popups in (spec.navigation.home_intercepts, spec.navigation.task_intercepts):
+        close = NavigationController.find_popup_close_in(context, popups, observation)
+        assert (close is not None) == (scene == 'header')
+        if close:
+            assert close.target_id == '河马剧场关闭十秒更快拿奖广告'
+            assert close.strategy_id == '十秒广告页头关闭图片'
+            assert .94 < close.point.x < .97 and .055 < close.point.y < .075
+    assert session.observations == session.taps == session.backs == 0

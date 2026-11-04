@@ -47,6 +47,7 @@ from hym.apps.targets import (
     coordinate_locator,
     desc_locator,
     id_locator,
+    image_locator,
     ocr_locator,
     regex_locator,
     target,
@@ -586,6 +587,23 @@ def hema_theater_spec() -> AppSpec:
             coordinate_locator("更快拿奖广告右上关闭坐标", Point(.91, .102)),
         ),
     )
+    short_faster_reward = PopupDismissSpec(
+        marker=target(
+            "河马剧场十秒更快拿奖遮挡",
+            text_locator("十秒更快拿奖标题文本", "10秒更快拿奖",
+                         region=Rect(.27, .345, .74, .39)),
+            ocr_locator("十秒更快拿奖标题OCR", "10秒更快拿奖", mode="exact",
+                        region=Rect(.27, .345, .74, .39), confidence=.65),
+        ),
+        close_target=target(
+            "河马剧场关闭十秒更快拿奖广告",
+            replace(desc_locator("十秒广告关闭描述", "关闭"), region=Rect(.93, .052, .98, .077)),
+            image_locator("十秒广告页头关闭图片", "hema_theater/short_reward_close.png",
+                          region=Rect(.93, .052, .98, .077), confidence=.90),
+            ocr_locator("十秒广告关闭OCR", r"^[×Xx✕✖]$", mode="regex",
+                        region=Rect(.93, .052, .98, .077), confidence=.3),
+        ),
+    )
     ad_login = PopupDismissSpec(
         marker=target(
             "河马广告京东登录落地页",
@@ -611,8 +629,8 @@ def hema_theater_spec() -> AppSpec:
             launch_intercepts=(youth_mode, pending_reward),
             # 播放器是正常内容页面，不能作为弹窗交给视频循环关闭。
             # 退出确认覆盖在广告上方；必须先关最上层，不能一直点背后的叉号。
-            home_intercepts=(exit_confirmation, completed_ad, ad_login, youth_mode, pending_reward, limited_offer, faster_reward),
-            task_intercepts=(exit_confirmation, completed_ad, ad_login),
+            home_intercepts=(exit_confirmation, completed_ad, ad_login, youth_mode, pending_reward, limited_offer, faster_reward, short_faster_reward),
+            task_intercepts=(exit_confirmation, completed_ad, ad_login, short_faster_reward),
             reselect_home_tab=False,
             select_home_tab_before_task=False,
             home_page=PageSpec(
