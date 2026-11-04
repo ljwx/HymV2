@@ -132,6 +132,23 @@ def _restore_task_list_top(context):
         context.wait_for_page(.5)
 
 
+def _expanded_group_coupon_popup():
+    """旧机新版大卡片；不复用较矮卡片的关闭坐标。"""
+    return PopupDismissSpec(
+        marker=target(
+            "抖音大卡片团购超值券弹窗",
+            text_locator("大卡片团购券名称文本", "团购超值券", region=Rect(.53, .26, .80, .29)),
+            ocr_locator("大卡片团购券名称OCR", "团购超值券", mode="exact",
+                        region=Rect(.53, .26, .80, .29), confidence=.65),
+        ),
+        close_target=target(
+            "抖音关闭大卡片团购超值券",
+            ocr_locator("大卡片团购券关闭OCR", r"^[×Xx✕✖]$", mode="regex",
+                        region=Rect(.47, .82, .53, .845), confidence=.3),
+        ),
+    )
+
+
 def douyin_spec() -> AppSpec:
     package_name = "com.ss.android.ugc.aweme.lite"
     prefix = "com.ss.android.ugc.aweme.lite:id/"
@@ -410,9 +427,9 @@ def douyin_spec() -> AppSpec:
             home_tab,
             task_entry,
             task_marker,
-            launch_intercepts=(dismiss_update, group_coupon_popup, reservation_popup),
-            home_intercepts=(dismiss_update, coupon_popup, group_coupon_popup, reservation_popup),
-            task_intercepts=(coupon_popup, group_coupon_popup, reservation_popup, PopupDismissSpec(
+            launch_intercepts=(dismiss_update, _expanded_group_coupon_popup(), group_coupon_popup, reservation_popup),
+            home_intercepts=(dismiss_update, coupon_popup, _expanded_group_coupon_popup(), group_coupon_popup, reservation_popup),
+            task_intercepts=(coupon_popup, _expanded_group_coupon_popup(), group_coupon_popup, reservation_popup, PopupDismissSpec(
                 marker=target(
                     "抖音广告累计奖励评价弹窗",
                     text_locator("累计获得奖励标题文本", "恭喜累计获得奖励"),

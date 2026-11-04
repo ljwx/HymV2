@@ -48,6 +48,25 @@ def test_kuaishou_leaves_only_confirmed_private_message_ad_end(scene):
     assert session.taps == session.observations == 0
 
 
+@pytest.mark.parametrize('scene', ['coupon', 'signin', 'no_close', 'wrong_close_region', 'low_title_confidence'])
+def test_douyin_large_group_coupon_requires_visible_name_and_matching_close(scene):
+    from hym.apps.app_specs.douyin import _expanded_group_coupon_popup
+    context, session, spec = setup(lambda _: (), spec_factory=douyin_spec)
+    observation = Observation(session.descriptor.device_id, ActivityInfo(spec.identity.package_name),
+        ocr_texts=tuple(item for item in (
+            OcrText('连续签到赚大钱' if scene == 'signin' else '团购超值券', Rect(.54, .264, .76, .287),
+                    .5 if scene == 'low_title_confidence' else 1., 'test'),
+            OcrText('X', Rect(.475, .73, .528, .75) if scene == 'wrong_close_region'
+                    else Rect(.475, .821, .528, .843), .3, 'test') if scene != 'no_close' else None,
+        ) if item is not None))
+    close = NavigationController.find_popup_close_in(context, (_expanded_group_coupon_popup(),), observation)
+    assert (close is not None) == (scene == 'coupon')
+    if close:
+        assert close.target_id == '抖音关闭大卡片团购超值券'
+        assert .82 <= close.point.y <= .845
+    assert session.backs == session.taps == session.observations == 0
+
+
 def label(name, text=None, description=None, class_name=None):
     return UiNode(name, None, text=text, description=description, class_name=class_name,
                   bounds=Rect(0.2, 0.3, 0.8, 0.7), visible=True)
