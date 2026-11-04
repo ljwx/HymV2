@@ -198,6 +198,8 @@ def douyin_spec() -> AppSpec:
         # 仅在真实顶部按钮区域匹配原图，不扩大 OCR 匹配或使用固定点击坐标。
         image_locator("顶部赚钱入口遮挡图片", "douyin/top_earning_entry_obscured.png",
                       region=Rect(.68, .045, .84, .09), confidence=.90, priority=22),
+        image_locator("顶部赚钱入口旧机遮挡图片", "douyin/top_earning_entry_obscured_bkl.png",
+                      region=Rect(.68, .045, .84, .09), confidence=.90, priority=23),
         image_locator("任务标签图片", "douyin/main_task_tab.png"),
         # 同一设备的底栏会切成中间“+”拍摄按钮，不能在未识别入口时盲点中间。
         required=True,

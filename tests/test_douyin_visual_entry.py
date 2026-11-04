@@ -10,12 +10,14 @@ from hym.locators.vision import OpenCvTemplateMatcher
 from hym.testing import DeterministicRandom
 
 
-@pytest.mark.parametrize('sample,position,expected', [
-    ('top_entry_obscured.png', (490, 65), True),
-    ('top_entry_obscured.png', (300, 700), False),
-    ('camera_header.png', (490, 65), False),
+@pytest.mark.parametrize('sample,position,strategy', [
+    ('top_entry_obscured.png', (490, 65), '顶部赚钱入口遮挡图片'),
+    ('top_entry_obscured_bkl.png', (490, 65), '顶部赚钱入口旧机遮挡图片'),
+    ('top_entry_obscured.png', (300, 700), None),
+    ('top_entry_obscured_bkl.png', (300, 700), None),
+    ('camera_header.png', (490, 65), None),
 ])
-def test_obscured_entry_matches_real_header_but_not_body_or_camera(sample, position, expected):
+def test_obscured_entry_matches_real_header_but_not_body_or_camera(sample, position, strategy):
     cv2 = pytest.importorskip('cv2')
     np = pytest.importorskip('numpy')
     root = Path(__file__).resolve().parents[1]
@@ -34,8 +36,8 @@ def test_obscured_entry_matches_real_header_but_not_body_or_camera(sample, posit
 
     result = locator.resolve(spec.navigation.task_entry, observation)
 
-    assert result.found is expected
-    if expected:
-        assert result.target.strategy_id == '顶部赚钱入口遮挡图片'
+    assert result.found is (strategy is not None)
+    if strategy:
+        assert result.target.strategy_id == strategy
         assert .73 < result.target.point.x < .80
         assert .055 < result.target.point.y < .09
