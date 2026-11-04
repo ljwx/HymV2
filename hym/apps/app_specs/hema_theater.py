@@ -223,6 +223,35 @@ class HemaNavigationController(NavigationController):
         return False
 
     def _leave_fullscreen_player(self, context: AppContext) -> bool:
+        fullscreen, header, home_tab, blockers = self._player_exit_targets()
+        activity = context.actions.observe(include_ui_tree=False, include_screenshot=False)
+        if activity is not None and context.actions.resolve_in(fullscreen, activity).found:
+            def player_ready(current):
+                if (not context.actions.resolve_in(fullscreen, current).found
+                        or context.actions.resolve_in(home_tab, current).found
+                        or any(context.actions.resolve_in(marker, current).found for marker in blockers)):
+                    return False, current
+                return (True, current) if context.actions.resolve_in(header, current).found else None
+            # Activity 先出现、页头稍后加载时，不能把全屏页误当作带底栏的首页。
+            state = context.actions.wait_until(
+                (header, home_tab, *blockers), player_ready,
+                timeout=max(0.0, float(context.option("theater_player_ready_timeout_seconds", 5.0))),
+            )
+            if state is not None and state[0] and self._tap_player_back(context, state[1], header):
+                context.timing.operation_delay()
+                return True
+        return False
+
+    def recover_home_in(self, context: AppContext, observation: Observation) -> bool:
+        # 播放器可能在首次探测后才打开；不要等通用恢复耗尽预算再复核。
+        fullscreen, header, home_tab, blockers = self._player_exit_targets()
+        if (not context.actions.resolve_in(fullscreen, observation).found
+                or context.actions.resolve_in(home_tab, observation).found
+                or any(context.actions.resolve_in(marker, observation).found for marker in blockers)):
+            return False
+        return self._tap_player_back(context, observation, header)
+
+    def _player_exit_targets(self):
         fullscreen = target(
             "河马全屏剧集播放器", activity_locator(
                 "全屏剧集Activity", r"NewPlayDetailActivity$",
@@ -242,44 +271,28 @@ class HemaNavigationController(NavigationController):
         blockers = (*self.spec.navigation.task_preserve,
                     *(popup.marker for popup in self.spec.navigation.home_intercepts if popup.marker is not None),
                     *(self.spec.ad.start_markers if self.spec.ad is not None else ()))
-        activity = context.actions.observe(include_ui_tree=False, include_screenshot=False)
-        observation = None
-        if activity is not None and context.actions.resolve_in(fullscreen, activity).found:
-            def player_ready(current):
-                if (not context.actions.resolve_in(fullscreen, current).found
-                        or context.actions.resolve_in(home_tab, current).found
-                        or any(context.actions.resolve_in(marker, current).found for marker in blockers)):
-                    return False, current
-                return (True, current) if context.actions.resolve_in(header, current).found else None
-            # Activity 先出现、页头稍后加载时，不能把全屏页误当作带底栏的首页。
-            state = context.actions.wait_until(
-                (header, home_tab, *blockers), player_ready,
-                timeout=max(0.0, float(context.option("theater_player_ready_timeout_seconds", 5.0))),
-            )
-            if state is not None and state[0]:
-                observation = state[1]
-        if observation is not None:
-            heading = context.actions.resolve_in(header, observation)
-            if heading.target is None:
-                return False
-            # 页头随状态栏和机型上下移动；返回箭头与已识别的剧集标题同高。
-            # 固定 y=.058 在 ANA 上会点击状态栏，播放器仍停留在原页。
-            back = target(
-                "河马全屏播放器返回", coordinate_locator(
-                    "剧集标题同高返回", Point(.06, heading.target.point.y),
-                ),
-            )
-            resolved = context.actions.resolve_in(back, observation)
-            if resolved.target is None or not context.actions.tap_resolved(resolved.target):
-                return False
-            context.emit(
-                "navigation.player.back", "返回剧集来源页", "已识别全屏剧集，点击播放器顶部返回",
-                workflow_id="daily", status="recovering",
-                data={"observation_id": observation.observation_id},
-            )
-            context.timing.operation_delay()
-            return True
-        return False
+        return fullscreen, header, home_tab, blockers
+
+    @staticmethod
+    def _tap_player_back(context: AppContext, observation: Observation, header: TargetSpec) -> bool:
+        heading = context.actions.resolve_in(header, observation)
+        if heading.target is None:
+            return False
+        # 页头随状态栏和机型上下移动；返回箭头与已识别的剧集标题同高。
+        back = target(
+            "河马全屏播放器返回", coordinate_locator(
+                "剧集标题同高返回", Point(.06, heading.target.point.y),
+            ),
+        )
+        resolved = context.actions.resolve_in(back, observation)
+        if resolved.target is None or not context.actions.tap_resolved(resolved.target):
+            return False
+        context.emit(
+            "navigation.player.back", "返回剧集来源页", "已识别全屏剧集，点击播放器顶部返回",
+            workflow_id="daily", status="recovering",
+            data={"observation_id": observation.observation_id},
+        )
+        return True
 
 
 @dataclass(frozen=True, slots=True)

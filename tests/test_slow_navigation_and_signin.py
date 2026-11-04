@@ -2385,6 +2385,51 @@ def test_hema_rechecks_fullscreen_that_opens_during_home_recovery(overlay):
     assert len(calls) == (1 if overlay else 2)
 
 
+def test_hema_handles_late_player_inside_home_recovery_before_budget_expires():
+    context, session, spec = setup(lambda _: (), spec_factory=hema_theater_spec,
+                                   navigation_timeout_seconds=20)
+    header = replace(label('episode', '第1集'), bounds=Rect(.10, .045, .21, .075))
+    home = (replace(label('recommend', '推荐'), bounds=Rect(.2, .05, .4, .10)),
+            replace(label('home', '首页'), bounds=Rect(.02, .93, .15, .97)))
+    original_observe = session.observe
+    def observe(request):
+        # The first activity-only read still reports MainActivity. Each subsequent
+        # observation costs five seconds; a second check after the base loop is too late.
+        if session.observations:
+            session.clock.sleep(5)
+            session.activity = ActivityInfo(spec.identity.package_name,
+                'MainActivity' if session.taps else 'NewPlayDetailActivity')
+        session.nodes = lambda _: home if session.taps else (header,)
+        return original_observe(request)
+    session.observe = observe
+    assert HemaNavigationController(spec).go_home(context)
+    assert session.taps == 1
+    assert session.backs == 0
+    assert any(e.event_type == 'navigation.player.back' for e in context.events.events)
+
+
+@pytest.mark.parametrize('scene', ['player', 'overlay', 'ad', 'home', 'foreign', 'missing_header'])
+def test_hema_current_frame_source_recovery_preserves_business_and_ad_layers(scene):
+    context, session, spec = setup(lambda _: (), spec_factory=hema_theater_spec)
+    blocker = text_target('待领奖面板', '领取弹层')
+    ad = text_target('播放中广告', '奖励倒计时')
+    spec = replace(spec, navigation=replace(spec.navigation, task_preserve=(blocker,)),
+                   ad=replace(spec.ad, start_markers=(ad,)))
+    header = replace(label('episode', '第1集'), bounds=Rect(.10, .045, .21, .075))
+    nodes = (() if scene == 'missing_header' else (header,))
+    if scene == 'overlay':
+        nodes += (label('overlay', '领取弹层'),)
+    if scene == 'ad':
+        nodes += (label('ad', '奖励倒计时'),)
+    observation = Observation(session.descriptor.device_id,
+        ActivityInfo('foreign.app' if scene == 'foreign' else spec.identity.package_name,
+                     'MainActivity' if scene == 'home' else 'NewPlayDetailActivity'),
+        ui_nodes=nodes)
+    assert HemaNavigationController(spec).recover_home_in(context, observation) is (scene == 'player')
+    assert session.taps == int(scene == 'player')
+    assert session.backs == session.observations == 0
+
+
 def test_novel_chest_title_crop_excludes_dimmed_background_text():
     context, session, _ = setup(lambda _: (), spec_factory=fanqie_novel_spec)
     correct = OcrText('请选择宝箱奖励', Rect(.21, .29, .79, .32), 1, 'vision')

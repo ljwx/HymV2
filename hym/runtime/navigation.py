@@ -336,6 +336,9 @@ class NavigationController:
                 if target_id is not None:
                     after_popup(target_id)
                     continue
+                if self.recover_home_in(context, observation):
+                    context.timing.operation_delay()
+                    continue
                 # 任务页常与首页共用 Activity，先点底栏，避免连续返回。
                 if not home_tab_attempted:
                     # 独立任务页未必有底栏；固定坐标不能证明这里存在首页标签。
@@ -351,6 +354,10 @@ class NavigationController:
                             continue
             context.actions.press(SystemKey.BACK)
             context.timing.operation_delay()
+        return False
+
+    def recover_home_in(self, context: AppContext, observation: Observation) -> bool:
+        """App 可根据本轮新画面离开特殊来源页；复用当前导航预算。"""
         return False
 
     def go_task_page(self, context: AppContext) -> bool:
