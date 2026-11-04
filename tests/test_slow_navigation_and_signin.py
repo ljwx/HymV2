@@ -724,14 +724,16 @@ def test_fanqie_weekly_signin_claim_requires_its_own_coin_panel(title):
 
 
 @pytest.mark.parametrize('confirm_visible', [True, False])
-@pytest.mark.parametrize('kind', ['standard', 'full', 'early'])
+@pytest.mark.parametrize('kind', ['standard', 'full', 'early', 'browse'])
 def test_hema_ad_exit_confirmation_takes_priority_over_the_ad_behind_it(confirm_visible, kind):
     context, session, spec = setup(lambda _: (), spec_factory=hema_theater_spec)
     texts = [OcrText('15秒更快拿奖', Rect(.20, .29, .80, .33), 1, 'vision')]
     if confirm_visible:
         texts.extend((
-            OcrText('完整观看即可获得奖励' if kind == 'full' else '观看满15秒即可获得奖励',
-                    Rect(.261, .449, .737, .470), 1, 'vision'),
+            OcrText('确认要离开吗？' if kind == 'browse' else
+                    '完整观看即可获得奖励' if kind == 'full' else '观看满15秒即可获得奖励',
+                    Rect(.35, .472, .64, .497) if kind == 'browse' else Rect(.261, .449, .737, .470),
+                    1, 'vision'),
             OcrText('放弃奖励离开', Rect(.170, .557, .428, .578), 1, 'vision'),
             OcrText('抓住奖励机会', Rect(.57, .557, .83, .578), 1, 'vision'),
         ) if kind != 'early' else (

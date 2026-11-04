@@ -436,6 +436,10 @@ def hema_theater_spec() -> AppSpec:
     exit_confirmation = PopupDismissSpec(
         marker=target(
             "河马剧场广告退出确认",
+            regex_locator("浏览页退出确认文本", r"^确认要离开吗[？?]$",
+                          region=Rect(.30, .47, .70, .50)),
+            ocr_locator("浏览页退出确认OCR", r"^确认要离开吗[？?]$", mode="regex",
+                        region=Rect(.30, .47, .70, .50), confidence=.65),
             regex_locator("退出确认奖励说明文本", r"^观看满\s*\d+\s*秒即可获得奖励$",
                           region=Rect(.20, .44, .80, .51)),
             ocr_locator("退出确认奖励说明OCR", r"^观看满\s*\d+\s*秒即可获得奖励$", mode="regex",
