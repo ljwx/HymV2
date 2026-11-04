@@ -31,6 +31,23 @@ from hym.runtime.workflow import StepOutcome
 from hym.testing import DeterministicRandom, FakeClock, InMemoryStateStore
 
 
+@pytest.mark.parametrize('scene', ['ended', 'playing', 'replay_only', 'foreign', 'reward_activity', 'low_confidence'])
+def test_kuaishou_leaves_only_confirmed_private_message_ad_end(scene):
+    context, session, spec = setup(lambda _: ())
+    observation = Observation(session.descriptor.device_id,
+        ActivityInfo('foreign.app' if scene == 'foreign' else spec.identity.package_name,
+                     'KwaiRnActivity' if scene == 'reward_activity' else 'com.yxcorp.gifshow.HomeActivity'),
+        ocr_texts=tuple(item for item in (
+            OcrText('私信咨询', Rect(.4, .52, .6, .56), .5 if scene == 'low_confidence' else .99, 'test')
+            if scene != 'replay_only' else None,
+            OcrText('点击重播', Rect(.4, .64, .6, .68), .99, 'test') if scene != 'playing' else None,
+        ) if item is not None))
+    close = KuaishouNavigationController(spec).dismiss_popup_in(context, (), observation)
+    assert close == ('快手返回私信推广结束页' if scene == 'ended' else None)
+    assert session.backs == int(scene == 'ended')
+    assert session.taps == session.observations == 0
+
+
 def label(name, text=None, description=None, class_name=None):
     return UiNode(name, None, text=text, description=description, class_name=class_name,
                   bounds=Rect(0.2, 0.3, 0.8, 0.7), visible=True)

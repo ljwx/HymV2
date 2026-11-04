@@ -82,7 +82,7 @@ from hym.apps.targets import (
     text_locator,
 )
 from hym.core.control import TaskScope
-from hym.core.models import AppIdentity, Point, Rect, SwipeGesture, UiTreeSource, WorkflowStatus
+from hym.core.models import AppIdentity, Point, Rect, SwipeGesture, SystemKey, UiTreeSource, WorkflowStatus
 from hym.core.pages import ObservationProfile, PageSpec
 from hym.core.targets import LocatorKind, LocatorSpec
 from hym.runtime.ads import AdStateMachine
@@ -871,8 +871,31 @@ def kuaishou_spec() -> AppSpec:
     )
 
 
+def _private_message_ad_markers():
+    return (
+        target("快手推广私信咨询按钮",
+               text_locator("推广私信咨询文本", "私信咨询", region=Rect(.18, .30, .85, .72)),
+               ocr_locator("推广私信咨询OCR", "私信咨询", mode="exact",
+                           region=Rect(.18, .30, .85, .72), confidence=.65)),
+        target("快手推广结束重播提示",
+               text_locator("推广结束重播文本", "点击重播", region=Rect(.25, .58, .75, .80)),
+               ocr_locator("推广结束重播OCR", "点击重播", mode="exact",
+                           region=Rect(.35, .625, .66, .67), confidence=.65)),
+    )
+
+
 class KuaishouNavigationController(NavigationController):
     """任务列表保留滚动位置时，先恢复签到、余额和宝箱所在区域。"""
+
+    @classmethod
+    def dismiss_popup_in(cls, context, popups, observation):
+        # 此结束页没有叉号；只根据当前帧的两个明确标记返回，不触碰咨询或重播。
+        if (observation.activity.package_name == "com.kuaishou.nebula"
+                and observation.activity.activity_name.endswith("HomeActivity")
+                and all(context.actions.resolve_in(marker, observation).found
+                        for marker in _private_message_ad_markers())):
+            return "快手返回私信推广结束页" if context.actions.press(SystemKey.BACK) else None
+        return NavigationController.dismiss_popup_in(context, popups, observation)
 
     @navigation_operation
     def go_task_page(self, context: AppContext) -> bool:
