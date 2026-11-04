@@ -67,6 +67,28 @@ def test_douyin_large_group_coupon_requires_visible_name_and_matching_close(scen
     assert session.backs == session.taps == session.observations == 0
 
 
+@pytest.mark.parametrize('scene', ['leave', 'signin', 'no_close', 'body_title', 'low_confidence'])
+def test_baidu_lite_leave_overlay_requires_its_title_and_explicit_decline(scene):
+    context, session, spec = setup(lambda _: (), spec_factory=baidu_lite_spec)
+    popup = next(p for p in spec.navigation.task_intercepts
+                 if p.close_target.target_id == '百度极速版取消离开挽留')
+    observation = Observation(session.descriptor.device_id, session.activity,
+        ocr_texts=tuple(item for item in (
+            OcrText('今日签到' if scene == 'signin' else '确定要离开吗',
+                    Rect(.33, .50, .67, .53) if scene == 'body_title' else Rect(.33, .36, .67, .388),
+                    .5 if scene == 'low_confidence' else 1., 'test'),
+            OcrText('残忍离开', Rect(.42, .636, .58, .656), 1., 'test') if scene != 'no_close' else None,
+            OcrText('立即领取', Rect(.40, .57, .60, .60), 1., 'test'),
+        ) if item is not None))
+    closed = NavigationController(spec).dismiss_popup_in(context, (popup,), observation)
+    assert closed == ('百度极速版取消离开挽留' if scene == 'leave' else None)
+    assert session.taps == int(scene == 'leave')
+    assert session.backs == session.observations == 0
+    assert popup in spec.navigation.home_intercepts and popup in spec.navigation.launch_intercepts
+    if scene == 'leave':
+        assert .63 <= context.recent_input_actions[-1]['point']['y'] <= .66
+
+
 def label(name, text=None, description=None, class_name=None):
     return UiNode(name, None, text=text, description=description, class_name=class_name,
                   bounds=Rect(0.2, 0.3, 0.8, 0.7), visible=True)

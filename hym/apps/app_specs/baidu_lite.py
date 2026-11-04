@@ -300,6 +300,20 @@ def baidu_lite_spec() -> AppSpec:
             coordinate_locator("阅读翻倍推广右上关闭坐标", Point(.827, .269)),
         ),
     )
+    leave_prompt = PopupDismissSpec(
+        marker=target(
+            "百度极速版离开挽留弹窗",
+            text_locator("极速版确定离开文本", "确定要离开吗", region=Rect(.33, .358, .67, .39)),
+            ocr_locator("极速版确定离开局部OCR", "确定要离开吗", mode="exact",
+                        region=Rect(.33, .358, .67, .39), confidence=.65),
+        ),
+        close_target=target(
+            "百度极速版取消离开挽留",
+            text_locator("极速版挽留残忍离开文本", "残忍离开", region=Rect(.39, .63, .62, .66)),
+            ocr_locator("极速版挽留残忍离开局部OCR", "残忍离开", mode="exact",
+                        region=Rect(.39, .63, .62, .66), confidence=.65),
+        ),
+    )
     update_popup = PopupDismissSpec(
         marker=target(
             "百度极速版版本更新弹窗",
@@ -344,10 +358,10 @@ def baidu_lite_spec() -> AppSpec:
             home_tab=home_tab,
             task_entry=task_entry,
             task_marker=task_marker,
-            launch_intercepts=(tutorial, update_popup, chest_choice, boost_popup),
+            launch_intercepts=(tutorial, update_popup, leave_prompt, chest_choice, boost_popup),
             # 该弹窗也会在浏览途中出现，不能只在进入视频页时检查一次。
-            home_intercepts=(tutorial, continuous_watch_popup, update_popup, navigation_ad_exit, navigation_ad, chest_choice, boost_popup),
-            task_intercepts=(update_popup, navigation_ad_exit, navigation_ad, chest_choice, boost_popup),
+            home_intercepts=(tutorial, continuous_watch_popup, update_popup, leave_prompt, navigation_ad_exit, navigation_ad, chest_choice, boost_popup),
+            task_intercepts=(update_popup, leave_prompt, navigation_ad_exit, navigation_ad, chest_choice, boost_popup),
             task_preserve=(_signin_panel().marker,),
             reselect_home_tab=True,
             select_home_tab_before_task=False,
