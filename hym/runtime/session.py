@@ -88,6 +88,8 @@ class DeviceSession:
                 status=result.status.value,
                 data={"attempt": attempt, "retryable": result.retryable},
             )
+            if not result.retryable:
+                break
             if attempt < self._retry.connect_attempts:
                 self._clock.sleep(self._retry.connect_backoff_seconds * attempt)
                 self._replace_device()
@@ -141,6 +143,8 @@ class DeviceSession:
                     data={"attempt": attempt},
                 )
                 return True
+            if not result.retryable:
+                break
             if attempt < self._retry.reconnect_attempts:
                 self._clock.sleep(self._retry.connect_backoff_seconds * attempt)
         self._emit(

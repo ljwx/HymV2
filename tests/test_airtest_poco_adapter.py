@@ -99,6 +99,18 @@ from hym.core.models import (
 )
 
 
+def test_connect_missing_dependency_is_permanent_but_transport_failure_remains_retryable():
+    for error in (ModuleNotFoundError("No module named 'airtest'"), RuntimeError('device offline')):
+        factory = Mock(side_effect=error)
+        adapter = AirtestPocoDeviceAdapter(DeviceDescriptor('device-1'), manager_factory=factory)
+        with patch.object(adapter, '_prepare_poco_restart'):
+            result = adapter.connect()
+        assert not result.succeeded
+        assert result.retryable == (not isinstance(error, ImportError))
+        assert str(error) in result.message
+        factory.assert_called_once()
+
+
 class StubImage:
     shape = (20, 10, 3)
 

@@ -215,7 +215,10 @@ class AirtestPocoDeviceAdapter:
                     except Exception:
                         pass  # 保留导致连接失败的原始异常。
             self._manager = None
-            return ActionResult.failure("connect", str(error), started_at=started, retryable=True)
+            return ActionResult.failure(
+                "connect", str(error), started_at=started,
+                retryable=not isinstance(error, (ImportError, DeviceSettingNotApplied)),
+            )
 
     def _prepare_poco_restart(self) -> None:
         settle_seconds = max(

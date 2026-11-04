@@ -10,6 +10,53 @@ from hym.testing import FakeClock, FakeDeviceFactory
 
 
 class DeviceSessionTest(unittest.TestCase):
+    def test_permanent_connection_failure_stops_without_backoff_or_later_inputs(self):
+        factory = FakeDeviceFactory()
+        clock = FakeClock()
+        events = InMemoryEventSink()
+        session = DeviceSession(DeviceDescriptor('device-1'), factory, events, clock,
+                                RetrySettings(connect_attempts=3, connect_backoff_seconds=10))
+        session.device.script_action('connect', ActionResult.failure(
+            'connect', 'missing device dependency', retryable=False,
+        ))
+        started = clock.now()
+        self.assertFalse(session.connect())
+        self.assertTrue(session.connection_exhausted)
+        self.assertFalse(session.tap(Point(.5, .5), .1).succeeded)
+        self.assertEqual(started, clock.now())
+        self.assertEqual(1, len(factory.created))
+        self.assertEqual(['connect'], [operation.name for operation in session.device.operations])
+        failures = [event for event in events.events if event.event_type == 'device.connect.failed']
+        self.assertEqual(1, len(failures))
+        self.assertFalse(failures[0].data['retryable'])
+
+    def test_connection_and_reconnection_only_retry_transient_failures(self):
+        for reconnect in (False, True):
+            for retryable in (False, True):
+                with self.subTest(reconnect=reconnect, retryable=retryable):
+                    class Factory(FakeDeviceFactory):
+                        def create(self, descriptor):
+                            device = super().create(descriptor)
+                            fail_index = 2 if reconnect else 1
+                            if len(self.created) == fail_index:
+                                device.script_action('connect', ActionResult.failure(
+                                    'connect', 'temporary loss' if retryable else 'setting rejected',
+                                    retryable=retryable,
+                                ))
+                            return device
+                    factory = Factory()
+                    clock = FakeClock()
+                    session = DeviceSession(DeviceDescriptor('device-1'), factory, InMemoryEventSink(),
+                                            clock, RetrySettings(connect_attempts=3, reconnect_attempts=3,
+                                                                 connect_backoff_seconds=10))
+                    if reconnect:
+                        self.assertTrue(session.connect())
+                    started = clock.now()
+                    self.assertEqual(retryable, session.reconnect() if reconnect else session.connect())
+                    self.assertEqual(not retryable, session.connection_exhausted)
+                    self.assertEqual((2 if reconnect else 1) + int(retryable), len(factory.created))
+                    self.assertEqual(10 if retryable else 0, (clock.now() - started).total_seconds())
+
     def test_cycle_rechecks_volume_after_apps_stop_and_locks_even_if_setting_is_rejected(self):
         from hym.runtime.cycle_support import finish_cycle
         for rejected in (False, True):
