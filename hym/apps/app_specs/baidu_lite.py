@@ -47,6 +47,7 @@ from hym.apps.targets import (
     coordinate_locator,
     desc_locator,
     id_locator,
+    image_locator,
     ocr_locator,
     regex_locator,
     target,
@@ -343,6 +344,20 @@ def baidu_lite_spec() -> AppSpec:
         marker=ad.start_markers[0],
         close_target=ad.exit_prompt_close_targets[0],
     )
+    # 短剧页吞掉系统 BACK 时，只点本页左下实际可见的返回箭头。
+    # 限于去任务页的恢复；正常浏览不退出播放器，也不借用隐藏底栏。
+    collection_source_back = PopupDismissSpec(
+        marker=target(
+            "百度极速版短剧播放器",
+            activity_locator("短剧播放器Activity", r"CollectionFlowActivity$",
+                             package_name=package_name),
+        ),
+        close_target=target(
+            "百度极速版返回短剧来源页",
+            image_locator("短剧左下可见返回箭头", "baidu_lite/player_back.png",
+                          region=Rect(.04, .95, .12, .995), confidence=.95),
+        ),
+    )
     return AppSpec(
         identity=AppIdentity(
             "baidu_lite",
@@ -361,7 +376,7 @@ def baidu_lite_spec() -> AppSpec:
             launch_intercepts=(tutorial, update_popup, leave_prompt, chest_choice, boost_popup),
             # 该弹窗也会在浏览途中出现，不能只在进入视频页时检查一次。
             home_intercepts=(tutorial, continuous_watch_popup, update_popup, leave_prompt, navigation_ad_exit, navigation_ad, chest_choice, boost_popup),
-            task_intercepts=(update_popup, leave_prompt, navigation_ad_exit, navigation_ad, chest_choice, boost_popup),
+            task_intercepts=(update_popup, leave_prompt, navigation_ad_exit, navigation_ad, chest_choice, boost_popup, collection_source_back),
             task_preserve=(_signin_panel().marker,),
             reselect_home_tab=True,
             select_home_tab_before_task=False,
