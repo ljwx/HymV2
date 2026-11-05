@@ -691,6 +691,10 @@ def hema_theater_spec() -> AppSpec:
                                 priority=80,
                             ),
                             ocr_locator(
+                                "河马紧凑任务行去签到OCR", "去签到", mode="exact",
+                                region=Rect(.75, .287, .95, .335), confidence=.65, priority=79,
+                            ),
+                            ocr_locator(
                                 "签到领取OCR",
                                 "领取",
                                 mode="exact",

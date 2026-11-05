@@ -38,3 +38,18 @@ def test_short_hema_offer_requires_its_title_and_visible_header_close(scene):
             assert close.strategy_id == '十秒广告页头关闭图片'
             assert .94 < close.point.x < .97 and .055 < close.point.y < .075
     assert session.observations == session.taps == session.backs == 0
+
+
+@pytest.mark.parametrize('scene', ['entry', 'body', 'low_confidence', 'view', 'done'])
+def test_compact_hema_signin_entry_requires_exact_visible_button(scene):
+    context, session, spec = setup(lambda _: (), spec_factory=hema_theater_spec)
+    entry = spec.check_in.stages[0].action_targets[0]
+    observation = Observation(context.device_id, session.activity, ocr_texts=(OcrText(
+        {'view': '去观看', 'done': '已签到'}.get(scene, '去签到'),
+        Rect(.79, .55, .90, .57) if scene == 'body' else Rect(.79, .300, .90, .318),
+        .5 if scene == 'low_confidence' else 1., 'test'),))
+    resolved = context.actions.resolve_in(entry, observation)
+    assert resolved.found == (scene == 'entry')
+    if resolved.found:
+        assert resolved.target.strategy_id == '河马紧凑任务行去签到OCR'
+    assert session.observations == session.taps == session.backs == 0
