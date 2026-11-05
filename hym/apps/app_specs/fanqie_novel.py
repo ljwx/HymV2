@@ -1047,7 +1047,31 @@ class FanqieNovelChestRewardTask:
         )
         result = context.actions.wait_for_any((receipt, cooldown), timeout=12)
         if result is None:
-            return StepOutcome.unconfirmed("已领取宝箱基础奖励，到账状态尚未确认")
+            # 请求已提交却仍停在选择层，不能让该面板继续遮住余额等任务。
+            # 先留证，再只关闭自己的可见叉号；保留 submitted，不补交或转广告。
+            popup = PopupDismissSpec(
+                marker=_chest_choice_panel(),
+                close_target=target(
+                    "番茄小说关闭未确认宝箱选择",
+                    ocr_locator("未确认宝箱选择关闭OCR", r"^[×Xx✕✖]$", mode="regex",
+                                region=Rect(.45, .67, .55, .72), confidence=.3),
+                ),
+            )
+            observation = context.actions.observe_for(
+                (popup.marker, popup.close_target), include_screenshot=True,
+            )
+            artifacts = ()
+            if observation is not None:
+                artifacts = context.diagnostics.capture(
+                    "fanqie_novel-基础宝箱提交未确认", observation=observation,
+                    metadata={"submitted": True, "reward_state": "unconfirmed"},
+                )
+                if observation.activity.package_name == self.spec.identity.package_name:
+                    closed = NavigationController.dismiss_popup_in(context, (popup,), observation)
+                    if closed:
+                        NavigationController(self.spec).emit_popup_dismissed(context, closed)
+            return StepOutcome(WorkflowStatus.NO_PROGRESS,
+                               "已提交宝箱基础奖励，到账状态尚未确认", artifacts=artifacts)
         progress.pop("submitted", None)
         context.record_reward("fanqie_novel_chest", "番茄小说宝箱基础奖励已确认",
                               workflow_id="daily", step_id="领取任务页宝箱",

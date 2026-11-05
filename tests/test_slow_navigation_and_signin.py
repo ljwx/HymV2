@@ -2795,6 +2795,41 @@ def test_fanqie_free_chest_is_independent_of_uncertain_ad_and_requires_receipt(r
     assert len([e for e in context.events.events if e.event_type == 'reward.claim.confirmed']) == int(receipt)
 
 
+@pytest.mark.parametrize('scene', ['choice', 'no_close', 'wrong_close', 'signin', 'foreign'])
+def test_fanqie_unconfirmed_free_chest_clears_only_its_choice_and_keeps_submission(scene):
+    from hym.apps.app_specs.fanqie_novel import FanqieNovelChestRewardTask
+    def nodes(current):
+        if current.taps and scene == 'signin':
+            return (label('signin', '今日签到可领'),)
+        return (label('choice', '请选择宝箱奖励'),
+                replace(label('free', '选109金币'), bounds=Rect(.17, .58, .39, .60)))
+    context, session, spec = setup(nodes, spec_factory=fanqie_novel_spec)
+    original = session.observe
+    def observe(request):
+        result = original(request)
+        texts = (() if scene == 'no_close' else (
+            OcrText('X', Rect(.48, .38, .52, .40) if scene == 'wrong_close'
+                    else Rect(.48, .68, .52, .70), .3, 'vision'),))
+        observation = replace(result.observation, ocr_texts=texts)
+        if session.taps and scene == 'foreign':
+            observation = replace(observation, activity=ActivityInfo('other.app', 'WebActivity'))
+        return replace(result, observation=observation)
+    context.diagnostics.capture = Mock(return_value=())
+    task = FanqieNovelChestRewardTask(spec, lambda _: True)
+    with patch.object(session, 'observe', side_effect=observe), patch.object(
+        AdStateMachine, 'run', side_effect=AssertionError('未确认免费奖励不得转广告'),
+    ):
+        result = task._claim_direct(context)
+        assert result.status is WorkflowStatus.NO_PROGRESS
+        assert '已提交' in result.message
+        if scene != 'signin':
+            assert task._claim_direct(context).status is WorkflowStatus.NO_PROGRESS
+    assert session.taps == (2 if scene == 'choice' else 1)
+    assert context.step_progress('fanqie_novel.chest_direct')['submitted'] is True
+    assert context.diagnostics.capture.call_count == 1
+    assert not [e for e in context.events.events if e.event_type == 'reward.claim.confirmed']
+
+
 @pytest.mark.parametrize('stuck', [True, False])
 def test_audio_player_source_returns_first_and_restarts_only_if_still_stuck(stuck):
     def nodes(current):
