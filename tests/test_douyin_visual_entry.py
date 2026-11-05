@@ -41,3 +41,27 @@ def test_obscured_entry_matches_real_header_but_not_body_or_camera(sample, posit
         assert result.target.strategy_id == strategy
         assert .73 < result.target.point.x < .80
         assert .055 < result.target.point.y < .09
+
+
+@pytest.mark.parametrize('text,bounds,confidence,found', [
+    ('赚', Rect(.748, .068, .784, .086), 1.0, True),
+    ('赚', Rect(.748, .068, .784, .086), .94, False),
+    ('赚钳', Rect(.748, .068, .784, .086), 1.0, False),
+    ('赚', Rect(.748, .40, .784, .42), 1.0, False),
+    ('赚', Rect(.48, .94, .52, .97), 1.0, False),
+    ('拍摄', Rect(.748, .068, .784, .086), 1.0, False),
+])
+def test_top_entry_accepts_only_clear_visible_half_label(text, bounds, confidence, found):
+    spec = douyin_spec()
+    observation = Observation(
+        'bkl', ActivityInfo(spec.identity.package_name, 'SplashActivity'),
+        ocr_texts=(OcrText(text, bounds, confidence, 'macos_vision'),),
+    )
+
+    result = HybridLocator(DeterministicRandom()).resolve(spec.navigation.task_entry, observation)
+
+    assert result.found is found
+    if found:
+        assert result.target.strategy_id == '顶部赚钱入口半遮挡OCR'
+        assert .74 <= result.target.point.x <= .795
+        assert .06 <= result.target.point.y <= .09
