@@ -89,6 +89,28 @@ def test_baidu_lite_leave_overlay_requires_its_title_and_explicit_decline(scene)
         assert .63 <= context.recent_input_actions[-1]['point']['y'] <= .66
 
 
+@pytest.mark.parametrize('scene', ['coupon', 'signin', 'no_close', 'background_close', 'low_title', 'body_title'])
+def test_kuaishou_livestream_coupon_closes_only_its_visible_bottom_cross(scene):
+    context, session, spec = setup(lambda _: ())
+    observation = Observation(context.device_id, session.activity,
+        ocr_texts=tuple(item for item in (
+            OcrText('今日签到可领' if scene == 'signin' else '双11购物节消费券',
+                    Rect(.27, .50, .73, .53) if scene == 'body_title' else Rect(.27, .365, .73, .394),
+                    .5 if scene == 'low_title' else 1., 'test'),
+            OcrText('X', Rect(.93, .07, .97, .10) if scene == 'background_close'
+                    else Rect(.482, .732, .514, .747), .3, 'test') if scene != 'no_close' else None,
+            OcrText('立即领取', Rect(.40, .635, .60, .66), 1., 'test'),
+        ) if item is not None))
+    for popups in (spec.navigation.launch_intercepts, spec.navigation.home_intercepts,
+                   spec.navigation.task_intercepts):
+        close = NavigationController.find_popup_close_in(context, popups, observation)
+        assert (close is not None) == (scene == 'coupon')
+        if close:
+            assert close.target_id == '快手关闭双十一直播消费券'
+            assert .73 <= close.point.y <= .75
+    assert session.taps == session.backs == session.observations == 0
+
+
 def label(name, text=None, description=None, class_name=None):
     return UiNode(name, None, text=text, description=description, class_name=class_name,
                   bounds=Rect(0.2, 0.3, 0.8, 0.7), visible=True)

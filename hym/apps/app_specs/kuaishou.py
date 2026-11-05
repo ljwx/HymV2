@@ -465,6 +465,21 @@ def kuaishou_spec() -> AppSpec:
         ),
     )
 
+    livestream_coupon_popup = PopupDismissSpec(
+        marker=target(
+            "快手双十一直播消费券弹窗",
+            text_locator("直播消费券标题文本", "双11购物节消费券", region=Rect(.25, .36, .75, .40)),
+            ocr_locator("直播消费券标题OCR", "双11购物节消费券", mode="exact",
+                        region=Rect(.25, .36, .75, .40), confidence=.65),
+        ),
+        close_target=target(
+            "快手关闭双十一直播消费券",
+            regex_locator("直播消费券底部叉号文本", r"^[×Xx✕✖]$", region=Rect(.475, .73, .525, .75)),
+            ocr_locator("直播消费券底部叉号OCR", r"^[×Xx✕✖]$", mode="regex",
+                        region=Rect(.475, .73, .525, .75), confidence=.3),
+        ),
+    )
+
     product_card_popup = PopupDismissSpec(
         marker=target(
             "快手商品详情推广弹窗",
@@ -536,7 +551,7 @@ def kuaishou_spec() -> AppSpec:
                 ),
                 metadata={"ui_tree_source": tree_source},
             ), _scrolled_task_header()),
-            task_intercepts=(product_card_popup, friend_recommendation_popup, location_service_popup, invite_popup, cash_invite_popup,
+            task_intercepts=(product_card_popup, livestream_coupon_popup, friend_recommendation_popup, location_service_popup, invite_popup, cash_invite_popup,
                              coin_pool_popup, doubled_task_popup, _chest_receipt_popup()),
             launch_dismiss=(
                 target(
@@ -545,10 +560,11 @@ def kuaishou_spec() -> AppSpec:
                     metadata={"ui_tree_source": tree_source},
                 ),
             ),
-            launch_intercepts=(product_card_popup, friend_recommendation_popup, location_service_popup, invite_popup, cash_invite_popup, coin_pool_popup,
+            launch_intercepts=(product_card_popup, livestream_coupon_popup, friend_recommendation_popup, location_service_popup, invite_popup, cash_invite_popup, coin_pool_popup,
                                doubled_task_popup),
             home_intercepts=(
                 product_card_popup,
+                livestream_coupon_popup,
                 PopupDismissSpec(
                     close_target=text_target(
                         "快手确认离开",
@@ -569,7 +585,7 @@ def kuaishou_spec() -> AppSpec:
                 package_name,
                 # 作者主页也会保留底栏容器，必须同时看到“首页”标签才算首页。
                 (home_marker, home_tab),
-                forbidden_markers=(task_marker, product_card_popup.marker, friend_recommendation_popup.marker,
+                forbidden_markers=(task_marker, product_card_popup.marker, livestream_coupon_popup.marker, friend_recommendation_popup.marker,
                                    invite_popup.marker, cash_invite_marker),
                 activity_patterns=(r"HomeActivity$",),
                 minimum_markers=2,
