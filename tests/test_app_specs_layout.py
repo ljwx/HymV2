@@ -1140,6 +1140,7 @@ class AppSpecLayoutTest(unittest.TestCase):
                 "河马剧场广告限时福利遮挡",
                 "河马剧场广告更快拿奖遮挡",
                 "河马剧场十秒更快拿奖遮挡",
+                "河马内容翻倍任务推广",
             ),
             tuple(item.marker.target_id for item in hema.home_intercepts),
         )

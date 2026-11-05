@@ -111,6 +111,28 @@ def test_kuaishou_livestream_coupon_closes_only_its_visible_bottom_cross(scene):
     assert session.taps == session.backs == session.observations == 0
 
 
+@pytest.mark.parametrize('scene', ['boost', 'signin', 'no_close', 'background_close', 'low_title', 'body_title'])
+def test_hema_content_boost_closes_only_the_front_promotion(scene):
+    context, session, spec = setup(lambda _: (), spec_factory=hema_theater_spec)
+    popup = next(p for p in spec.navigation.task_intercepts
+                 if p.close_target.target_id == '河马关闭内容翻倍推广')
+    observation = Observation(context.device_id, session.activity,
+        ocr_texts=tuple(item for item in (
+            OcrText('今日签到可领' if scene == 'signin' else '翻倍任务开启',
+                    Rect(.32, .50, .68, .53) if scene == 'body_title' else Rect(.32, .403, .68, .433),
+                    .5 if scene == 'low_title' else 1., 'test'),
+            OcrText('x', Rect(.83, .19, .89, .22) if scene == 'background_close'
+                    else Rect(.814, .257, .872, .284), .3, 'test') if scene != 'no_close' else None,
+            OcrText('去看内容', Rect(.41, .68, .59, .70), 1., 'test'),
+        ) if item is not None))
+    close = NavigationController.find_popup_close_in(context, (popup,), observation)
+    assert (close is not None) == (scene == 'boost')
+    if close:
+        assert close.target_id == '河马关闭内容翻倍推广'
+        assert .25 <= close.point.y <= .29
+    assert session.taps == session.backs == session.observations == 0
+
+
 def label(name, text=None, description=None, class_name=None):
     return UiNode(name, None, text=text, description=description, class_name=class_name,
                   bounds=Rect(0.2, 0.3, 0.8, 0.7), visible=True)
