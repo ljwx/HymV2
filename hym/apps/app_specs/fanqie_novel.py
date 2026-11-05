@@ -1053,6 +1053,9 @@ class FanqieNovelChestRewardTask:
                 marker=_chest_choice_panel(),
                 close_target=target(
                     "番茄小说关闭未确认宝箱选择",
+                    # 圆形边框会使宽裁剪返回空；窄区仍要求真实可见叉号。
+                    ocr_locator("未确认宝箱选择关闭窄区OCR", r"^[×Xx✕✖]$", mode="regex",
+                                region=Rect(.475, .68, .525, .70), confidence=.3, priority=79),
                     ocr_locator("未确认宝箱选择关闭OCR", r"^[×Xx✕✖]$", mode="regex",
                                 region=Rect(.45, .67, .55, .72), confidence=.3),
                 ),
