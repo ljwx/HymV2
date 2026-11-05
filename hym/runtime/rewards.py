@@ -483,11 +483,18 @@ class CheckInTask:
             if rejection is not None:
                 return "rejected", None, rejection[0], rejection[1]
         popups = self.app_spec.navigation.task_intercepts
+        obstructed = False
         for popup in popups:
             if popup.marker is None or not context.actions.resolve_in(popup.marker, observation).found:
                 continue
+            obstructed = True
             close = context.actions.resolve_in(popup.close_target, observation)
-            return ("intercept", None, popup.close_target, close) if close.found else None
+            if close.found:
+                return "intercept", None, popup.close_target, close
+        # 同一广告 Activity 可声明“残忍离开”和叉号两个关闭方式。
+        # 第一条暂不可用时仍检查后续规则；全部缺失才保留遮挡，禁止点背景签到。
+        if obstructed:
+            return None
         popup_markers = tuple(popup.marker for popup in popups if popup.marker is not None)
         if (popup_markers and observation.screenshot is None and not observation.ocr_texts
                 and context.actions.needs_screenshot(popup_markers)):
