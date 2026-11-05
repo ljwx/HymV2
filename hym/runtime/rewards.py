@@ -180,6 +180,7 @@ class CheckInTask:
         )
         max_swipes = min(3, max(0, int(context.option("check_in_search_swipes", 2))))
         swipes = dismissed = 0
+        recovered_obstruction = False
         while True:
             observation = context.actions.observe_for(targets, include_screenshot=True)
             if observation is None or observation.activity.package_name != self.app_spec.identity.package_name:
@@ -201,7 +202,20 @@ class CheckInTask:
                 if (kind != "action" or stage.commit_action or not stage.reopen_for_confirmation
                         or resolved.target.point.y <= action_max_y):
                     return True
-            elif _resolve_first_in(context, spec.not_done_targets, observation) is not None:
+            if state is None and any(
+                popup.marker is not None and context.actions.resolve_in(popup.marker, observation).found
+                for popup in popups
+            ):
+                # 已确认遮挡但暂时读不到关闭控件，不能把广告当任务列表滑动。
+                # 复用导航的关闭/返回恢复，最多一次，仍共享当前查找的总预算。
+                if recovered_obstruction or not self.go_task_page(context):
+                    return False
+                recovered_obstruction = True
+                context.emit("reward.check_in.search.recovered", "恢复签到任务列表",
+                             "签到查找遇到已知遮挡，复用任务页导航后重新确认任务行",
+                             workflow_id="daily", step_id="每日签到", status="recovering")
+                continue
+            if state is None and _resolve_first_in(context, spec.not_done_targets, observation) is not None:
                 # App 专属前置流程可能不属于通用提交 stage（例如快手的一分钟观看）。
                 # 已有明确未签到入口时留给调用者处理，不能继续滚动把它划走。
                 return True

@@ -3,9 +3,9 @@ from dataclasses import replace
 
 import pytest
 
-from hym.apps.specs import PopupDismissSpec
+from hym.apps.specs import CheckInStageSpec, PopupDismissSpec
 from hym.apps.targets import text_locator, target
-from hym.core.models import Observation
+from hym.core.models import Observation, SystemKey
 from hym.runtime.rewards import CheckInTask
 from test_slow_navigation_and_signin import label, setup
 
@@ -30,3 +30,30 @@ def test_checkin_tries_all_matching_popup_close_rules_and_blocks_background(avai
         assert state[0] == 'intercept'
         assert state[2].target_id == available
     assert session.observations == session.taps == session.backs == 0
+
+
+@pytest.mark.parametrize('scene', ['recovered', 'persistent', 'failed', 'ready'])
+def test_signin_search_reuses_navigation_once_instead_of_swiping_an_overlay(scene):
+    def nodes(session):
+        if scene == 'ready' or (scene == 'recovered' and session.backs):
+            return (label('entry', '去签到'),)
+        return (label('overlay', '广告面板'), label('hidden_entry', '去签到'))
+    context, session, spec = setup(nodes)
+    marker = target('overlay', text_locator('overlay', '广告面板'))
+    spec = replace(spec, navigation=replace(spec.navigation, task_intercepts=(
+        PopupDismissSpec(marker=marker, close_target=target('missing', text_locator('missing', '关闭'))),)),
+        check_in=replace(spec.check_in, passive_success_targets=(),
+                         not_done_targets=(target('pending', text_locator('pending', '去签到')),),
+                         stages=(CheckInStageSpec('open', (target('entry', text_locator('entry', '去签到')),),
+                                                 commit_action=False),)))
+    navigations = []
+    def recover(current):
+        navigations.append(True)
+        if scene == 'failed':
+            return False
+        return current.actions.press(SystemKey.BACK)
+    found = CheckInTask(spec, recover)._find_check_in_row(context, spec.check_in)
+    assert found == (scene in {'ready', 'recovered'})
+    assert len(navigations) == (0 if scene == 'ready' else 1)
+    assert session.swipe_gestures == []
+    assert session.taps == 0
