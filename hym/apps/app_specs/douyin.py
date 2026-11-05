@@ -120,16 +120,33 @@ def _regular_signin_claim():
     )
 
 
-def _restore_task_list_top(context):
-    """需从顶部定位的任务共用恢复入口，不穿透常规签到弹窗。"""
+@navigation_operation
+def _restore_task_list_top(context, spec=None):
+    """复用回顶观察处理迟到干扰，不穿透签到面板或点击被遮住的入口。"""
     top, panel = _return_to_top(), _regular_signin_panel()
-    observation = context.actions.observe_for((top, panel), include_screenshot=True)
-    if (observation is None or observation.activity.package_name != context.app.package_name
-            or context.actions.resolve_in(panel, observation).found):
+    popups = spec.navigation.task_intercepts if spec is not None else ()
+    preserve = (panel, *(spec.navigation.task_preserve if spec is not None else ()))
+    goals = (top, *preserve, *(goal for popup in popups
+                             for goal in (popup.marker, popup.close_target) if goal is not None))
+    for _ in range(3):
+        observation = context.actions.observe_for(goals, include_screenshot=True)
+        if (observation is None or observation.activity.package_name != context.app.package_name
+                or NavigationController.find_preserved_layer(context, preserve, observation) is not None):
+            return
+        if spec is not None:
+            navigation = NavigationController(spec)
+            closed = navigation.dismiss_popup_in(context, popups, observation)
+            if closed:
+                navigation.emit_popup_dismissed(context, closed)
+                context.timing.operation_delay()
+                continue
+            if any(popup.marker is not None and context.actions.resolve_in(popup.marker, observation).found
+                   for popup in popups):
+                return
+        resolved = context.actions.resolve_in(top, observation)
+        if resolved.target is not None and context.actions.tap_resolved(resolved.target):
+            context.wait_for_page(.5)
         return
-    resolved = context.actions.resolve_in(top, observation)
-    if resolved.target is not None and context.actions.tap_resolved(resolved.target):
-        context.wait_for_page(.5)
 
 
 def _expanded_group_coupon_popup():
@@ -962,7 +979,7 @@ class DouyinRegularCheckInTask:
         if status is not DailyActionStatus.NOT_STARTED:
             # 已提交只读核对回执，不能因下一轮启动就再次点击领取。
             return self._confirm(context)
-        _restore_task_list_top(context)
+        _restore_task_list_top(context, self.spec)
         panel, claim = _regular_signin_panel(), _regular_signin_claim()
         row = target(
             "抖音常规签到任务行",
@@ -1133,7 +1150,7 @@ class DouyinBalancePageNavigator:
     def __call__(self, context: AppContext) -> bool:
         if not self.task_page(context):
             return False
-        _restore_task_list_top(context)
+        _restore_task_list_top(context, getattr(self.task_page, "spec", None))
         return True
 
 
@@ -1146,7 +1163,7 @@ class DouyinPendingWatchRewardTask:
     def run(self, context: AppContext) -> StepOutcome:
         if not self.go_task_page(context):
             return StepOutcome.failure("领取看视频奖励时无法进入任务页")
-        _restore_task_list_top(context)
+        _restore_task_list_top(context, getattr(self.go_task_page, "spec", None))
         claim = target(
             "抖音新人看视频待领奖励",
             text_locator(

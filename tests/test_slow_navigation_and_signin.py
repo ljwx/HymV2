@@ -4185,6 +4185,61 @@ def test_douyin_balance_returns_to_account_card_before_reading_scrolled_task_num
     assert [v['amount_minor'] for v in records[0].data['balances']] == [83, 1423]
 
 
+def test_douyin_balance_clears_a_coupon_that_arrives_after_task_navigation():
+    from hym.apps.app_specs.douyin import DouyinTaskPageNavigator
+    context, session, spec = setup(lambda s: (() if not s.taps else (
+        replace(label('header', '现金收益'), bounds=Rect(.48, .13, .65, .145)),
+        replace(label('coin', '99'), bounds=Rect(.12, .16, .30, .20)),
+        replace(label('cash', '19.42'), bounds=Rect(.48, .16, .70, .20)),
+    )), spec_factory=douyin_spec)
+    observe = session.observe
+    def visual(request):
+        result = observe(request)
+        return replace(result, observation=replace(result.observation,
+            screenshot=ImageFrame(1, 1, b'\0\0\0'),
+            ocr_texts=() if session.taps else (
+                OcrText('团购超值券', Rect(.54, .264, .76, .287), 1., 'test'),
+                OcrText('X', Rect(.475, .821, .528, .843), .3, 'test'),
+            )))
+    session.observe = visual
+    task_page = DouyinTaskPageNavigator(spec, SimpleNamespace(go_task_page=lambda _: True))
+
+    result = BalanceTask(spec, DouyinBalancePageNavigator(task_page)).run(context)
+
+    assert result.status is WorkflowStatus.SUCCESS
+    assert session.taps == 1 and session.backs == 0
+    assert .82 < context.recent_input_actions[0]['point']['y'] < .845
+    records = [e for e in context.events.events if e.event_type == 'reward.balance.recorded']
+    assert [v['amount_minor'] for v in records[0].data['balances']] == [99, 1942]
+    assert any(e.event_type == 'navigation.popup.dismissed' for e in context.events.events)
+
+
+@pytest.mark.parametrize('scene', ['signin', 'no_close', 'foreign', 'persistent', 'clear'])
+def test_douyin_top_restore_preserves_signin_and_bounds_late_popup_recovery(scene):
+    from hym.apps.app_specs.douyin import _restore_task_list_top
+    context, session, spec = setup(lambda _: (), spec_factory=douyin_spec)
+    observe = session.observe
+    def visual(request):
+        result = observe(request)
+        texts = [OcrText('返回顶部', Rect(.80, .04, .95, .08), 1., 'test')]
+        if scene == 'signin':
+            texts.append(OcrText('连续签到赚大钱', Rect(.20, .31, .75, .36), 1., 'test'))
+        elif scene != 'clear':
+            texts.append(OcrText('团购超值券', Rect(.54, .264, .76, .287), 1., 'test'))
+            if scene != 'no_close':
+                texts.append(OcrText('X', Rect(.475, .821, .528, .843), .3, 'test'))
+        return replace(result, observation=replace(result.observation, ocr_texts=tuple(texts),
+            activity=ActivityInfo('other.app') if scene == 'foreign' else session.activity))
+    session.observe = visual
+
+    _restore_task_list_top(context, spec)
+
+    assert session.taps == (3 if scene == 'persistent' else 1 if scene == 'clear' else 0)
+    assert session.observations == (3 if scene == 'persistent' else 1)
+    assert session.backs == 0
+    assert context.daily_action_status('check_in') is DailyActionStatus.NOT_STARTED
+
+
 def test_douyin_fresh_claim_button_corrects_yesterday_cached_tomorrow_label_without_replaying_submission():
     def nodes(s):
         if s.phase == 0:
