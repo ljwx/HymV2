@@ -890,6 +890,15 @@ class BaiduLiteNavigationController(NavigationController):
 
     video_popups: tuple[PopupDismissSpec, ...] = ()
 
+    @classmethod
+    def find_popup_close_in(cls, context: AppContext, popups, observation):
+        close = NavigationController.find_popup_close_in(context, popups, observation)
+        if close is not None:
+            return close
+        # 选集层也可能在任务入口点击后才出现；在公共等待链的当前帧处理，
+        # 避免只有 go_home 开头检查一次，随后不断按被面板吞掉的返回键。
+        return cls._episode_picker_close_in(context, observation)
+
     @navigation_operation
     def go_task_page(self, context: AppContext) -> bool:
         restore_rewards_header(context, self.spec, scrolled_only=True)
@@ -906,7 +915,9 @@ class BaiduLiteNavigationController(NavigationController):
                              package_name=self.spec.identity.package_name),
         )
         current = context.actions.observe(include_ui_tree=False, include_screenshot=False)
-        if self._dismiss_episode_picker(context, current):
+        closed = self._dismiss_episode_picker(context, current)
+        if closed:
+            self.emit_popup_dismissed(context, closed)
             current = context.actions.observe(include_ui_tree=False, include_screenshot=False)
         blockers = (self.spec.navigation.task_marker, *self.spec.navigation.task_preserve,
                     *(p.marker for p in self.spec.navigation.home_intercepts if p.marker is not None),
@@ -1013,15 +1024,26 @@ class BaiduLiteNavigationController(NavigationController):
         self._dismiss_video_popup(context)
         return wait_video()
 
-    def _dismiss_episode_picker(self, context: AppContext, current) -> bool:
+    def _dismiss_episode_picker(self, context: AppContext, current) -> str | None:
         if (current is None or current.activity.package_name != self.spec.identity.package_name
                 or not current.activity.activity_name.endswith("CollectionFlowActivity")):
-            return False
+            return None
         # 选集面板会吞掉 BACK；先确认实际画面中的两个页签，再关闭面板。
         # 不采用播放器树里可能残留的隐藏节点，也不点击底部“选集”打开它。
-        visual = context.actions.with_screenshot(current)
+        visual = current if current.screenshot is not None else context.actions.with_screenshot(current)
         if visual is None or visual.activity != current.activity:
-            return False
+            return None
+        close = self._episode_picker_close_in(context, visual)
+        if close is None or not context.actions.tap_resolved(close):
+            return None
+        context.timing.operation_delay()
+        return close.target_id
+
+    @staticmethod
+    def _episode_picker_close_in(context: AppContext, visual):
+        if (visual.activity.package_name != 'com.baidu.searchbox.lite'
+                or not visual.activity.activity_name.endswith('CollectionFlowActivity')):
+            return None
         tabs = tuple(target(
             f"百度极速版选集面板{word}",
             ocr_locator(f"选集面板{word}OCR", word, mode="exact", region=region, confidence=.65),
@@ -1030,15 +1052,11 @@ class BaiduLiteNavigationController(NavigationController):
             ("选集", Rect(.15, .40, .30, .46)),
         ))
         if not all(context.actions.resolve_in(tab, visual).found for tab in tabs):
-            return False
+            return None
         close = target("百度极速版关闭选集面板",
                        coordinate_locator("选集面板右上关闭坐标", Point(.95, .32)))
         resolved = context.actions.resolve_in(close, visual)
-        if resolved.target is None or not context.actions.tap_resolved(resolved.target):
-            return False
-        self.emit_popup_dismissed(context, close.target_id)
-        context.timing.operation_delay()
-        return True
+        return resolved.target
 
     def _dismiss_video_popup(self, context: AppContext) -> None:
         if not self.video_popups:

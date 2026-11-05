@@ -4171,6 +4171,40 @@ def test_lite_closes_episode_picker_before_back_to_task_source(close_to_home):
     assert tap.call_args.args[0] == Point(.95, .32)
 
 
+def test_lite_closes_episode_picker_that_appears_after_task_entry_click():
+    def nodes(current):
+        if current.phase >= 2:
+            return (label('task', '金币收益'),)
+        return ()
+    context, session, spec = setup(nodes, spec_factory=baidu_lite_spec)
+    context.actions.locator = HybridLocator(context.random,
+        ocr_engine=SimpleNamespace(recognize=lambda *args: ()))
+    original = session.observe
+    def observe(request):
+        session.activity = ActivityInfo(spec.identity.package_name,
+            'CollectionFlowActivity' if session.phase == 1 else 'MainActivity')
+        result = original(request)
+        texts = ((OcrText('简介', Rect(.04, .42, .12, .44), 1, 'vision'),
+                  OcrText('选集', Rect(.17, .42, .26, .44), 1, 'vision'))
+                 if session.phase == 1 else
+                 (OcrText('百度', Rect(.06, .95, .16, .99), 1, 'vision'),))
+        return replace(result, observation=replace(result.observation,
+            ocr_texts=texts if request.include_screenshot else ()))
+    session.observe = observe
+    navigator = BaiduLiteNavigationController(spec)
+    def swallowed_back(key):
+        session.backs += 1
+        return ActionResult.success('press')
+    with patch.object(session, 'press', side_effect=swallowed_back), patch.object(
+        navigator.__class__, 'hard_restart_app', side_effect=AssertionError('可关闭面板不应重启'),
+    ):
+        assert navigator.go_task_page(context)
+    assert session.taps == 2
+    assert session.backs == 0
+    assert sum(e.event_type == 'navigation.popup.dismissed' and '关闭选集面板' in e.message
+               for e in context.events.events) == 1
+
+
 @pytest.mark.parametrize('scene', ['player_footer', 'missing_intro', 'foreign', 'activity_changed'])
 def test_lite_episode_picker_close_requires_owned_activity_and_both_visible_tabs(scene):
     context, session, spec = setup(lambda _: (), spec_factory=baidu_lite_spec)
