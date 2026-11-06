@@ -1,5 +1,6 @@
 """Real header pixels: an obscured earning label must not require a blind tap."""
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -65,3 +66,19 @@ def test_top_entry_accepts_only_clear_visible_half_label(text, bounds, confidenc
         assert result.target.strategy_id == '顶部赚钱入口半遮挡OCR'
         assert .74 <= result.target.point.x <= .795
         assert .06 <= result.target.point.y <= .09
+
+
+def test_half_label_crop_excludes_the_occluded_second_character():
+    # 11 月 6 日实图：旧区域把遮挡边缘拼成“赚主”，仅留第一个字可读“赚”。
+    def recognize(frame, region):
+        if region == Rect(.735, .06, .78, .09):
+            return (OcrText('赚', Rect(.740, .065, .778, .082), 1., 'vision'),)
+        return (OcrText('赚主', Rect(.740, .065, .792, .082), .3, 'vision'),)
+    spec = douyin_spec()
+    observation = Observation('bkl', ActivityInfo(spec.identity.package_name, 'SplashActivity'),
+                              screenshot=ImageFrame(1, 1, b'123'))
+    result = HybridLocator(DeterministicRandom(), ocr_engine=SimpleNamespace(recognize=recognize)).resolve(
+        spec.navigation.task_entry, observation,
+    )
+    assert result.found
+    assert result.target.strategy_id == '顶部赚钱入口半遮挡OCR'

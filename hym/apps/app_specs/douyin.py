@@ -220,7 +220,7 @@ def douyin_spec() -> AppSpec:
         # 红包动画可完全盖住“钱”；仅接受原顶部入口中清晰可见的“赚”，
         # 不随红包颜色或计数追加模板，也不把正文里的赚钱文案当作入口。
         ocr_locator("顶部赚钱入口半遮挡OCR", "赚", mode="exact",
-                    region=Rect(.74, .06, .795, .09), confidence=.95, priority=24),
+                    region=Rect(.735, .06, .78, .09), confidence=.95, priority=24),
         image_locator("任务标签图片", "douyin/main_task_tab.png"),
         # 同一设备的底栏会切成中间“+”拍摄按钮，不能在未识别入口时盲点中间。
         required=True,
