@@ -3022,6 +3022,27 @@ def test_audio_returns_to_baidu_before_using_shared_wallet_entry(scene):
     restart.assert_not_called()
 
 
+def test_audio_ignores_hidden_home_nodes_when_the_current_frame_is_a_player():
+    context, session, spec = setup(lambda _: (
+        replace(label('home', '百度'), bounds=Rect(.03, .95, .15, .99)),
+    ), spec_factory=baidu_audio_spec)
+    original = session.observe
+    def observe(request):
+        result = original(request)
+        texts = (OcrText('百度', Rect(.03, .95, .15, .99), 1., 'vision'),) if session.backs else (
+            OcrText('找剧', Rect(.16, .075, .28, .104), 1., 'vision'),
+        )
+        return replace(result, observation=replace(result.observation,
+            screenshot=ImageFrame(1, 1, b'123'), ocr_texts=texts))
+    session.observe = observe
+    navigator = BaiduAudioTaskPageNavigator(TaskPagePopupNavigator(NavigationController(spec), ()))
+    with patch.object(NavigationController, 'hard_restart_app') as restart:
+        navigator._restore_player_source(context)
+    assert session.backs == 1
+    assert session.taps == 0
+    restart.assert_not_called()
+
+
 def test_audio_restores_cash_source_after_returning_from_the_player():
     def nodes(s):
         if not s.backs:

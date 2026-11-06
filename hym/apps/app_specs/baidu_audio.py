@@ -182,7 +182,7 @@ class BaiduAudioTaskPageNavigator:
                              "已确认广告页面，关闭或返回后继续恢复任务页", status="recovering")
                 context.timing.operation_delay()
             return
-        if context.actions.resolve_in(spec.navigation.home_marker, observation).found:
+        if self._source_footer_found(context, spec, observation):
             self._restore_cash_source(context, observation, protected[1:])
             return
         if any(context.actions.resolve_in(t, observation).found for t in protected[1:]):
@@ -195,7 +195,8 @@ class BaiduAudioTaskPageNavigator:
         source_markers = (spec.navigation.home_marker, spec.navigation.task_marker)
         source_observation = context.actions.wait_until(
             source_markers,
-            lambda current: current if any(context.actions.resolve_in(t, current).found for t in source_markers) else None,
+            lambda current: current if (self._source_footer_found(context, spec, current)
+                or context.actions.resolve_in(spec.navigation.task_marker, current).found) else None,
             timeout=2.0,
         )
         if source_observation is not None:
@@ -209,7 +210,7 @@ class BaiduAudioTaskPageNavigator:
         def still_source(current):
             return (current is not None and current.activity.package_name == spec.identity.package_name
                     and spec.video is not None
-                    and context.actions.resolve_in(spec.navigation.home_marker, current).found
+                    and self._source_footer_found(context, spec, current)
                     and context.actions.resolve_in(spec.video.feed_marker, current).found
                     and context.actions.resolve_in(_SHORT_DRAMA_TASK_TAB, current).found
                     and not any(context.actions.resolve_in(t, current).found for t in protected))
@@ -234,6 +235,16 @@ class BaiduAudioTaskPageNavigator:
                      "已点击百度底栏，但尚未识别到领现金入口，不记为恢复成功", status="unconfirmed")
         if still_source(observation):
             self._restart_player_once(context, "已确认短剧来源页底栏两次点击后仍未切换")
+
+    @staticmethod
+    def _source_footer_found(context, spec, observation) -> bool:
+        marker = spec.navigation.home_marker
+        if observation.screenshot is not None:
+            # 当前画面可用时，只认真实可见底栏；播放器的树可能残留隐藏首页节点。
+            # 使用本帧 OCR，不新增设备观察，也不点击底部不存在的入口。
+            marker = replace(marker, locators=tuple(locator for locator in marker.locators
+                if locator.kind is LocatorKind.OCR_TEXT))
+        return context.actions.resolve_in(marker, observation).found
 
     def _restart_player_once(self, context, reason) -> None:
         progress = context.step_progress("baidu_audio.player_restore")
@@ -387,7 +398,7 @@ def baidu_audio_spec() -> AppSpec:
         "百度畅听版主页面底栏",
         text_locator("畅听百度底栏文本", "百度", region=Rect(0.0, 0.90, 0.20, 1.0)),
         text_locator("畅听我的底栏文本", "我的", region=Rect(0.78, 0.90, 1.0, 1.0), priority=21),
-        ocr_locator("畅听主页面底栏OCR", r"百度|短剧|领现金|我的", mode="regex",
+        ocr_locator("畅听主页面底栏OCR", r"^(?:百度|短剧|领现金|我的)$", mode="regex",
                     region=Rect(0.0, 0.90, 1.0, 1.0), confidence=0.4),
         required=True,
     )
