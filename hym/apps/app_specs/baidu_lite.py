@@ -910,9 +910,35 @@ class BaiduLiteNavigationController(NavigationController):
         close = NavigationController.find_popup_close_in(context, popups, observation)
         if close is not None:
             return close
+        close = cls._embedded_player_back_in(context, popups, observation)
+        if close is not None:
+            return close
         # 选集层也可能在任务入口点击后才出现；在公共等待链的当前帧处理，
         # 避免只有 go_home 开头检查一次，随后不断按被面板吞掉的返回键。
         return cls._episode_picker_close_in(context, observation)
+
+    @staticmethod
+    def _embedded_player_back_in(context: AppContext, popups, observation):
+        # 新版也在 MainActivity 播放短剧。仅在去任务页的规则中，复用当前
+        # 画面确认箭头和两个播放器按钮；不把主页面身份本身当作播放器。
+        if (observation.activity.package_name != 'com.baidu.searchbox.lite'
+                or not observation.activity.activity_name.endswith('MainActivity')):
+            return None
+        source = next((popup.close_target for popup in popups
+                       if popup.close_target.target_id == '百度极速版返回短剧来源页'), None)
+        if source is None:
+            return None
+        arrow = context.actions.resolve_in(source, observation)
+        if not arrow.found:
+            return None
+        tabs = tuple(target(
+            f"百度极速版内嵌播放器{word}",
+            ocr_locator(f"内嵌播放器{word}OCR", word, mode="exact", region=region, confidence=.65),
+        ) for word, region in (
+            ("选集", Rect(.15, .95, .50, .995)),
+            ("下一集", Rect(.52, .95, .93, .995)),
+        ))
+        return arrow.target if all(context.actions.resolve_in(tab, observation).found for tab in tabs) else None
 
     @navigation_operation
     def go_task_page(self, context: AppContext) -> bool:
