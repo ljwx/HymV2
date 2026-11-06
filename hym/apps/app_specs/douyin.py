@@ -812,6 +812,14 @@ def douyin_spec() -> AppSpec:
                             region=Rect(.48, .17, .69, .215),
                             confidence=.65, priority=80,
                         ),
+                        ocr_locator(
+                            "下移现金数字窄边备用OCR",
+                            r"^\d+\.\d{2}$", mode="regex",
+                            # 6.16 原图：旧裁剪为 .5，缩小空白边后为 1.0。
+                            # 最后才尝试，不放宽金额格式或置信度，也不再读取设备。
+                            region=Rect(.47, .17, .68, .212),
+                            confidence=.65, priority=81,
+                        ),
                     ),
                     scale=2,
                     unit="元",

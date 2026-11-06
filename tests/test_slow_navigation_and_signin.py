@@ -4165,6 +4165,30 @@ def test_douyin_lower_account_amount_keeps_decimal_and_confidence_requirements(t
     assert session.observations == session.taps == session.backs == 0
 
 
+@pytest.mark.parametrize('text,confidence,bounds,found', [
+    ('6.16', 1., Rect(.498, .178, .669, .211), True),
+    ('6.16', .5, Rect(.498, .178, .669, .211), False),
+    ('616', 1., Rect(.498, .178, .669, .211), False),
+    ('6.1', 1., Rect(.498, .178, .669, .211), False),
+    ('6.16', 1., Rect(.498, .60, .669, .64), False),
+])
+def test_douyin_cash_narrow_fallback_rejects_weak_partial_and_task_amounts(text, confidence, bounds, found):
+    context, session, spec = setup(lambda _: (), spec_factory=douyin_spec)
+    def recognize(frame, region):
+        if region == Rect(.47, .17, .68, .212):
+            return (OcrText(text, bounds, confidence, 'vision'),)
+        return (OcrText('6.16', Rect(.498, .178, .669, .211), .3, 'vision'),)
+    context.actions.locator = HybridLocator(context.random, ocr_engine=SimpleNamespace(recognize=recognize))
+    observation = Observation(context.device_id, session.activity, screenshot=ImageFrame(1, 1, b'\0\0\0'))
+    cash = next(asset.target for asset in spec.balance.assets if asset.asset_key == 'cash')
+    result = context.actions.resolve_in(cash, observation)
+    assert result.found is found
+    if found:
+        assert result.target.evidence == '6.16'
+        assert result.target.strategy_id == '下移现金数字窄边备用OCR'
+    assert session.observations == session.taps == session.backs == 0
+
+
 @pytest.mark.parametrize('close_to_home', [False, True])
 def test_lite_closes_episode_picker_before_back_to_task_source(close_to_home):
     home_phase = 1 if close_to_home else 2
