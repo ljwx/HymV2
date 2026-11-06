@@ -4740,6 +4740,49 @@ def test_two_minute_signin_honors_explicit_watch_timeout_without_confirming():
     assert context.action_records.read('check_in')['submission_attempts'] == 0
 
 
+@pytest.mark.parametrize('failed_reads,timeout,expected_reads,completed,swipes', [
+    ({1}, 60, 2, True, 0),
+    ({2}, 60, 3, True, 1),
+    ({1, 2}, 60, 2, False, 0),
+    ({1, 3}, 60, 3, False, 1),
+    ({1}, 3, 1, False, 0),
+    ({1}, 4, 1, False, 0),
+])
+def test_kuaishou_signin_rechecks_one_failed_read_without_input_or_extending_deadline(
+        failed_reads, timeout, expected_reads, completed, swipes):
+    context, session, spec = setup(lambda _: (), check_in_video_timeout_seconds=timeout)
+    original = session.observe
+    started = session.clock.now()
+    reads = 0
+    failed_read_inputs = None
+    feed = replace(label('feed'), resource_id='com.kuaishou.nebula:id/follow_avatar_view')
+
+    def observe(request):
+        nonlocal reads, failed_read_inputs
+        reads += 1
+        current_inputs = (session.taps, session.backs, len(session.swipe_gestures))
+        if reads - 1 in failed_reads:
+            assert current_inputs == failed_read_inputs
+        if reads in failed_reads:
+            failed_read_inputs = current_inputs
+            session.clock.sleep(min(3, request.timeout_seconds))
+            return ObservationResult(ActionStatus.TIMEOUT, message='activity read timeout')
+        timer = '00:00' if reads == expected_reads and completed else '00:10'
+        session.nodes = lambda _: (feed, replace(label('timer', timer), bounds=Rect(.80, .48, .96, .53)))
+        return original(request)
+
+    session.observe = observe
+    assert KuaishouCheckInTask(spec, lambda _: True)._watch_signin_video(
+        context, spec.check_in,
+    ) is completed
+    assert reads == expected_reads
+    assert (session.clock.now() - started).total_seconds() <= timeout
+    assert len(session.swipe_gestures) == swipes
+    assert session.taps == session.backs == 0
+    assert context.daily_value('check_in') is None
+    assert context.action_records.read('check_in')['submission_attempts'] == 0
+
+
 @pytest.mark.parametrize('caption', ['看视频1分钟领取今天奖励', '看视频2分钟领取今天奖励',
                                      '看视频20分钟领取今天奖励', '连续签到14天得11.4元', '去看视频'])
 def test_kuaishou_task_row_signin_requires_the_explicit_today_prerequisite(caption):

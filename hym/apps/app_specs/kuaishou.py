@@ -1000,12 +1000,24 @@ class KuaishouCheckInTask(CheckInTask):
         )
         targets = (*spec.not_done_targets, *spec.success_targets, countdown, finished, video.feed_marker,
                    *self.app_spec.ad.start_markers)
+        read_retries_remaining = 1
         while context.timing.clock.now() < deadline:
             context.enforce_runtime_limit()
             context.reach_safe_point("check_in_video")
             observation = context.actions.observe_for(targets, include_screenshot=False)
             if observation is None:
-                return False
+                # 无线/慢设备的一次只读超时不能证明观看中断。只补读一次，
+                # 仍用原截止时间；未取得新页面前不点击、不滑动，也不认定完成。
+                if not read_retries_remaining or context.timing.clock.now() >= deadline:
+                    return False
+                read_retries_remaining -= 1
+                context.emit(
+                    "reward.check_in.video.read_retry", "签到观看补读页面",
+                    "签到观看页面读取失败，在原时限内补读一次",
+                    workflow_id="daily", step_id="每日签到", status="recovering",
+                )
+                context.timing.clock.sleep(min(1.0, (deadline - context.timing.clock.now()).total_seconds()))
+                continue
             state = self._match_state(context, spec, (), observation, committed=True)
             if state is not None:
                 return True
