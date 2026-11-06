@@ -133,6 +133,28 @@ def test_hema_content_boost_closes_only_the_front_promotion(scene):
     assert session.taps == session.backs == session.observations == 0
 
 
+@pytest.mark.parametrize('scene', ['ad', 'foreign', 'wrong_activity', 'one_prompt', 'body_prompts', 'weak_prompts', 'signin'])
+def test_hema_shake_ad_requires_owned_sdk_and_both_exact_prompts(scene):
+    context, session, spec = setup(lambda _: (), spec_factory=hema_theater_spec)
+    observation = Observation(context.device_id, ActivityInfo(
+        'foreign.app' if scene == 'foreign' else spec.identity.package_name,
+        'MainActivity' if scene == 'wrong_activity' else 'com.maplehaze.adsdk.video.MHRewardVideoNewActivity'),
+        ocr_texts=tuple(
+            OcrText(word, Rect(.32, .40, .68, .43) if scene == 'body_prompts' else bounds,
+                    .5 if scene == 'weak_prompts' else 1., 'vision')
+            for word, bounds in (
+                ('今日签到' if scene == 'signin' else '摇动手机', Rect(.42, .684, .58, .702)),
+                ('跳转详情页或第三方应用', Rect(.32, .715, .68, .731)),
+            ) if scene != 'one_prompt' or word == '摇动手机'))
+    for popups in (spec.navigation.home_intercepts, spec.navigation.task_intercepts):
+        close = HemaNavigationController.find_popup_close_in(context, popups, observation)
+        assert (close is not None) == (scene == 'ad')
+        if close:
+            assert close.target_id == '河马关闭摇动跳转广告'
+            assert close.point == Point(.925, .095)
+    assert session.observations == session.taps == session.backs == 0
+
+
 def label(name, text=None, description=None, class_name=None):
     return UiNode(name, None, text=text, description=description, class_name=class_name,
                   bounds=Rect(0.2, 0.3, 0.8, 0.7), visible=True)

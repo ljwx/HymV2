@@ -212,6 +212,29 @@ class HemaCheckInPageNavigator:
 class HemaNavigationController(NavigationController):
     """全屏剧集的页面返回与底栏首页分开处理。"""
 
+    @classmethod
+    def find_popup_close_in(cls, context: AppContext, popups, observation):
+        close = NavigationController.find_popup_close_in(context, popups, observation)
+        if close is not None:
+            return close
+        if (not popups or observation.activity.package_name != 'com.dz.hmjc'
+                or not observation.activity.activity_name.endswith('MHRewardVideoNewActivity')):
+            return None
+        prompts = tuple(target(
+            f"河马广告{word}",
+            ocr_locator(f"摇动广告{word}OCR", word, mode="exact", region=region, confidence=.65),
+        ) for word, region in (
+            ("摇动手机", Rect(.30, .68, .70, .71)),
+            ("跳转详情页或第三方应用", Rect(.25, .70, .75, .74)),
+        ))
+        if not all(context.actions.resolve_in(prompt, observation).found for prompt in prompts):
+            return None
+        # 本次 SDK 关闭叉号未被 OCR 输出；仅在上述 Activity 和两条完整提示
+        # 同帧确认后用本广告页头关闭点，不点击“查看详情”或操作第三方应用。
+        close = target("河马关闭摇动跳转广告",
+                       coordinate_locator("摇动广告页头关闭", Point(.925, .095)))
+        return context.actions.resolve_in(close, observation).target
+
     @navigation_operation
     def go_home(self, context: AppContext, *, select_tab: bool = False) -> bool:
         left_player = self._leave_fullscreen_player(context)
