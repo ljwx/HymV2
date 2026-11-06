@@ -220,6 +220,27 @@ def setup(nodes, *, spec_factory=kuaishou_spec, **options):
     return context, session, spec
 
 
+def show_native_labels_on_screen(context, session):
+    """这些场景的标签确实可见，同时提供独立的截图/OCR 观察。"""
+    if not context.actions.needs_screenshot((baidu_lite_spec().navigation.home_marker,)):
+        context.actions.locator = HybridLocator(context.random,
+            ocr_engine=SimpleNamespace(recognize=lambda *args: ()))
+    original = session.observe
+
+    def observe(request):
+        result = original(request)
+        if not request.include_screenshot:
+            return result
+        current = result.observation
+        texts = tuple(OcrText(node.text, node.bounds, 1., 'vision')
+                      for node in current.ui_nodes if node.text and node.bounds)
+        return replace(result, observation=replace(current,
+            screenshot=current.screenshot or ImageFrame(1, 1, b'123'),
+            ocr_texts=(*current.ocr_texts, *texts)))
+
+    session.observe = observe
+
+
 @pytest.mark.parametrize('mode', ['ready', 'animation', 'missing', 'disjoint', 'foreign'])
 def test_balance_waits_only_for_incomplete_fields_and_records_one_complete_frame(mode):
     context, session, spec = setup(lambda _: (label('page', '账户'),), record_balance_each_run=True)
@@ -1092,6 +1113,7 @@ def test_baidu_video_tab_with_bottom_bar_can_enter_rewards_without_back_recovery
                 replace(label('entry', '任务'), bounds=Rect(.42, .94, .58, .99)))
     context, session, spec = setup(nodes, spec_factory=baidu_lite_spec)
     session.activity = ActivityInfo(spec.identity.package_name, 'VideoTabActivity')
+    show_native_labels_on_screen(context, session)
     assert BaiduLiteNavigationController(spec).go_task_page(context)
     assert session.taps == 1 and session.backs == 0
 
@@ -2150,7 +2172,7 @@ def test_fanqie_account_title_excludes_the_arrow_without_lowering_the_header_thr
     assert session.taps == session.backs == 0
 
 
-def test_baidu_lite_task_tab_precedes_legacy_coin_coordinate_and_body_text():
+def test_baidu_lite_task_tab_requires_visible_label_and_rejects_body_text():
     context, session, spec = setup(lambda _: (), spec_factory=baidu_lite_spec)
     observation = Observation(session.descriptor.device_id, session.activity,
                               ocr_texts=(OcrText('任务', Rect(.47, .98, .53, .995), 1, 'test'),))
@@ -2163,7 +2185,7 @@ def test_baidu_lite_task_tab_precedes_legacy_coin_coordinate_and_body_text():
     assert result.target.strategy_id == '任务底栏OCR'
     body = replace(observation, ocr_texts=(OcrText('任务', Rect(.47, .5, .53, .52), 1, 'test'),))
     result = context.actions.resolve_in(spec.navigation.task_entry, body)
-    assert result.target.strategy_id == '底栏中央金币入口坐标'
+    assert not result.found
 
 
 def test_lite_returns_from_fullscreen_collection_before_waiting_for_main_page():
@@ -2172,6 +2194,7 @@ def test_lite_returns_from_fullscreen_collection_before_waiting_for_main_page():
         (label('player', '全屏观看'), label('selector', '选集·更新至29集'))
     ), spec_factory=baidu_lite_spec)
     session.activity = ActivityInfo(spec.identity.package_name, 'CollectionFlowActivity')
+    show_native_labels_on_screen(context, session)
     original = session.press
     def press(key):
         result = original(key)
@@ -4251,6 +4274,7 @@ def test_lite_closes_episode_picker_before_back_to_task_source(close_to_home):
         return replace(result, observation=replace(result.observation, ocr_texts=texts))
 
     session.observe = observe
+    show_native_labels_on_screen(context, session)
     with patch.object(session, 'tap', wraps=session.tap) as tap:
         reached = BaiduLiteNavigationController(spec).go_home(context)
 
@@ -4276,7 +4300,8 @@ def test_lite_closes_episode_picker_that_appears_after_task_entry_click():
         texts = ((OcrText('简介', Rect(.04, .42, .12, .44), 1, 'vision'),
                   OcrText('选集', Rect(.17, .42, .26, .44), 1, 'vision'))
                  if session.phase == 1 else
-                 (OcrText('百度', Rect(.06, .95, .16, .99), 1, 'vision'),))
+                 (OcrText('百度', Rect(.06, .95, .16, .99), 1, 'vision'),
+                  OcrText('任务', Rect(.45, .97, .55, .99), 1, 'vision')))
         return replace(result, observation=replace(result.observation,
             ocr_texts=texts if request.include_screenshot else ()))
     session.observe = observe
@@ -5299,6 +5324,8 @@ def test_baidu_delayed_update_dialog_is_closed_before_navigating_to_tasks(spec_f
         return (label('task-title', '金币收益'),)
     context, session, spec = setup(nodes, spec_factory=spec_factory,
                                     page_ready_timeout_seconds=0)
+    if spec_factory is baidu_lite_spec:
+        show_native_labels_on_screen(context, session)
     session.activity = ActivityInfo(spec.identity.package_name, 'com.baidu.searchbox.update.UpdateDialogActivity')
     original_tap = session.tap
     def tap(point, duration):
@@ -5370,7 +5397,8 @@ def test_lite_navigation_exits_interfering_ad_and_declines_retention_before_acce
             return ((replace(label('leave', '残忍离开'), bounds=Rect(.266, .714, .424, .734)),)
                     if native_retention else ())
         if s.phase < 3:
-            return (replace(label('home', '百度'), bounds=Rect(.02, .94, .2, .99)),)
+            return (replace(label('home', '百度'), bounds=Rect(.02, .94, .2, .99)),
+                    replace(label('entry', '任务'), bounds=Rect(.45, .97, .55, .99)))
         return (label('task', '金币收益'),)
     context, session, spec = setup(nodes, spec_factory=baidu_lite_spec)
     session.activity = ActivityInfo(spec.identity.package_name,
@@ -5387,6 +5415,7 @@ def test_lite_navigation_exits_interfering_ad_and_declines_retention_before_acce
         return replace(result, observation=replace(result.observation,
             screenshot=ImageFrame(1, 1, b'123') if request.include_screenshot else None))
     session.observe = observe
+    show_native_labels_on_screen(context, session)
     points = []
     original_tap = session.tap
     def tap(point, duration):

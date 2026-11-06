@@ -157,8 +157,8 @@ def baidu_lite_spec() -> AppSpec:
     )
     bottom_bar = target(
         "百度极速版主页面底栏",
-        text_locator("百度底栏文本", "百度", region=Rect(0.0, 0.88, 0.24, 1.0)),
-        text_locator("我的底栏文本", "我的", region=Rect(0.76, 0.88, 1.0, 1.0), priority=21),
+        # 沉浸播放器也复用 MainActivity，并在树中保留可见标志错误的底栏。
+        # 所有来源验收和恢复重试都要求当前画面，不能只在 go_home 入口过滤树。
         ocr_locator(
             "百度底栏OCR",
             "百度",
@@ -166,6 +166,8 @@ def baidu_lite_spec() -> AppSpec:
             region=Rect(0.0, 0.88, 0.24, 1.0),
             confidence=0.45,
         ),
+        ocr_locator("我的底栏OCR", "我的", mode="exact",
+                    region=Rect(.76, .88, 1., 1.), confidence=.45, priority=81),
         required=True,
     )
     task_entry = target(
@@ -174,10 +176,8 @@ def baidu_lite_spec() -> AppSpec:
             "任务底栏OCR", "任务", mode="exact",
             region=Rect(0.40, 0.94, 0.60, 1.0), confidence=0.45,
         ),
-        # 沉浸播放器的原生树含隐藏底栏；视觉确认来源页后直接操作当前底栏，
-        # 避免再次等待树读取，期间底栏会自动隐藏。
-        # 新版底栏为“任务”，旧版金币入口仍保留最后兜底。
-        coordinate_locator("底栏中央金币入口坐标", Point(0.50, 0.98)),
+        # 来源底栏会在定位期间再次隐藏；入口本身也必须有当前可见证据。
+        # 底部中央坐标在播放器里会打开选集，不能作为无条件兜底。
         required=True,
     )
     task_marker = target(
