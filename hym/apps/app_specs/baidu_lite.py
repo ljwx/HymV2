@@ -178,6 +178,9 @@ def baidu_lite_spec() -> AppSpec:
         ),
         # 来源底栏会在定位期间再次隐藏；入口本身也必须有当前可见证据。
         # 底部中央坐标在播放器里会打开选集，不能作为无条件兜底。
+        # 已选中过任务页后文字会变成余额；只匹配金币图案，不包含可变数字。
+        image_locator("底栏金币图标", "baidu_lite/wallet_entry.png", priority=90,
+                      region=Rect(.42, .94, .58, .995), confidence=.96),
         required=True,
     )
     task_marker = target(

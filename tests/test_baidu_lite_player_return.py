@@ -74,6 +74,29 @@ def test_task_entry_does_not_tap_picker_coordinate_after_footer_disappears():
     assert session.observations == session.taps == session.backs == 0
 
 
+@pytest.mark.parametrize('scene', ['footer', 'body', 'missing'])
+def test_wallet_icon_entry_requires_its_actual_footer_image(scene):
+    cv2 = pytest.importorskip('cv2')
+    np = pytest.importorskip('numpy')
+    root = Path(__file__).resolve().parents[1]
+    context, session, spec = setup(lambda _: (), spec_factory=baidu_lite_spec)
+    pixels = cv2.imread(str(root / 'resource/baidu_lite/wallet_entry.png'))
+    frame = np.zeros((2340, 1080, 3), dtype=np.uint8)
+    if scene != 'missing':
+        x, y = (492, 1000) if scene == 'body' else (492, 2245)
+        frame[y:y + pixels.shape[0], x:x + pixels.shape[1]] = pixels
+    context.actions.locator = HybridLocator(context.random,
+        image_matcher=OpenCvTemplateMatcher(root / 'resource'))
+    observation = Observation(context.device_id, session.activity,
+        screenshot=ImageFrame(1080, 2340, frame.tobytes()))
+    entry = context.actions.resolve_in(spec.navigation.task_entry, observation)
+    assert entry.found == (scene == 'footer')
+    if entry.found:
+        assert entry.target.strategy_id == '底栏金币图标'
+        assert .95 < entry.target.point.y < .98
+    assert session.observations == session.taps == session.backs == 0
+
+
 def test_home_rechecks_visible_footer_after_back_instead_of_accepting_hidden_tabs():
     hidden_tab = UiNode('baidu', None, text='百度', bounds=Rect(.02, .96, .12, .99), visible=True)
     context, session, spec = setup(lambda _: (hidden_tab,), spec_factory=baidu_lite_spec)
