@@ -184,6 +184,9 @@ def baidu_lite_spec() -> AppSpec:
         # 首页未进入钱包时也可能显示红包样式，仍须匹配真实底栏图案。
         image_locator("底栏红包图标", "baidu_lite/wallet_red_packet.png", priority=91,
                       region=Rect(.42, .94, .58, .995), confidence=.96),
+        # 共享钱包打开后变为带余额的钱袋，只截取不含可变数字的上半图案。
+        image_locator("底栏钱袋图标", "baidu_lite/wallet_pouch.png", priority=92,
+                      region=Rect(.42, .94, .58, .995), confidence=.96),
         required=True,
     )
     task_marker = target(

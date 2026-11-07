@@ -78,6 +78,7 @@ def test_task_entry_does_not_tap_picker_coordinate_after_footer_disappears():
 @pytest.mark.parametrize('icon,strategy', [
     ('wallet_entry.png', '底栏金币图标'),
     ('wallet_red_packet.png', '底栏红包图标'),
+    ('wallet_pouch.png', '底栏钱袋图标'),
 ])
 def test_wallet_icon_entry_requires_its_actual_footer_image(scene, icon, strategy):
     cv2 = pytest.importorskip('cv2')
