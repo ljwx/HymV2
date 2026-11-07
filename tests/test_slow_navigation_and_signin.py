@@ -134,7 +134,8 @@ def test_hema_content_boost_closes_only_the_front_promotion(scene):
 
 
 @pytest.mark.parametrize('scene', ['ad', 'foreign', 'wrong_activity', 'one_prompt', 'body_prompts', 'weak_prompts', 'signin'])
-def test_hema_shake_ad_requires_owned_sdk_and_both_exact_prompts(scene):
+@pytest.mark.parametrize('layout', ['original', 'lowered'])
+def test_hema_shake_ad_requires_owned_sdk_and_both_exact_prompts(scene, layout):
     context, session, spec = setup(lambda _: (), spec_factory=hema_theater_spec)
     observation = Observation(context.device_id, ActivityInfo(
         'foreign.app' if scene == 'foreign' else spec.identity.package_name,
@@ -143,8 +144,10 @@ def test_hema_shake_ad_requires_owned_sdk_and_both_exact_prompts(scene):
             OcrText(word, Rect(.32, .40, .68, .43) if scene == 'body_prompts' else bounds,
                     .5 if scene == 'weak_prompts' else 1., 'vision')
             for word, bounds in (
-                ('今日签到' if scene == 'signin' else '摇动手机', Rect(.42, .684, .58, .702)),
-                ('跳转详情页或第三方应用', Rect(.32, .715, .68, .731)),
+                ('今日签到' if scene == 'signin' else '摇动手机',
+                 Rect(.42, .709, .58, .729) if layout == 'lowered' else Rect(.42, .684, .58, .702)),
+                ('跳转详情页或第三方应用',
+                 Rect(.32, .740, .68, .757) if layout == 'lowered' else Rect(.32, .715, .68, .731)),
             ) if scene != 'one_prompt' or word == '摇动手机'))
     for popups in (spec.navigation.home_intercepts, spec.navigation.task_intercepts):
         close = HemaNavigationController.find_popup_close_in(context, popups, observation)

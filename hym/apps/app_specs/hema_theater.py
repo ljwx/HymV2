@@ -223,9 +223,13 @@ class HemaNavigationController(NavigationController):
         prompts = tuple(target(
             f"河马广告{word}",
             ocr_locator(f"摇动广告{word}OCR", word, mode="exact", region=region, confidence=.65),
-        ) for word, region in (
-            ("摇动手机", Rect(.30, .68, .70, .71)),
-            ("跳转详情页或第三方应用", Rect(.25, .70, .75, .74)),
+            # SDK 提示区会整体下移；保留原窄裁剪，再逐句核实下移布局，
+            # 不扩大成整屏文字，也不能只凭其中一句关闭其他页面。
+            ocr_locator(f"摇动广告{word}下移OCR", word, mode="exact",
+                        region=lowered_region, confidence=.65, priority=81),
+        ) for word, region, lowered_region in (
+            ("摇动手机", Rect(.30, .68, .70, .71), Rect(.30, .705, .70, .735)),
+            ("跳转详情页或第三方应用", Rect(.25, .70, .75, .74), Rect(.25, .735, .75, .765)),
         ))
         if not all(context.actions.resolve_in(prompt, observation).found for prompt in prompts):
             return None
