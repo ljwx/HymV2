@@ -112,6 +112,18 @@
         "fanqie_novel": {
           "description": "连续多日观测收益很低，暂停主动浏览，保留签到及成熟奖励检查",
           "options": {"daily_content_time_budget_seconds": 0}
+        },
+        "baidu_lite": {
+          "description": "两日任务导航成本高，入口修复待整体验收，先保留签到及成熟奖励检查",
+          "options": {"daily_content_time_budget_seconds": 0}
+        },
+        "baidu_audio": {
+          "description": "优先免费签到及已达标红包，暂停收益不明确的主动浏览投入",
+          "options": {"daily_content_time_budget_seconds": 0}
+        },
+        "hema_theater": {
+          "description": "新机连续多轮无法恢复内容页，暂停主动浏览，保留签到及成熟宝箱",
+          "options": {"daily_content_time_budget_seconds": 0}
         }
       }
     },
