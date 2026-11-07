@@ -516,6 +516,20 @@ def hema_theater_spec() -> AppSpec:
                         region=Rect(.81, .25, .88, .29), confidence=.3),
         ),
     )
+    portrait_ad = PopupDismissSpec(
+        marker=target(
+            "河马竖屏SDK干扰广告",
+            activity_locator("竖屏SDK广告Activity", r"^com\.qq\.e\.ads\.PortraitADActivity$",
+                             package_name=package_name),
+        ),
+        close_target=target(
+            "河马关闭竖屏SDK干扰广告",
+            # 此 SDK 叉号未被 OCR 识别；只接受实际可见的底部关闭。
+            # Activity 和局部图片必须同时成立，不点击正文按钮或推广内容。
+            image_locator("竖屏广告底部可见关闭图片", "hema_theater/portrait_ad_footer_close.png",
+                          region=Rect(.86, .89, .96, .945), confidence=.96),
+        ),
+    )
     completed_ad = PopupDismissSpec(
         marker=target(
             "河马广告已经获得奖励页头",
@@ -669,8 +683,8 @@ def hema_theater_spec() -> AppSpec:
             launch_intercepts=(youth_mode, pending_reward, content_boost),
             # 播放器是正常内容页面，不能作为弹窗交给视频循环关闭。
             # 退出确认覆盖在广告上方；必须先关最上层，不能一直点背后的叉号。
-            home_intercepts=(exit_confirmation, completed_ad, ad_login, youth_mode, pending_reward, limited_offer, faster_reward, short_faster_reward, content_boost),
-            task_intercepts=(exit_confirmation, completed_ad, ad_login, short_faster_reward, content_boost),
+            home_intercepts=(exit_confirmation, completed_ad, ad_login, portrait_ad, youth_mode, pending_reward, limited_offer, faster_reward, short_faster_reward, content_boost),
+            task_intercepts=(exit_confirmation, completed_ad, ad_login, portrait_ad, short_faster_reward, content_boost),
             reselect_home_tab=False,
             select_home_tab_before_task=False,
             home_page=PageSpec(
