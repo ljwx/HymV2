@@ -1119,6 +1119,8 @@ class KuaishouChestRewardTask:
             return StepOutcome.skipped("当前版本没有宝箱规格")
         if not self.navigation.go_task_page(context):
             return StepOutcome.failure("领取快手宝箱时无法进入任务页")
+        # 前后两个领奖步骤共享本轮状态；未知结果不能被下一步骤当成新请求。
+        progress = context.step_progress("kuaishou.chest")
         choice = _chest_choice_marker()
         # 通用任务导航保留签到结果供签到核验；宝箱不能穿透这个保留层。
         popups = (_signin_receipt_popup(), *(
@@ -1161,7 +1163,8 @@ class KuaishouChestRewardTask:
         # 推广可能在导航验收后才出现；只有确认并关闭了干扰才允许补点一次。
         # 每次补点前先重新检查选择面板/冷却，不能重放已经领取的宝箱。
         result = wait_state(0)
-        submitted = False
+        submitted = bool(progress.get("entry_submitted") or progress.get("direct_submitted"))
+        retry_after_obstruction = False
         for _ in range(2):
             if result is not None and result[0] == "popup":
                 if not context.actions.tap_resolved(result[1]):
@@ -1172,11 +1175,16 @@ class KuaishouChestRewardTask:
                     return unconfirmed("关闭宝箱推广后未确认页面恢复，停止重复点击")
                 if result[0] == "task_ready":
                     result = None
+                    retry_after_obstruction = not progress.get("direct_submitted")
             if result is not None:
                 break
+            if submitted and not retry_after_obstruction:
+                return StepOutcome.unconfirmed("本轮宝箱点击已提交但未确认，不重复点击")
+            retry_after_obstruction = False
             if not context.actions.tap_target(chest.reward_target, timeout=2):
                 return StepOutcome.skipped("当前没有可领取的快手宝箱")
             submitted = True
+            progress["entry_submitted"] = True
             result = wait_state(8)
             if result is None:
                 return unconfirmed("点击宝箱后没有识别到选择面板或冷却回执")
@@ -1188,20 +1196,27 @@ class KuaishouChestRewardTask:
         if not choose_direct and not submitted:
             return StepOutcome.skipped("快手宝箱仍在冷却，当前没有新领取")
         if choose_direct:
+            if progress.get("direct_submitted"):
+                return StepOutcome.unconfirmed("本轮宝箱直接领取已提交，等待回执，不重复领取")
             direct = target(
                 "快手宝箱直接领取",
                 text_locator("宝箱直接领文本", "直接领", region=Rect(.08, .50, .49, .80)),
                 ocr_locator("宝箱直接领OCR", "直接领", mode="exact",
                             region=Rect(.08, .50, .49, .80), confidence=.4),
             )
-            if not context.actions.tap_target(direct, timeout=2):
+            resolved = context.actions.resolve(direct, timeout=2)
+            if not resolved.found:
                 return StepOutcome.failure("已识别宝箱选择面板，但没有找到直接领按钮")
+            progress["direct_submitted"] = True
+            if not context.actions.tap_resolved(resolved.target):
+                return StepOutcome.failure("宝箱直接领取点击未确认，不重复提交")
             def cooldown(observation):
                 nonlocal last_observation
                 last_observation = observation
                 return True if context.actions.resolve_in(chest.success_target, observation).found else None
             if not context.actions.wait_until((chest.success_target,), cooldown, timeout=8):
                 return unconfirmed("已直接领取宝箱，但冷却回执尚未确认")
+        context.clear_step_progress("kuaishou.chest")
         context.record_reward("kuaishou_chest", "快手宝箱直接奖励已确认",
                               workflow_id="daily", step_id="领取时段奖励",
                               evidence_target_id=chest.success_target.target_id)

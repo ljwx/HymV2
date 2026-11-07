@@ -3829,6 +3829,45 @@ def test_kuaishou_unresponsive_chest_keeps_judged_frame_without_retapping_or_rea
     context.diagnostics.capture.assert_called_once()
     assert not any(e.event_type == 'reward.claim.confirmed' for e in context.events.events)
 
+    # 流程的“浏览后时段奖励”复用同一任务；未确认时不能再次提交。
+    KuaishouChestRewardTask(spec, NavigationController(spec)).run(context)
+    assert session.taps == 1
+    context.diagnostics.capture.assert_called_once()
+
+
+def test_kuaishou_chest_late_receipt_confirms_without_replaying_then_allows_new_chest():
+    context, session, spec = setup(lambda _: TASK + (
+        replace(label('chest', '点击领925'), bounds=Rect(.8, .88, .98, .93)),
+    ))
+    task = KuaishouChestRewardTask(spec, NavigationController(spec))
+    assert task.run(context).status is WorkflowStatus.RETRYABLE_FAILURE
+    assert session.taps == 1
+    session.nodes = lambda _: TASK + (
+        replace(label('cooldown', '00:55领925'), bounds=Rect(.8, .88, .98, .93)),
+    )
+    assert task.run(context).status is WorkflowStatus.SUCCESS
+    assert session.taps == 1
+    assert task.run(context).status is WorkflowStatus.SKIPPED
+    assert sum(e.event_type == 'reward.claim.confirmed' for e in context.events.events) == 1
+    session.nodes = lambda _: TASK + (
+        replace(label('chest', '点击领925'), bounds=Rect(.8, .88, .98, .93)),
+    )
+    assert task.run(context).status is WorkflowStatus.RETRYABLE_FAILURE
+    assert session.taps == 2
+
+
+def test_kuaishou_chest_does_not_repeat_unconfirmed_direct_claim_on_stale_choice():
+    context, session, spec = setup(lambda _: TASK + (
+        label('choose', '请选择宝箱奖励'),
+        replace(label('direct', '直接领'), bounds=Rect(.15, .64, .4, .7)),
+    ))
+    task = KuaishouChestRewardTask(spec, NavigationController(spec))
+    assert task.run(context).status is WorkflowStatus.RETRYABLE_FAILURE
+    assert session.taps == 1
+    task.run(context)
+    assert session.taps == 1
+    assert not any(e.event_type == 'reward.claim.confirmed' for e in context.events.events)
+
 
 @pytest.mark.parametrize('stuck', [False, True])
 def test_kuaishou_chest_waits_for_retained_signin_receipt_to_disappear(stuck):
