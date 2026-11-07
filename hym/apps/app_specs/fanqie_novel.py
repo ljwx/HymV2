@@ -246,7 +246,10 @@ def fanqie_novel_spec() -> AppSpec:
             confidence=0.45,
             priority=20,
         ),
-        coordinate_locator("赚钱底栏坐标", Point(0.50, 0.96), priority=21),
+        # 金币角标会干扰整块底栏 OCR，并覆盖旧坐标；先点下方可见文字。
+        ocr_locator("赚钱底栏标签窄区OCR", "赚钱", mode="exact",
+                    region=Rect(.42, .963, .56, .989), confidence=.45, priority=21),
+        coordinate_locator("赚钱底栏坐标", Point(0.50, 0.96), priority=22),
         required=True,
     )
     task_marker = target(
