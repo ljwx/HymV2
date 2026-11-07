@@ -221,6 +221,10 @@ def douyin_spec() -> AppSpec:
         # 不随红包颜色或计数追加模板，也不把正文里的赚钱文案当作入口。
         ocr_locator("顶部赚钱入口半遮挡OCR", "赚", mode="exact",
                     region=Rect(.735, .06, .78, .09), confidence=.95, priority=24),
+        # 旧机字形可右移到 .783，原窄区域会截掉右笔画。原区域先试，
+        # 再在同一顶部按钮中读完整的“赚”，仍要求高置信度与精确文字。
+        ocr_locator("顶部赚钱入口右移半遮挡OCR", "赚", mode="exact",
+                    region=Rect(.745, .06, .80, .09), confidence=.95, priority=25),
         image_locator("任务标签图片", "douyin/main_task_tab.png"),
         # 同一设备的底栏会切成中间“+”拍摄按钮，不能在未识别入口时盲点中间。
         required=True,

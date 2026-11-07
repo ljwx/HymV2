@@ -82,3 +82,35 @@ def test_half_label_crop_excludes_the_occluded_second_character():
     )
     assert result.found
     assert result.target.strategy_id == '顶部赚钱入口半遮挡OCR'
+
+
+@pytest.mark.parametrize('text,confidence,found', [
+    ('赚', 1.0, True),
+    ('赚', .94, False),
+    ('赚主', 1.0, False),
+    ('25', 1.0, False),
+    ('拍摄', 1.0, False),
+])
+def test_shifted_half_label_needs_a_complete_glyph_and_strong_exact_text(text, confidence, found):
+    # 11 月 7 日旧机原图：字形右侧到 .7833，原 .78 裁剪读不出；
+    # 保留前一天的窄裁剪，再尝试略靠右的完整字形区域。
+    regions = []
+    def recognize(frame, region):
+        regions.append(region)
+        if region == Rect(.745, .06, .80, .09):
+            return (OcrText(text, Rect(.7472, .0611, .7833, .0778), confidence, 'vision'),)
+        return ()
+    spec = douyin_spec()
+    observation = Observation('bkl', ActivityInfo(spec.identity.package_name, 'SplashActivity'),
+                              screenshot=ImageFrame(1, 1, b'123'))
+
+    result = HybridLocator(DeterministicRandom(), ocr_engine=SimpleNamespace(recognize=recognize)).resolve(
+        spec.navigation.task_entry, observation,
+    )
+
+    assert result.found is found
+    if found:
+        assert result.target.strategy_id == '顶部赚钱入口右移半遮挡OCR'
+        assert .747 < result.target.point.x < .784
+        assert result.target.point.y < .08
+        assert regions.index(Rect(.735, .06, .78, .09)) < regions.index(Rect(.745, .06, .80, .09))
