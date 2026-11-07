@@ -237,6 +237,12 @@ def douyin_spec() -> AppSpec:
         text_locator("现金收益文本", "现金收益", contains=True, priority=21),
         query_locator("金币收益描述", options={"contains_desc": "金币收益"}),
         query_locator("现金收益描述", options={"contains_desc": "现金收益"}),
+        # 列表滚动后标题和签到可能离屏，应用树也可能为空；固定页头仍可见。
+        # 仅匹配页头完整标签，避开数字、累计收益和正文中的营销文案。
+        ocr_locator(
+            "滚动页头金币收益OCR", "金币收益", mode="exact",
+            region=Rect(.13, .075, .28, .10), confidence=.95,
+        ),
         regex_locator(
             "任务列表签到奖励描述",
             r"今日签到立即领\d+金币[，,]做任务最高领\d+金币",

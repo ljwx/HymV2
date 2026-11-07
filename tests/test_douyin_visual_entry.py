@@ -114,3 +114,29 @@ def test_shifted_half_label_needs_a_complete_glyph_and_strong_exact_text(text, c
         assert .747 < result.target.point.x < .784
         assert result.target.point.y < .08
         assert regions.index(Rect(.735, .06, .78, .09)) < regions.index(Rect(.745, .06, .80, .09))
+
+
+@pytest.mark.parametrize('text,bounds,confidence,found', [
+    ('金币收益', Rect(.139, .079, .276, .095), 1., True),
+    ('金币收益', Rect(.139, .079, .276, .095), .94, False),
+    ('金币收益', Rect(.139, .40, .276, .42), 1., False),
+    ('累计金币收益', Rect(.139, .079, .276, .095), 1., False),
+    ('金币收益加载失败', Rect(.139, .079, .276, .095), 1., False),
+    ('647', Rect(.139, .079, .276, .095), 1., False),
+])
+def test_scrolled_task_page_survives_missing_ui_tree_with_visible_sticky_header(
+    text, bounds, confidence, found,
+):
+    # 11 月 7 日第三轮：任务列表滚动后“限时任务”落在屏幕底部，
+    # UI 树为空，但固定页头仍清楚可见。正文文案和钱包累计收益不适用。
+    spec = douyin_spec()
+    observation = Observation(
+        'ana', ActivityInfo(spec.identity.package_name, 'SplashActivity'),
+        ocr_texts=(OcrText(text, bounds, confidence, 'macos_vision'),),
+    )
+
+    result = HybridLocator(DeterministicRandom()).resolve(spec.navigation.task_marker, observation)
+
+    assert result.found is found
+    if found:
+        assert result.target.strategy_id == '滚动页头金币收益OCR'
