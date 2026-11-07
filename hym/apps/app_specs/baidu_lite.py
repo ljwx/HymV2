@@ -181,6 +181,9 @@ def baidu_lite_spec() -> AppSpec:
         # 已选中过任务页后文字会变成余额；只匹配金币图案，不包含可变数字。
         image_locator("底栏金币图标", "baidu_lite/wallet_entry.png", priority=90,
                       region=Rect(.42, .94, .58, .995), confidence=.96),
+        # 首页未进入钱包时也可能显示红包样式，仍须匹配真实底栏图案。
+        image_locator("底栏红包图标", "baidu_lite/wallet_red_packet.png", priority=91,
+                      region=Rect(.42, .94, .58, .995), confidence=.96),
         required=True,
     )
     task_marker = target(

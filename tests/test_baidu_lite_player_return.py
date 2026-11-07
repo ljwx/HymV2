@@ -75,15 +75,19 @@ def test_task_entry_does_not_tap_picker_coordinate_after_footer_disappears():
 
 
 @pytest.mark.parametrize('scene', ['footer', 'body', 'missing'])
-def test_wallet_icon_entry_requires_its_actual_footer_image(scene):
+@pytest.mark.parametrize('icon,strategy', [
+    ('wallet_entry.png', '底栏金币图标'),
+    ('wallet_red_packet.png', '底栏红包图标'),
+])
+def test_wallet_icon_entry_requires_its_actual_footer_image(scene, icon, strategy):
     cv2 = pytest.importorskip('cv2')
     np = pytest.importorskip('numpy')
     root = Path(__file__).resolve().parents[1]
     context, session, spec = setup(lambda _: (), spec_factory=baidu_lite_spec)
-    pixels = cv2.imread(str(root / 'resource/baidu_lite/wallet_entry.png'))
+    pixels = cv2.imread(str(root / 'resource/baidu_lite' / icon))
     frame = np.zeros((2340, 1080, 3), dtype=np.uint8)
     if scene != 'missing':
-        x, y = (492, 1000) if scene == 'body' else (492, 2245)
+        x, y = (492, 1000) if scene == 'body' else (492, 2230)
         frame[y:y + pixels.shape[0], x:x + pixels.shape[1]] = pixels
     context.actions.locator = HybridLocator(context.random,
         image_matcher=OpenCvTemplateMatcher(root / 'resource'))
@@ -92,7 +96,7 @@ def test_wallet_icon_entry_requires_its_actual_footer_image(scene):
     entry = context.actions.resolve_in(spec.navigation.task_entry, observation)
     assert entry.found == (scene == 'footer')
     if entry.found:
-        assert entry.target.strategy_id == '底栏金币图标'
+        assert entry.target.strategy_id == strategy
         assert .95 < entry.target.point.y < .98
     assert session.observations == session.taps == session.backs == 0
 
