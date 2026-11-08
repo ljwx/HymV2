@@ -1971,6 +1971,49 @@ def test_douyin_regular_signin_search_is_bounded_and_rejects_other_rows_button(r
     assert context.action_records.read('regular_check_in')['submission_attempts'] == 0
 
 
+@pytest.mark.parametrize('new_visible_entry', [False, True])
+def test_douyin_absent_regular_signin_has_a_cross_run_search_cooldown(new_visible_entry):
+    context, session, spec = setup(lambda _: (label('wallet', '天天领金币'),), spec_factory=douyin_spec)
+    task = DouyinRegularCheckInTask(spec, lambda _: True)
+    assert task.run(context).status is WorkflowStatus.SKIPPED
+    assert len(session.swipe_gestures) == 3
+
+    def nodes(current):
+        if current.taps >= 2:
+            return (label('receipt', '签到成功'),)
+        if current.taps:
+            return (label('panel', '连续签到赚大钱'),
+                    replace(label('claim', '签到领40'), bounds=Rect(.35, .60, .55, .62)))
+        if new_visible_entry:
+            return (replace(label('row', '签到'), bounds=Rect(.16, .52, .24, .54)),
+                    replace(label('entry', '去签到'), bounds=Rect(.80, .52, .92, .54)))
+        return (label('wallet', '天天领金币'),)
+
+    next_context, next_session, _ = setup(nodes, spec_factory=douyin_spec)
+    next_context.state = context.state
+    next_context.timing.clock.sleep(
+        (context.timing.clock.now() - next_context.timing.clock.now()).total_seconds() + 1)
+    result = task.run(next_context)
+    assert result.status is (WorkflowStatus.SUCCESS if new_visible_entry else WorkflowStatus.SKIPPED)
+    assert next_session.swipe_gestures == []
+    assert next_session.taps == (2 if new_visible_entry else 0)
+    if not new_visible_entry:
+        assert next_context.daily_action_status('regular_check_in') is DailyActionStatus.NOT_STARTED
+        next_context.timing.clock.sleep(3601)
+        assert task.run(next_context).status is WorkflowStatus.SKIPPED
+        assert len(next_session.swipe_gestures) == 3
+
+
+def test_douyin_failed_search_swipe_does_not_start_the_search_cooldown():
+    context, session, spec = setup(lambda _: (label('wallet', '天天领金币'),), spec_factory=douyin_spec)
+    task = DouyinRegularCheckInTask(spec, lambda _: True)
+    with patch.object(context.actions, 'swipe_up', return_value=False):
+        assert task.run(context).status is WorkflowStatus.SKIPPED
+    assert context.daily_value('regular_check_in_absent_search') is None
+    assert task.run(context).status is WorkflowStatus.SKIPPED
+    assert len(session.swipe_gestures) == 3
+
+
 def test_douyin_regular_signin_restores_top_before_searching_a_remembered_list():
     def nodes(s):
         if not s.taps:

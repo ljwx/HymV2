@@ -1001,7 +1001,16 @@ class DouyinRegularCheckInTask:
         if status is not DailyActionStatus.NOT_STARTED:
             # 已提交只读核对回执，不能因下一轮启动就再次点击领取。
             return self._confirm(context)
-        _restore_task_list_top(context, self.spec)
+        # 完整翻找未见入口后，短时间内的新运行仍核对当前可见入口，
+        # 不再次回顶并遍历同一列表。未找到不是已签到，也不影响钱包签到。
+        previous = context.daily_value("regular_check_in_absent_search") or {}
+        searched_at = previous.get("value")
+        now = context.timing.clock.now().timestamp()
+        interval = max(0.0, float(context.option("regular_check_in_search_interval_seconds", 3600)))
+        recent_search = (isinstance(searched_at, (int, float)) and not isinstance(searched_at, bool)
+                         and 0 <= now - searched_at < interval)
+        if not recent_search:
+            _restore_task_list_top(context, self.spec)
         panel, claim = _regular_signin_panel(), _regular_signin_claim()
         row = target(
             "抖音常规签到任务行",
@@ -1017,6 +1026,8 @@ class DouyinRegularCheckInTask:
         )
         observation = None
         search_swipes = max(0, min(3, int(context.option("regular_check_in_search_swipes", 3))))
+        if recent_search:
+            search_swipes = 0
         for attempt in range(search_swipes + 1):
             observation = context.actions.observe_for((panel, claim, row, entry), include_screenshot=True)
             if observation is None or observation.activity.package_name != self.spec.identity.package_name:
@@ -1031,11 +1042,15 @@ class DouyinRegularCheckInTask:
             return StepOutcome.unconfirmed("常规签到页面尚未确认")
         if not context.actions.resolve_in(panel, observation).found:
             if not context.actions.resolve_in(row, observation).found:
+                if not recent_search and attempt == search_swipes:
+                    context.mark_daily("regular_check_in_absent_search", context.timing.clock.now().timestamp())
                 artifacts = context.diagnostics.capture(
                     "douyin-常规签到入口未找到", observation=observation,
                     metadata=context.diagnostic_metadata("daily", "领取常规签到", "有限查找未找到签到任务行", 0),
                 )
-                return StepOutcome(WorkflowStatus.SKIPPED, "当前没有常规签到入口", artifacts=artifacts)
+                return StepOutcome(WorkflowStatus.SKIPPED,
+                                   "常规签到完整查找冷却中，当前可见区域未见入口" if recent_search
+                                   else "当前没有常规签到入口", artifacts=artifacts)
             button = context.actions.resolve_in(entry, observation)
             row_result = context.actions.resolve_in(row, observation)
             if (not button.found or button.target is None or row_result.target is None

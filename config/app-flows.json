@@ -29,7 +29,7 @@
         "记录余额",
         "更新提现信息"
       ],
-      "options": {"content_time_budget_seconds": 180, "daily_content_time_budget_seconds": 180, "optional_ad_time_budget_seconds": 90}
+      "options": {"content_time_budget_seconds": 180, "daily_content_time_budget_seconds": 180, "optional_ad_time_budget_seconds": 90, "regular_check_in_search_interval_seconds": 3600}
     },
     "qutoutiao": {
       "description": "趣头条",
