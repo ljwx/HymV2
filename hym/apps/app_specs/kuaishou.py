@@ -741,7 +741,7 @@ def kuaishou_spec() -> AppSpec:
         ),
         ad=ad,
         # 任务页右下角宝箱领取后原位变成倒计时，不会稳定出现到账弹窗。
-        # 这里只认右下角入口和冷却状态，避免用布局兜底误点任务列表。
+        # 新版浮动宝箱也会移到上半部；只认其明确领取提示及回执，不用坐标兜底。
         duration_reward=DurationRewardSpec(
             reward_target=target(
                 "快手任务页右下角宝箱",
@@ -767,6 +767,18 @@ def kuaishou_spec() -> AppSpec:
                     confidence=0.45,
                     priority=20,
                 ),
+                regex_locator(
+                    "上半部浮动宝箱可领取描述", r"^(?:点可领|点击领)\s*\d+(?:\s*金币)?$",
+                    region=Rect(.72, .35, 1, .50),
+                ),
+                LocatorSpec(
+                    "上半部宝箱领取提示上方图标OCR", LocatorKind.ANCHOR_OFFSET,
+                    r"^点击领\s*\d+(?:\s*金币)?$", priority=19,
+                    region=Rect(.72, .35, 1, .50), min_confidence=.65,
+                    options={"anchor_kind": LocatorKind.OCR_TEXT.value,
+                             "anchor_options": {"mode": "regex"},
+                             "offset_x": 0, "offset_y": -.04},
+                ),
                 metadata={"ui_tree_source": tree_source},
             ),
             success_target=target(
@@ -784,6 +796,17 @@ def kuaishou_spec() -> AppSpec:
                     confidence=0.45,
                     priority=20,
                 ),
+                regex_locator(
+                    "上半部浮动宝箱倒计时结构",
+                    r"^\d{1,2}[:：]\d{2}\s*(?:领)?\s*\d+(?:\s*金币)?$",
+                    region=Rect(.72, .35, 1, .50),
+                ),
+                ocr_locator(
+                    "上半部浮动宝箱倒计时OCR",
+                    r"^\d{1,2}[:：]\d{2}\s*(?:领)?\s*\d+(?:\s*金币)?$",
+                    mode="regex", region=Rect(.72, .35, 1, .50), confidence=.45, priority=20,
+                ),
+                *_chest_receipt_popup().marker.locators,
                 metadata={"ui_tree_source": tree_source},
             ),
             result_wait_seconds=3.0,

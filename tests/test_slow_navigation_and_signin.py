@@ -3894,6 +3894,44 @@ def test_kuaishou_campaign_is_closed_but_signin_is_preserved(title):
     assert session.backs == 0
 
 
+@pytest.mark.parametrize('mode', ['native', 'ocr'])
+def test_kuaishou_upper_floating_chest_uses_its_visible_label_and_checks_cooldown(mode):
+    def nodes(current):
+        if mode == 'ocr':
+            return TASK
+        if current.taps:
+            return TASK + (replace(label('cooldown', '04:59领684'), bounds=Rect(.78, .45, .97, .47)),)
+        return TASK + (replace(label('chest', '点击领684'), bounds=Rect(.78, .45, .97, .47)),)
+    context, session, spec = setup(nodes)
+    original = session.observe
+    def observe(request):
+        result = original(request)
+        if mode != 'ocr':
+            return result
+        text = '04:59领684' if session.taps else '点击领684'
+        return replace(result, observation=replace(result.observation,
+            ocr_texts=(OcrText(text, Rect(.78, .45, .97, .47), 1, 'vision'),)))
+    with patch.object(session, 'observe', side_effect=observe), patch.object(session, 'tap', wraps=session.tap) as tap:
+        result = KuaishouChestRewardTask(spec, NavigationController(spec)).run(context)
+    assert result.status is WorkflowStatus.SUCCESS
+    assert session.taps == 1
+    assert .38 < tap.call_args.args[0].y < .48
+    assert sum(e.event_type == 'reward.claim.confirmed' for e in context.events.events) == 1
+
+
+@pytest.mark.parametrize('word,bounds', [
+    ('584金币待领取', Rect(.78, .45, .97, .47)),
+    ('点击领684', Rect(.2, .45, .4, .47)),
+    ('点击领684', Rect(.78, .55, .97, .57)),
+])
+def test_kuaishou_upper_chest_does_not_use_watch_amounts_or_other_body_labels(word, bounds):
+    context, session, spec = setup(lambda _: ())
+    observation = Observation(context.device_id, session.activity,
+                              ocr_texts=(OcrText(word, bounds, 1, 'vision'),))
+    assert not context.actions.resolve_in(spec.duration_reward.reward_target, observation).found
+    assert session.taps == 0
+
+
 @pytest.mark.parametrize('mode', ['old', 'delayed_choice', 'choice_already_open', 'delayed_receipt', 'missing_receipt'])
 def test_kuaishou_chest_selects_direct_reward_and_requires_a_receipt(mode):
     def nodes(session):
