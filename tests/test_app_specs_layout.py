@@ -102,6 +102,9 @@ def _policy_context(current):
     if not hasattr(current, "daily_value"):
         current.daily_value = lambda key: daily.get(key)
         current.mark_daily = lambda key, value: daily.__setitem__(key, {"value": value})
+    if not hasattr(current, "step_progress"):
+        progress = {}
+        current.step_progress = lambda key, **defaults: progress.setdefault(key, dict(defaults))
     current.daily_action_status = lambda key: statuses.get(key, DailyActionStatus.NOT_STARTED)
     current.mark_daily_action = lambda key, value, **kwargs: statuses.__setitem__(key, value)
     current.emit = MagicMock()

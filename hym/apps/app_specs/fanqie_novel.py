@@ -852,6 +852,11 @@ class FanqieNovelChestRewardTask:
     go_task_page: TaskPagePopupNavigator
 
     def run(self, context: AppContext) -> StepOutcome:
+        pending = context.daily_value("fanqie_novel.chest_direct_pending") or {}
+        if (pending.get("value")
+                or context.step_progress("fanqie_novel.chest_direct").get("submitted")):
+            # 先核对迟到回执；不能先重开入口，或把待确认的免费领取转成广告。
+            return self._claim_direct(context)
         if not self.go_task_page(context):
             return StepOutcome.skipped("领取宝箱时无法进入任务页")
         chest = target(
@@ -1023,20 +1028,30 @@ class FanqieNovelChestRewardTask:
         )
 
     def _claim_direct(self, context: AppContext) -> StepOutcome | None:
-        if not context.actions.exists(_chest_choice_panel(), timeout=4):
-            return None
         progress = context.step_progress("fanqie_novel.chest_direct")
-        if progress.get("submitted"):
+        pending = context.daily_value("fanqie_novel.chest_direct_pending") or {}
+        submitted = bool(progress.get("submitted") or pending.get("value"))
+        if submitted and progress.get("confirmation_checked"):
             return StepOutcome.unconfirmed("本轮已提交宝箱基础奖励，不重复点击")
+        if not submitted and not context.actions.exists(_chest_choice_panel(), timeout=4):
+            return None
         direct = target(
             "番茄小说宝箱无广告基础奖励",
             regex_locator("宝箱基础金币文本", r"^选\s*\d+\s*金币$", region=Rect(.10, .45, .49, .68)),
             ocr_locator("宝箱基础金币OCR", r"^选\s*\d+\s*金币$", mode="regex",
                         region=Rect(.10, .45, .49, .68), confidence=.3),
         )
-        if not context.actions.tap_target(direct, timeout=2):
-            return None
+        if not submitted:
+            resolved = context.actions.resolve(direct, timeout=2)
+            if not resolved.found:
+                return None
+            # 在输入前落盘：即使进程中断或输入返回失败，下一轮也只核对，不重放。
+            context.mark_daily("fanqie_novel.chest_direct_pending", True)
+            progress["submitted"] = True
+            if not context.actions.tap_resolved(resolved.target):
+                return StepOutcome.unconfirmed("宝箱基础奖励点击未确认，不重复提交")
         progress["submitted"] = True
+        progress["confirmation_checked"] = True
         receipt = target(
             "番茄小说基础宝箱到账",
             text_locator("基础宝箱到账文本", "恭喜获得开宝箱奖励", contains=True),
@@ -1048,7 +1063,16 @@ class FanqieNovelChestRewardTask:
             ocr_locator("基础宝箱冷却OCR", r"\d{1,2}:\d{2}\s*后(?:开|开启)", mode="regex",
                         region=Rect(.68, .72, .98, .96), confidence=.35),
         )
-        result = context.actions.wait_for_any((receipt, cooldown), timeout=12)
+        def confirm(observation):
+            if observation.activity.package_name != self.spec.identity.package_name:
+                return None
+            for goal in (receipt, cooldown):
+                resolved = context.actions.resolve_in(goal, observation)
+                if resolved.found:
+                    return goal, resolved.target
+            return None
+
+        result = context.actions.wait_until((receipt, cooldown), confirm, timeout=4 if submitted else 12)
         if result is None:
             # 请求已提交却仍停在选择层，不能让该面板继续遮住余额等任务。
             # 先留证，再只关闭自己的可见叉号；保留 submitted，不补交或转广告。
@@ -1076,9 +1100,10 @@ class FanqieNovelChestRewardTask:
                     closed = NavigationController.dismiss_popup_in(context, (popup,), observation)
                     if closed:
                         NavigationController(self.spec).emit_popup_dismissed(context, closed)
-            return StepOutcome(WorkflowStatus.NO_PROGRESS,
-                               "已提交宝箱基础奖励，到账状态尚未确认", artifacts=artifacts)
+            return StepOutcome.unconfirmed("已提交宝箱基础奖励，到账状态尚未确认", artifacts=artifacts)
         progress.pop("submitted", None)
+        progress.pop("confirmation_checked", None)
+        context.mark_daily("fanqie_novel.chest_direct_pending", False)
         context.record_reward("fanqie_novel_chest", "番茄小说宝箱基础奖励已确认",
                               workflow_id="daily", step_id="领取任务页宝箱",
                               evidence_target_id=result[0].target_id)

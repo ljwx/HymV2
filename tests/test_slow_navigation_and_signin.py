@@ -2900,6 +2900,77 @@ def test_fanqie_unconfirmed_free_chest_clears_only_its_choice_and_keeps_submissi
     assert not [e for e in context.events.events if e.event_type == 'reward.claim.confirmed']
 
 
+@pytest.mark.parametrize('late_receipt', [False, True])
+def test_fanqie_pending_free_chest_survives_a_new_run_without_replaying(late_receipt):
+    from hym.apps.app_specs.fanqie_novel import FanqieNovelChestRewardTask
+
+    choice = (label('choice', '请选择宝箱奖励'),
+              replace(label('free', '选109金币'), bounds=Rect(.17, .58, .39, .60)))
+    context, session, spec = setup(lambda _: choice, spec_factory=fanqie_novel_spec)
+    task = FanqieNovelChestRewardTask(spec, lambda _: True)
+    assert task.run(context).status is WorkflowStatus.NO_PROGRESS
+    assert session.taps == 1
+
+    # 新的运行上下文共享落盘状态，但不共享任何本轮 progress。
+    next_context, next_session, _ = setup(
+        lambda _: (label('receipt', '恭喜获得开宝箱奖励'),) if late_receipt else choice,
+        spec_factory=fanqie_novel_spec,
+    )
+    next_context.state = context.state
+    with patch.object(AdStateMachine, 'run', side_effect=AssertionError('待确认免费奖励不得转广告')):
+        result = task.run(next_context)
+    assert result.status is (WorkflowStatus.SUCCESS if late_receipt else WorkflowStatus.NO_PROGRESS)
+    assert next_session.taps == int(late_receipt)  # 只允许关闭已经确认的回执。
+    rewards = [e for e in next_context.events.events if e.event_type == 'reward.claim.confirmed']
+    assert len(rewards) == int(late_receipt)
+    if late_receipt:
+        # 确认解除待核对状态后，未来新成熟的宝箱仍可按正常额度领取。
+        next_session.nodes = lambda _: choice
+        assert task.run(next_context).status is WorkflowStatus.NO_PROGRESS
+        assert next_session.taps == 2
+
+
+@pytest.mark.parametrize('input_result', ['failed', 'interrupted'])
+def test_fanqie_free_chest_checkpoints_before_an_ambiguous_input(input_result):
+    from hym.apps.app_specs.fanqie_novel import FanqieNovelChestRewardTask
+
+    choice = (label('choice', '请选择宝箱奖励'),
+              replace(label('free', '选109金币'), bounds=Rect(.17, .58, .39, .60)))
+    context, session, spec = setup(lambda _: choice, spec_factory=fanqie_novel_spec)
+    task = FanqieNovelChestRewardTask(spec, lambda _: True)
+
+    def ambiguous_input(_):
+        assert context.daily_value('fanqie_novel.chest_direct_pending')['value'] is True
+        if input_result == 'interrupted':
+            raise RuntimeError('输入后连接中断')
+        return False
+
+    with patch.object(context.actions, 'tap_resolved', side_effect=ambiguous_input):
+        if input_result == 'interrupted':
+            with pytest.raises(RuntimeError):
+                task.run(context)
+        else:
+            assert task.run(context).status is WorkflowStatus.NO_PROGRESS
+    next_context, next_session, _ = setup(lambda _: choice, spec_factory=fanqie_novel_spec)
+    next_context.state = context.state
+    assert task.run(next_context).status is WorkflowStatus.NO_PROGRESS
+    assert next_session.taps == 0
+    assert not any(e.event_type == 'reward.claim.confirmed' for e in next_context.events.events)
+
+
+def test_fanqie_pending_free_chest_does_not_accept_a_foreign_receipt():
+    from hym.apps.app_specs.fanqie_novel import FanqieNovelChestRewardTask
+
+    context, session, spec = setup(lambda _: (label('receipt', '恭喜获得开宝箱奖励'),),
+                                   spec_factory=fanqie_novel_spec)
+    context.mark_daily('fanqie_novel.chest_direct_pending', True)
+    session.activity = ActivityInfo('foreign.app', 'MainActivity')
+    assert FanqieNovelChestRewardTask(spec, lambda _: True).run(context).status is WorkflowStatus.NO_PROGRESS
+    assert session.taps == 0
+    assert context.daily_value('fanqie_novel.chest_direct_pending')['value'] is True
+    assert not any(e.event_type == 'reward.claim.confirmed' for e in context.events.events)
+
+
 @pytest.mark.parametrize('stuck', [True, False])
 def test_audio_player_source_returns_first_and_restarts_only_if_still_stuck(stuck):
     def nodes(current):
