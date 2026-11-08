@@ -31,6 +31,7 @@ from hym.apps.targets import (
     activity_locator,
     coordinate_locator,
     desc_locator,
+    image_locator,
     ocr_locator,
     regex_locator,
     target,
@@ -552,6 +553,10 @@ def baidu_audio_spec() -> AppSpec:
             "百度畅听任务导航关闭可见广告",
             *ad_close.locators,
             regex_locator("畅听导航广告关闭叉号文本", r"^[×Xx✕✖]$", region=Rect(.88, .06, .97, .11)),
+            # 本 App 激励广告的白色叉号未被 OCR 输出；只匹配页头可见图片，
+            # 不把正文商品、体验按钮或签到面板当关闭入口。
+            image_locator("畅听导航广告可见叉号图片", "baidu_audio/navigation_ad_close.png",
+                          region=Rect(.88, .06, .97, .11), confidence=.92),
             ocr_locator("畅听导航广告关闭叉号OCR", r"^[×Xx✕✖]$", mode="regex",
                         region=Rect(.88, .06, .97, .11), confidence=.3),
             # 黑底广告的孤立叉号在较宽裁剪下 Vision 可能返回空；保留可见符号证据。
