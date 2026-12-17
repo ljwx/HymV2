@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import replace
 import logging
 from math import floor
@@ -11,8 +11,11 @@ from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 from typing import Any
 from uuid import uuid4
-from xml.etree import ElementTree
 
+from hym.adapters.airtest_connection import AirtestConnection, create_airtest_connection
+from hym.adapters.android_observation import (
+    POCO_SERVICE_PACKAGE, parse_accessibility_tree, parse_poco_tree, parse_resumed_activity,
+)
 from hym.adapters.observation_io import ReadDeadline, ObservationReadTimeout, bounded_poco_read
 
 from hym.core.models import (
@@ -28,7 +31,6 @@ from hym.core.models import (
     ObservationRequest,
     ObservationResult,
     Point,
-    Rect,
     SwipeGesture,
     SystemKey,
     UiTreeSource,
@@ -37,11 +39,6 @@ from hym.core.models import (
 )
 
 ManagerFactory = Callable[[DeviceDescriptor], Any]
-_ACTIVITY_COMPONENT = re.compile(
-    r"(?P<package>[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+)/(?P<activity>\.?[A-Za-z0-9_.$]+)"
-)
-_POCO_SERVICE_PACKAGE = "com.netease.open.pocoservice"
-_PIXEL_BOUNDS = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
 _UI_DUMP_PATH = "/sdcard/hym-window.xml"
 _MEDIA_VOLUME_RANGE = re.compile(r"range\s*\[\s*(\d+)\s*\.\.\s*(\d+)\s*\]", re.IGNORECASE)
 _MEDIA_VOLUME_LEVEL = re.compile(r"volume\s+is\s+(\d+)", re.IGNORECASE)
@@ -89,62 +86,8 @@ def _decode_png_frame(raw: bytes, max_size: int | None = None) -> ImageFrame:
     return _to_image_frame(image)
 
 
-def create_legacy_device_manager(descriptor: DeviceDescriptor):
-    """按需加载旧设备实现，导入模块时不会连接手机。"""
-
-    # Airtest 默认输出每条 ADB 命令，文本输入时可能泄露内容且日志噪声很大。
-    logging.getLogger("airtest").setLevel(logging.WARNING)
-    logging.getLogger("poco").setLevel(logging.WARNING)
-    serial = descriptor.connection or descriptor.device_id
-    if descriptor.metadata.get("poco_tree_read_attempts") == 0:
-        from airtest.core.android import Android
-
-        for logger_name in tuple(logging.Logger.manager.loggerDict):
-            if logger_name.startswith(("airtest.", "poco.")):
-                logging.getLogger(logger_name).setLevel(logging.WARNING)
-        # 不创建随后又停用的 Poco；它的保活线程可能继续重启 TestActivity。
-        return _AirtestOnlyManager(Android(serialno=serial, cap_method="ADBCAP"))
-    from device.DeviceInfo import DeviceInfo
-    from device.DeviceManager import DeviceManager
-
-    manager = DeviceManager(DeviceInfo(serial))
-    # 旧模块导入时会给子 logger 重新设置 DEBUG，构造后再收敛一次。
-    for logger_name in tuple(logging.Logger.manager.loggerDict):
-        if logger_name.startswith(("airtest.", "poco.")):
-            logging.getLogger(logger_name).setLevel(logging.WARNING)
-    return manager
-
-
-class _AirtestOnlyManager:
-    """已停用应用树的设备只保留输入、系统观察所需能力。"""
-
-    device_ready = True
-    poco = None
-
-    def __init__(self, device: Any) -> None:
-        self.dev = device
-
-    def get_screen_size(self):
-        return self.dev.get_current_resolution()
-
-    def start_app(self, package_name: str) -> None:
-        self.dev.start_app(package_name)
-
-    def stop_app(self, package_name: str) -> None:
-        self.dev.stop_app(package_name)
-
-    def get_top_activity(self):
-        component = self.dev.get_top_activity_name() or ""
-        package, _, activity = component.partition("/")
-        return package, activity
-
-    def swipe_up_unlock(self) -> None:
-        width, height = self.get_screen_size()
-        self.dev.shell(f"input swipe {width // 2} {round(height * .8)} {width // 2} {round(height * .2)} 300")
-
-
 class AirtestPocoDeviceFactory:
-    def __init__(self, manager_factory: ManagerFactory = create_legacy_device_manager) -> None:
+    def __init__(self, manager_factory: ManagerFactory = create_airtest_connection) -> None:
         self._manager_factory = manager_factory
 
     def create(self, descriptor: DeviceDescriptor) -> AirtestPocoDeviceAdapter:
@@ -152,13 +95,13 @@ class AirtestPocoDeviceFactory:
 
 
 class AirtestPocoDeviceAdapter:
-    """把现有 DeviceManager 转换成平台无关接口。"""
+    """将 Airtest 输入、Poco 和系统观察结果转换成平台无关接口。"""
 
     def __init__(
         self,
         descriptor: DeviceDescriptor,
         *,
-        manager_factory: ManagerFactory = create_legacy_device_manager,
+        manager_factory: ManagerFactory = create_airtest_connection,
         manager: Any | None = None,
     ) -> None:
         self._descriptor = descriptor
@@ -184,8 +127,8 @@ class AirtestPocoDeviceAdapter:
             if self._manager is None:
                 self._prepare_poco_restart()
                 self._manager = self._manager_factory(self.descriptor)
-            if isinstance(self._manager, _AirtestOnlyManager):
-                self._poco_disabled = True
+            if isinstance(self._manager, AirtestConnection):
+                self._poco_disabled = self._manager.poco is None
             if not getattr(self._manager, "device_ready", False):
                 return ActionResult.failure(
                     "connect",
@@ -234,7 +177,7 @@ class AirtestPocoDeviceAdapter:
                 "shell",
                 "am",
                 "force-stop",
-                _POCO_SERVICE_PACKAGE,
+                POCO_SERVICE_PACKAGE,
             ],
             check=False,
             capture_output=True,
@@ -272,6 +215,9 @@ class AirtestPocoDeviceAdapter:
 
     @staticmethod
     def _disconnect_airtest(manager: Any) -> None:
+        if isinstance(manager, AirtestConnection):
+            manager.disconnect()
+            return
         disconnect = getattr(getattr(manager, "dev", None), "disconnect", None)
         if callable(disconnect):
             # Airtest 这里只回收截图、触摸和方向监听辅助进程，不会断开 ADB transport。
@@ -306,7 +252,7 @@ class AirtestPocoDeviceAdapter:
         for command in (
             "pkill -f '[r]otationwatcher.jar' || true",
             "pkill -f '[m]axpresent.jar' || true",
-            f"am force-stop {_POCO_SERVICE_PACKAGE}",
+            f"am force-stop {POCO_SERVICE_PACKAGE}",
         ):
             try:
                 shell(command)
@@ -323,7 +269,7 @@ class AirtestPocoDeviceAdapter:
         finally:
             shell = getattr(self._manager.dev, "shell", None)
             if callable(shell):
-                shell(f"am force-stop {_POCO_SERVICE_PACKAGE}")
+                shell(f"am force-stop {POCO_SERVICE_PACKAGE}")
             self._poco_disabled = True
             settle_seconds = max(
                 0.0,
@@ -852,7 +798,7 @@ class AirtestPocoDeviceAdapter:
     def _read_activity(self) -> ActivityInfo:
         if getattr(self, "_observation_deadline", None) is not None:
             raw = self._bounded_adb_shell("dumpsys activity activities", 3.0)
-            parsed = _parse_resumed_activity(raw)
+            parsed = parse_resumed_activity(raw)
             if parsed is not None:
                 self._last_activity = parsed
                 return parsed
@@ -861,7 +807,7 @@ class AirtestPocoDeviceAdapter:
         if callable(shell):
             try:
                 output = shell("dumpsys activity activities")
-                parsed = _parse_resumed_activity(output)
+                parsed = parse_resumed_activity(output)
                 if parsed is not None:
                     self._last_activity = parsed
                     return parsed
@@ -870,7 +816,7 @@ class AirtestPocoDeviceAdapter:
         package_name, activity_name = self._manager.get_top_activity()
         current = ActivityInfo(package_name=package_name, activity_name=activity_name)
         # Poco 采集树时会短暂拉起 TestActivity，它不是用户真正离开的前台应用。
-        if current.package_name == _POCO_SERVICE_PACKAGE and self._last_activity.package_name:
+        if current.package_name == POCO_SERVICE_PACKAGE and self._last_activity.package_name:
             return self._last_activity
         if current.package_name:
             self._last_activity = current
@@ -881,7 +827,7 @@ class AirtestPocoDeviceAdapter:
             raw = self._bounded_adb_shell(
                 f"uiautomator dump {_UI_DUMP_PATH} >/dev/null && cat {_UI_DUMP_PATH}", 8.0,
             )
-            nodes = _flatten_accessibility_hierarchy(raw, self._input_size(self._manager))
+            nodes = parse_accessibility_tree(raw, self._input_size(self._manager))
             if not nodes:
                 raise RuntimeError("原生 UI 树为空")
             return nodes
@@ -891,7 +837,7 @@ class AirtestPocoDeviceAdapter:
         command = f"uiautomator dump {_UI_DUMP_PATH} >/dev/null && cat {_UI_DUMP_PATH}"
         try:
             raw = shell(command)
-            nodes = _flatten_accessibility_hierarchy(raw, self._input_size(self._manager))
+            nodes = parse_accessibility_tree(raw, self._input_size(self._manager))
             if nodes:
                 return nodes
             raise RuntimeError("原生 UI 树为空")
@@ -906,7 +852,7 @@ class AirtestPocoDeviceAdapter:
                     text=True,
                     timeout=20,
                 )
-                nodes = _flatten_accessibility_hierarchy(
+                nodes = parse_accessibility_tree(
                     completed.stdout,
                     self._input_size(self._manager),
                 )
@@ -941,7 +887,7 @@ class AirtestPocoDeviceAdapter:
                     with bounded_poco_read(self._manager.poco, tree_deadline):
                         raw = self._manager.poco.dump()
                     tree_deadline.remaining()
-                nodes = _flatten_hierarchy(raw)
+                nodes = parse_poco_tree(raw)
                 if nodes:
                     return nodes
                 raise RuntimeError("应用 UI 树为空")
@@ -964,140 +910,6 @@ class AirtestPocoDeviceAdapter:
         ).stdout
 
 
-def _parse_resumed_activity(raw: Any) -> ActivityInfo | None:
-    if isinstance(raw, bytes):
-        raw = raw.decode("utf-8", errors="replace")
-    for line in str(raw).splitlines():
-        if "topResumedActivity" not in line and "mResumedActivity" not in line:
-            continue
-        match = _ACTIVITY_COMPONENT.search(line)
-        if match is None:
-            continue
-        package_name = match.group("package")
-        if package_name == _POCO_SERVICE_PACKAGE:
-            continue
-        activity_name = match.group("activity")
-        if activity_name.startswith("."):
-            activity_name = activity_name[1:]
-        return ActivityInfo(package_name, activity_name)
-    return None
-
-
-def _flatten_hierarchy(root: Any) -> list[UiNode]:
-    """把 Poco 树转换为可序列化的扁平节点。"""
-
-    if not isinstance(root, Mapping):
-        return []
-
-    nodes: list[UiNode] = []
-
-    def visit(raw_node: Mapping[str, Any], path: str, parent_id: str | None) -> None:
-        payload = raw_node.get("payload")
-        attributes = _json_safe(payload if isinstance(payload, Mapping) else {})
-        position = _pair(attributes.get("pos"))
-        size = _pair(attributes.get("size"))
-        bounds = _bounds_from_center(position, size)
-        name = _text(attributes.get("name") or raw_node.get("name"))
-        resource_id = _text(attributes.get("resourceId"))
-        if resource_id is None and name and ":id/" in name:
-            resource_id = name
-
-        # 节点路径同时充当稳定的父子关系标识。
-        nodes.append(
-            UiNode(
-                node_id=path,
-                parent_id=parent_id,
-                class_name=_text(attributes.get("type")),
-                resource_id=resource_id,
-                text=_text(attributes.get("text")),
-                description=_text(attributes.get("desc")),
-                bounds=bounds,
-                clickable=_first_bool(attributes.get("clickable"), attributes.get("touchable")),
-                enabled=_optional_bool(attributes.get("enabled")),
-                selected=_optional_bool(attributes.get("selected")),
-                visible=_optional_bool(attributes.get("visible")),
-                attributes=attributes,
-            )
-        )
-
-        children = raw_node.get("children")
-        if not isinstance(children, list):
-            return
-        for index, child in enumerate(children):
-            if isinstance(child, Mapping):
-                visit(child, f"{path}/{index}", path)
-
-    visit(root, "0", None)
-    return nodes
-
-
-def _flatten_accessibility_hierarchy(
-    raw: Any,
-    screen_size: tuple[int, int],
-) -> list[UiNode]:
-    """转换 Android 原生 UIAutomator XML，供 WebView 等页面按需使用。"""
-
-    if isinstance(raw, bytes):
-        raw = raw.decode("utf-8", errors="replace")
-    xml = str(raw)
-    start = xml.find("<?xml")
-    if start < 0:
-        raise ValueError("原生 UI 树没有返回 XML")
-    root = ElementTree.fromstring(xml[start:])
-    width, height = screen_size
-    nodes: list[UiNode] = []
-
-    def visit(element: ElementTree.Element, path: str, parent_id: str | None) -> None:
-        attributes = dict(element.attrib)
-        nodes.append(
-            UiNode(
-                node_id=path,
-                parent_id=parent_id,
-                class_name=_empty_to_none(attributes.get("class")),
-                resource_id=_empty_to_none(attributes.get("resource-id")),
-                text=_empty_to_none(attributes.get("text")),
-                description=_empty_to_none(attributes.get("content-desc")),
-                bounds=_bounds_from_pixels(attributes.get("bounds"), width, height),
-                clickable=_xml_bool(attributes.get("clickable")),
-                enabled=_xml_bool(attributes.get("enabled")),
-                selected=_xml_bool(attributes.get("selected")),
-                visible=_xml_bool(attributes.get("visible-to-user")),
-                attributes=attributes,
-            )
-        )
-        for index, child in enumerate(element):
-            visit(child, f"{path}/{index}", path)
-
-    visit(root, "0", None)
-    return nodes
-
-
-def _bounds_from_pixels(value: str | None, width: int, height: int) -> Rect | None:
-    if not value or width <= 0 or height <= 0:
-        return None
-    match = _PIXEL_BOUNDS.fullmatch(value)
-    if match is None:
-        return None
-    left, top, right, bottom = (int(item) for item in match.groups())
-    left = min(width, max(0, left)) / width
-    right = min(width, max(0, right)) / width
-    top = min(height, max(0, top)) / height
-    bottom = min(height, max(0, bottom)) / height
-    if left >= right or top >= bottom:
-        return None
-    return Rect(left, top, right, bottom)
-
-
-def _empty_to_none(value: str | None) -> str | None:
-    return value if value else None
-
-
-def _xml_bool(value: str | None) -> bool | None:
-    if value is None:
-        return None
-    return value.lower() == "true"
-
-
 def _to_image_frame(raw: Any) -> ImageFrame | None:
     """只保留尺寸、像素格式和字节，不泄漏 NumPy 类型。"""
 
@@ -1112,64 +924,8 @@ def _to_image_frame(raw: Any) -> ImageFrame | None:
     return ImageFrame(width=width, height=height, data=raw.tobytes(), pixel_format=pixel_format)
 
 
-def _bounds_from_center(position: tuple[float, float] | None, size: tuple[float, float] | None) -> Rect | None:
-    if position is None or size is None:
-        return None
-    x, y = position
-    width, height = size
-    left = max(0.0, x - width / 2)
-    top = max(0.0, y - height / 2)
-    right = min(1.0, x + width / 2)
-    bottom = min(1.0, y + height / 2)
-    if left >= right or top >= bottom:
-        return None
-    return Rect(left, top, right, bottom)
-
-
-def _pair(value: Any) -> tuple[float, float] | None:
-    if not isinstance(value, (tuple, list)) or len(value) != 2:
-        return None
-    try:
-        return float(value[0]), float(value[1])
-    except (TypeError, ValueError):
-        return None
-
-
-def _text(value: Any) -> str | None:
-    if value is None:
-        return None
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
-    return str(value)
-
-
-def _optional_bool(value: Any) -> bool | None:
-    return value if isinstance(value, bool) else None
-
-
 def _bounded_percent(value: int) -> int:
     value = int(value)
     if not 0 <= value <= 100:
         raise ValueError("设备设置百分比必须位于 0 到 100 之间")
     return value
-
-
-def _first_bool(*values: Any) -> bool | None:
-    """保留明确的 False，避免布尔值被 or 表达式吞掉。"""
-
-    for value in values:
-        if isinstance(value, bool):
-            return value
-    return None
-
-
-def _json_safe(value: Any) -> Any:
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
-    if isinstance(value, Mapping):
-        return {str(key): _json_safe(item) for key, item in value.items()}
-    if isinstance(value, (tuple, list)):
-        return [_json_safe(item) for item in value]
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    return str(value)

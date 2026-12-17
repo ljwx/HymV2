@@ -1,5 +1,6 @@
 import json
 import unittest
+from unittest.mock import Mock
 
 from hym.adapters.control import HttpRemoteControlClient
 from hym.core.config import ReportingSettings
@@ -79,6 +80,16 @@ class RemoteControlTest(unittest.TestCase):
         self.assertEqual("manual", reason)
         self.assertEqual(1, port.acknowledged)
         self.assertEqual([5], clock.sleeps)
+
+    def test_stop_during_pause_replaces_cached_state_and_never_reports_running(self):
+        paused = DeviceControlState("device-1", True, desired_state="paused")
+        stopped = DeviceControlState("device-1", False, desired_state="stopped")
+        port = FakeControlPort([paused, stopped])
+        control = RemoteControlCoordinator(port, "device-1", FakeClock(), 5, 30)
+        runtime = DeviceControlRuntime(control, lambda *args, **kwargs: None)
+        self.assertEqual("stopped", runtime.wait(control.poll_pause()))
+        self.assertIs(stopped, control.poll_control())
+        self.assertNotIn(("device-1", "running"), port.reported)
 
     def test_control_poll_reuses_last_state_between_network_polls(self):
         stopped = DeviceControlState("device-1", False, desired_state="stopped")
@@ -255,6 +266,47 @@ class RemoteControlTest(unittest.TestCase):
             ("device-1", "command-full", False, "任务已按停止指令终止"),
             port.completed[-1],
         )
+
+    def test_stop_between_rounds_prevents_next_connection(self):
+        port = FakeControlPort([DeviceControlState("device-1", False, desired_state="stopped")])
+        runtime = DeviceControlRuntime(
+            RemoteControlCoordinator(port, "device-1", FakeClock(), 5, 30), Mock(),
+        )
+        session, cycle = Mock(), Mock(return_value="success")
+        runtime.run_command(
+            RemoteCommand("cmd", "device-1", None, TaskScope.FULL, 3),
+            session=session, run_cycle=cycle, loop_interval_seconds=60,
+        )
+        session.connect.assert_called_once()
+        session.close.assert_called_once()
+        cycle.assert_called_once()
+        self.assertFalse(port.completed[-1][2])
+        self.assertEqual(("device-1", "stopped"), port.reported[-1])
+
+    def test_stopped_worker_rejects_workflow_commands_without_connecting(self):
+        stopped = DeviceControlState("device-1", False, desired_state="stopped")
+        port = FakeControlPort([stopped])
+        port.claim_command = Mock(return_value=RemoteCommand("cmd", "device-1", None, TaskScope.FULL, 1))
+        clock = FakeClock()
+        clock.sleep = Mock(side_effect=KeyboardInterrupt)
+        runtime = DeviceControlRuntime(RemoteControlCoordinator(port, "device-1", clock, 5, 30), Mock())
+        session, cycle = Mock(), Mock()
+        with self.assertRaises(KeyboardInterrupt):
+            runtime.serve(session=session, run_cycle=cycle, loop_interval_seconds=60)
+        session.connect.assert_not_called()
+        cycle.assert_not_called()
+        self.assertEqual([("device-1", "stopped")], port.reported)
+        self.assertEqual(("device-1", "cmd", False), port.completed[-1][:3])
+
+    def test_failed_poll_retains_stop_during_backoff(self):
+        stopped = DeviceControlState("device-1", False, desired_state="stopped")
+        port = FakeControlPort([stopped])
+        control = RemoteControlCoordinator(port, "device-1", FakeClock(), 5, 30)
+        control.poll_control()
+        port.control = Mock(side_effect=RuntimeError("offline"))
+        self.assertIs(stopped, control.poll_control(force=True))
+        self.assertIs(stopped, control.poll_control())
+        port.control.assert_called_once()
 
     def test_pause_uses_server_deadline_as_timeout(self):
         clock = FakeClock()

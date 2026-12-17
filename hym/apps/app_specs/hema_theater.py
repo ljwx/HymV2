@@ -43,6 +43,7 @@ from hym.apps.specs import (
     WithdrawalSpec,
 )
 from hym.apps.targets import (
+    region_text_target,
     activity_locator,
     coordinate_locator,
     desc_locator,
@@ -108,10 +109,9 @@ class HemaCheckInTask(CheckInTask):
 
     @navigation_operation
     def _find_receipt(self, context):
-        entry = target(
-            "河马只读金币明细入口",
-            text_locator("金币余额入口文本", "金币余额", contains=True, region=Rect(.02, .10, .46, .20)),
-            ocr_locator("金币余额入口OCR", "金币余额", region=Rect(.02, .10, .46, .20), confidence=.4),
+        entry = region_text_target(
+            "河马只读金币明细入口", "金币余额", Rect(.02, .10, .46, .20),
+            strategy="金币余额入口", confidence=.4, mode="contains",
         )
         if not context.actions.tap_target(entry, timeout=0):
             return None
@@ -159,11 +159,9 @@ class HemaCheckInTask(CheckInTask):
 
 def _completed_signin_popup() -> PopupDismissSpec:
     return PopupDismissSpec(
-        marker=target(
-            "河马已完成签到结果面板",
-            text_locator("签到完成结果文本", "明日签到可领", region=Rect(.10, .35, .55, .46)),
-            ocr_locator("签到完成结果OCR", "明日签到可领", mode="exact",
-                        region=Rect(.10, .35, .55, .46), confidence=.4),
+        marker=region_text_target(
+            "河马已完成签到结果面板", "明日签到可领", Rect(.10, .35, .55, .46),
+            strategy="签到完成结果", confidence=.4,
         ),
         close_target=target(
             "河马关闭已完成签到结果",
@@ -187,12 +185,9 @@ class HemaCheckInPageNavigator:
         if check_in is None:
             return True
         # 页头金币卡可见就已到顶，继续下滑不会产生新的签到入口。
-        page_top = target(
-            "河马任务列表已到顶部",
-            text_locator("顶部金币余额文本", "金币余额", contains=True,
-                         region=Rect(.02, .10, .46, .22)),
-            ocr_locator("顶部金币余额OCR", "金币余额",
-                        region=Rect(.02, .10, .46, .22), confidence=.4),
+        page_top = region_text_target(
+            "河马任务列表已到顶部", "金币余额", Rect(.02, .10, .46, .22),
+            strategy="顶部金币余额", confidence=.4, mode="contains",
         )
         targets = (*check_in.success_targets, *check_in.passive_success_targets,
                    *(goal for stage in check_in.stages for goal in stage.action_targets), page_top)
@@ -504,11 +499,9 @@ def hema_theater_spec() -> AppSpec:
         ),
     )
     content_boost = PopupDismissSpec(
-        marker=target(
-            "河马内容翻倍任务推广",
-            text_locator("内容翻倍标题文本", "翻倍任务开启", region=Rect(.28, .40, .72, .44)),
-            ocr_locator("内容翻倍标题OCR", "翻倍任务开启", mode="exact",
-                        region=Rect(.28, .40, .72, .44), confidence=.65),
+        marker=region_text_target(
+            "河马内容翻倍任务推广", "翻倍任务开启", Rect(.28, .40, .72, .44),
+            strategy="内容翻倍标题", confidence=.65,
         ),
         close_target=target(
             "河马关闭内容翻倍推广",
@@ -531,12 +524,9 @@ def hema_theater_spec() -> AppSpec:
         ),
     )
     completed_ad = PopupDismissSpec(
-        marker=target(
-            "河马广告已经获得奖励页头",
-            text_locator("已经获得奖励页头文本", "已经获得奖励", contains=True,
-                         region=Rect(.54, .095, .82, .145)),
-            ocr_locator("已经获得奖励页头OCR", "已经获得奖励",
-                        region=Rect(.54, .095, .82, .145), confidence=.65),
+        marker=region_text_target(
+            "河马广告已经获得奖励页头", "已经获得奖励", Rect(.54, .095, .82, .145),
+            strategy="已经获得奖励页头", confidence=.65, mode="contains",
         ),
         close_target=target(
             "河马关闭已发奖广告",
@@ -625,12 +615,9 @@ def hema_theater_spec() -> AppSpec:
         ),
     )
     faster_reward = PopupDismissSpec(
-        marker=target(
-            "河马剧场广告更快拿奖遮挡",
-            text_locator("更快拿奖标题文本", "15秒更快拿奖",
-                         region=Rect(.15, .27, .85, .35)),
-            ocr_locator("更快拿奖标题OCR", "15秒更快拿奖", mode="exact",
-                        region=Rect(.15, .27, .85, .35), confidence=.5),
+        marker=region_text_target(
+            "河马剧场广告更快拿奖遮挡", "15秒更快拿奖", Rect(.15, .27, .85, .35),
+            strategy="更快拿奖标题", confidence=.5,
         ),
         close_target=target(
             "河马剧场关闭更快拿奖广告",
@@ -642,12 +629,9 @@ def hema_theater_spec() -> AppSpec:
         ),
     )
     short_faster_reward = PopupDismissSpec(
-        marker=target(
-            "河马剧场十秒更快拿奖遮挡",
-            text_locator("十秒更快拿奖标题文本", "10秒更快拿奖",
-                         region=Rect(.27, .345, .74, .39)),
-            ocr_locator("十秒更快拿奖标题OCR", "10秒更快拿奖", mode="exact",
-                        region=Rect(.27, .345, .74, .39), confidence=.65),
+        marker=region_text_target(
+            "河马剧场十秒更快拿奖遮挡", "10秒更快拿奖", Rect(.27, .345, .74, .39),
+            strategy="十秒更快拿奖标题", confidence=.65,
         ),
         close_target=target(
             "河马剧场关闭十秒更快拿奖广告",
@@ -705,12 +689,9 @@ def hema_theater_spec() -> AppSpec:
         check_in=CheckInSpec(
             # 点击可能被系统当成长按；只有两次新观察明确显示“今日可领”才允许一次补交。
             retry_pending_once_if_not_done=True,
-            not_done_targets=(target(
-                "河马剧场今日仍可签到",
-                text_locator("签到面板今日可领文本", "今日签到可领",
-                             region=Rect(.10, .35, .55, .46)),
-                ocr_locator("签到面板今日可领OCR", "今日签到可领", mode="exact",
-                            region=Rect(.10, .35, .55, .46), confidence=.4),
+            not_done_targets=(region_text_target(
+                "河马剧场今日仍可签到", "今日签到可领", Rect(.10, .35, .55, .46),
+                strategy="签到面板今日可领", confidence=.4,
             ),),
             stages=(
                 CheckInStageSpec(
@@ -844,20 +825,9 @@ def hema_theater_spec() -> AppSpec:
         ),
         withdrawal=WithdrawalSpec(
             entry_sequence=(
-                target(
-                    "河马剧场提现入口",
-                    text_locator(
-                        "顶部去提现文本",
-                        "去提现",
-                        region=Rect(0.65, 0.08, 0.98, 0.23),
-                    ),
-                    ocr_locator(
-                        "顶部去提现OCR",
-                        "去提现",
-                        mode="exact",
-                        region=Rect(0.65, 0.08, 0.98, 0.23),
-                        confidence=0.4,
-                    ),
+                region_text_target(
+                    "河马剧场提现入口", "去提现", Rect(0.65, 0.08, 0.98, 0.23),
+                    strategy="顶部去提现", confidence=0.4,
                 ),
             ),
             available_region=Rect(0.48, 0.11, 0.86, 0.23),

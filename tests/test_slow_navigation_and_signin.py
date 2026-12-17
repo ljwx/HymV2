@@ -10,7 +10,7 @@ from hym.apps.app_specs.kuaishou import KuaishouCheckInTask, KuaishouChestReward
 from hym.apps.app_specs.fanqie_novel import FanqieNovelBalancePageNavigator, FanqieNovelCheckInTask, FanqieNovelContentTask, FanqieNovelMealSubsidyTask, fanqie_novel_spec, _chest_choice_panel, _jump_game_popup, _sign_in_panel
 from hym.apps.app_specs.hema_theater import HemaCheckInPageNavigator, HemaCheckInTask, HemaNavigationController, hema_theater_spec
 from hym.apps.app_specs.douyin import DouyinBalancePageNavigator, DouyinCheckInTask, DouyinPendingWatchRewardTask, DouyinRegularCheckInTask, douyin_spec
-from hym.apps.app_specs.baidu_audio import BaiduAudioCheckInTask, BaiduAudioPendingRewardTask, BaiduAudioTaskPageNavigator, BaiduAudioWorkflowBuilder, baidu_audio_spec
+from hym.apps.app_specs.baidu_audio import BaiduAudioCheckInTask, BaiduAudioPendingRewardTask, BaiduAudioTaskPageNavigator, check_login, baidu_audio_spec
 from hym.apps.app_specs.baidu_lite import BaiduCheckInNavigator, BaiduChestRewardTask, BaiduCoinPoolRewardTask, BaiduLiteNavigationController, BaiduPendingRewardTask, baidu_lite_spec, create_plugin as create_baidu_lite_plugin
 from hym.apps.specs import AdSpec, BalanceAssetSpec, CheckInStageSpec, InteractionSpec, PopupDismissSpec
 from hym.apps.targets import ocr_locator, target, text_locator
@@ -1144,7 +1144,7 @@ def test_baidu_audio_helper_campaign_is_closed_before_accepting_background_tasks
 def test_baidu_audio_stops_at_new_login_panels(text, bounds):
     context, session, _ = setup(lambda _: (replace(label('login', text), bounds=bounds),),
                                 spec_factory=baidu_audio_spec)
-    outcome = BaiduAudioWorkflowBuilder._check_login(context)
+    outcome = check_login(context)
     assert outcome.status is WorkflowStatus.FATAL
     assert session.taps == session.backs == 0
 
@@ -1412,7 +1412,7 @@ def test_promotion_arriving_after_navigation_does_not_receive_background_signin_
         return tap(point, duration)
     session.tap = record_tap
     with patch.object(session, 'observe', side_effect=visual), patch(
-        'hym.runtime.rewards.AdStateMachine.run', return_value=StepOutcome.success('广告结束'),
+        'hym.runtime.ads.AdStateMachine.run', return_value=StepOutcome.success('广告结束'),
     ):
         outcome = FanqieNovelCheckInTask(spec, lambda _: True).run(context)
     assert outcome.status is WorkflowStatus.SUCCESS
@@ -3877,7 +3877,7 @@ def test_slow_task_contents_wait_without_back_or_unnecessary_screenshot():
 def test_failed_final_page_check_is_not_overridden_by_previous_arrival():
     context, session, spec = setup(lambda s: TASK[:1], page_ready_timeout_seconds=0)
     # 已有任务页标题但实际内容没有就绪，外层不能凭旧标题写回成功。
-    assert not TaskPagePopupNavigator(NavigationController(spec), (), check_after_entry=True)(context)
+    assert not TaskPagePopupNavigator(NavigationController(spec), ())(context)
     assert session.taps == session.backs == 0
 
 

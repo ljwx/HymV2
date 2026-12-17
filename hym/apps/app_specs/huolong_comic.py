@@ -248,7 +248,7 @@ def huolong_comic_spec() -> AppSpec:
 def create_plugin() -> ComposedAppPlugin:
     spec = huolong_comic_spec()
     navigation = NavigationController(spec)
-    task_page = TaskPagePopupNavigator(navigation, (), check_after_entry=True)
+    task_page = TaskPagePopupNavigator(navigation, ())
     return create_daily_plugin(
         spec,
         navigation=navigation,

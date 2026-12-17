@@ -49,6 +49,7 @@ from hym.core.models import AppIdentity, Point, Rect, SystemKey, UiTreeSource
 from hym.core.pages import ObservationProfile, PageSpec
 from hym.runtime.context import AppContext
 from hym.runtime.navigation import NavigationController
+from hym.runtime.rewards import TimedRewardTask
 from hym.runtime.workflow import StepDefinition, StepOutcome
 
 
@@ -337,42 +338,6 @@ class ToutiaoNovelBonusTask:
         return StepOutcome.success("小说奖励浏览完成", viewed_seconds=round(seconds, 2))
 
 
-@dataclass(frozen=True, slots=True)
-class ToutiaoPendingRewardTask:
-    """领取任务页中已经达标的两个时长红包。"""
-
-    go_task_page: TaskPagePopupNavigator
-
-    def run(self, context: AppContext) -> StepOutcome:
-        pending = target(
-            "头条极速版待领取时长红包",
-            text_locator(
-                "待领取文本",
-                "待领取",
-                region=Rect(0.03, 0.62, 0.36, 0.77),
-            ),
-            ocr_locator(
-                "待领取OCR",
-                "待领取",
-                region=Rect(0.03, 0.62, 0.36, 0.77),
-                confidence=0.45,
-            ),
-        )
-        claimed = 0
-        for _ in range(2):
-            if not self.go_task_page(context):
-                break
-            if not context.actions.tap_target(pending, timeout=1.5):
-                break
-            claimed += 1
-            context.timing.operation_delay()
-            context.actions.press(SystemKey.BACK)
-            context.timing.operation_delay()
-        if claimed == 0:
-            return StepOutcome.skipped("当前没有已达标的时长红包")
-        return StepOutcome.success("时长红包领取完成", claimed_count=claimed)
-
-
 def _task_popups() -> tuple[PopupDismissSpec, ...]:
     return (
         PopupDismissSpec(
@@ -418,10 +383,27 @@ def create_plugin() -> ComposedAppPlugin:
     task_page = TaskPagePopupNavigator(
         navigation,
         _task_popups(),
-        check_after_entry=True,
     )
     novel = ToutiaoNovelBonusTask(task_page)
-    pending = ToutiaoPendingRewardTask(task_page)
+    pending = TimedRewardTask(
+        task_page=task_page,
+        limit=2,
+        label="时长红包",
+        pending=target(
+            "头条极速版待领取时长红包",
+            text_locator(
+                "待领取文本",
+                "待领取",
+                region=Rect(0.03, 0.62, 0.36, 0.77),
+            ),
+            ocr_locator(
+                "待领取OCR",
+                "待领取",
+                region=Rect(0.03, 0.62, 0.36, 0.77),
+                confidence=0.45,
+            ),
+        ),
+    )
     return create_daily_plugin(
         spec,
         navigation=navigation,

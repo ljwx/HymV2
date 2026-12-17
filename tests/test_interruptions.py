@@ -1,6 +1,7 @@
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 from hym.core.config import AppRunSettings, BehaviorSettings, InterruptionSettings, SafetySettings
 from hym.core.events import InMemoryEventSink
@@ -12,7 +13,8 @@ from hym.runtime.interruption import (
     InterruptionPolicy,
     InterruptionRequest,
 )
-from hym.runtime.runner import DeviceWorker, _AppJob
+from hym.runtime.cycle_plan import AppJob
+from hym.runtime.runner import DeviceWorker
 from hym.runtime.workflow import StepDefinition, StepOutcome, WorkflowDefinition, WorkflowExecutor
 from hym.testing import FakeClock, InMemoryStateStore
 
@@ -72,7 +74,7 @@ def _job(app_id):
         ),
     )
     execution = WorkflowExecutor().create("daily", "每日任务", ())
-    return _AppJob(AppRunSettings(app_id), plugin, context, execution), events
+    return AppJob(AppRunSettings(app_id), plugin, context, execution), events
 
 
 class InterruptionPolicyTest(unittest.TestCase):
@@ -287,8 +289,10 @@ class DeviceWorkerSchedulingTest(unittest.TestCase):
         worker.device_settings = SimpleNamespace(apps=())
         worker.registry = SimpleNamespace(get=lambda app_id: None)
         worker.session = SimpleNamespace(
+            descriptor=DeviceDescriptor("device-1"),
             unlock=lambda: operations.append("unlock") or ActionResult.success("unlock")
         )
+        worker.state = InMemoryStateStore()
         worker._finish_cycle = lambda jobs, trace_id: operations.append("finish") or 0
         worker._emit_worker_event = lambda *args, **kwargs: None
 
@@ -318,7 +322,7 @@ class DeviceWorkerSchedulingTest(unittest.TestCase):
         self.assertEqual("runtime.cycle.finished", events[-1][0][1])
         self.assertEqual(1, events[-1][1]["data"]["issue_count"])
 
-    def test_worker_switches_apps_and_resumes_original_cursor(self):
+    def _two_app_worker(self):
         operations = []
         app_settings = (AppRunSettings("a1"), AppRunSettings("a2"))
         plugins = {
@@ -370,6 +374,62 @@ class DeviceWorkerSchedulingTest(unittest.TestCase):
             lambda *args, **kwargs: cycle_events.append((args, kwargs))
         )
 
+        return worker, operations, contexts, cycle_events
+
+    def test_stop_after_last_step_never_starts_next_app(self):
+        worker, operations, contexts, events = self._two_app_worker()
+        worker.remote_runtime = Mock()
+        stop = InterruptionRequest(InterruptionKind.USER_STOP, "step.finished", {})
+        worker.remote_runtime.pause_request.side_effect = [None, stop, None, None]
+        self.assertEqual("cancelled", worker._run_cycle(sequential=True))
+        self.assertEqual([("a1", "步骤1"), ("a1", "步骤2")], operations)
+        worker.remote_runtime.wait.assert_not_called()
+        self.assertEqual("runtime.cycle.stopped", events[-1][0][1])
+
+    def test_connection_loss_retains_earlier_issues_and_completed_steps(self):
+        worker, operations, contexts, events = self._two_app_worker()
+        worker.device_settings.apps = (AppRunSettings("missing"), *worker.device_settings.apps)
+        def disconnect(context, app):
+            worker.session.connection_exhausted = True
+        worker._finish_app = disconnect
+        self.assertEqual("failed", worker._run_cycle(sequential=True))
+        data = events[-1][1]["data"]
+        self.assertEqual(2, data["issue_count"])
+        self.assertEqual(1, data["app_succeeded"])
+        self.assertEqual(2, data["app_failed"])
+        self.assertEqual(2, data["step_succeeded"])
+        self.assertEqual("a2", data["failed_app_id"])
+        self.assertEqual([("a1", "步骤1"), ("a1", "步骤2")], operations)
+
+    def test_disconnect_inside_app_preserves_steps_without_marking_app_complete(self):
+        worker, operations, contexts, events = self._two_app_worker()
+        def first_step(context):
+            worker.session.connection_exhausted = True
+            return StepOutcome.success("第一步已完成")
+        worker.registry.get("a1").build_workflow = lambda _: WorkflowDefinition("daily", "任务", (
+            StepDefinition("first", "第一步", first_step),
+            StepDefinition("next", "第二步", lambda _: self.fail("断连后禁止继续")),
+        ))
+        self.assertEqual("failed", worker._run_cycle(sequential=True))
+        data = events[-1][1]["data"]
+        self.assertEqual(1, data["step_succeeded"])
+        self.assertEqual(0, data["app_completed"])
+        self.assertEqual(1, data["app_failed"])
+        self.assertEqual("a1", data["failed_app_id"])
+        self.assertEqual([], operations)
+
+    def test_broken_plugin_isolated_from_other_apps(self):
+        worker, operations, contexts, events = self._two_app_worker()
+        worker.registry.get("a1").build_workflow = Mock(side_effect=ValueError("broken builder"))
+        self.assertEqual("partial", worker._run_cycle(sequential=True))
+        self.assertEqual([("a2", "步骤1"), ("a2", "步骤2")], operations)
+        self.assertEqual(1, events[-1][1]["data"]["app_failed"])
+        self.assertEqual(0, events[-1][1]["data"]["app_skipped"])
+
+    def test_worker_switches_apps_and_resumes_original_cursor(self):
+        worker, operations, contexts, cycle_events = self._two_app_worker()
+        clock, state = worker.clock, worker.state
+        events = contexts["a1"].events
         worker._run_cycle()
 
         self.assertEqual(

@@ -22,7 +22,7 @@ from dataclasses import dataclass, replace
 
 from hym.apps.app_specs.common import TaskPagePopupNavigator, text_target
 from hym.apps.app_specs.baidu_common import BaiduContentRewardTask, balance_header, chest_choice_popup, restore_rewards_header, scrolled_rewards_header
-from hym.apps.daily import DailyWorkflowBuilder
+from hym.apps.daily import StepInsertion
 from hym.apps.plugin import (
     ComposedAppPlugin,
     create_daily_plugin,
@@ -43,6 +43,7 @@ from hym.apps.specs import (
     WithdrawalSpec,
 )
 from hym.apps.targets import (
+    region_text_target,
     activity_locator,
     coordinate_locator,
     desc_locator,
@@ -63,6 +64,7 @@ from hym.runtime.context import AppContext, DailyActionStatus
 from hym.runtime.navigation import NavigationController
 from hym.runtime.rewards import AdRewardTask, CheckInTask
 from hym.runtime.video import VideoContentTask
+from hym.runtime.rewards.direct import submit_daily_once
 from hym.runtime.workflow import StepDefinition, StepOutcome
 
 
@@ -93,16 +95,9 @@ def _signin_panel() -> PopupDismissSpec:
 def _completed_signin_panel() -> PopupDismissSpec:
     """仅关闭已领取的签到结果，任务列表里的明日预告不算弹层。"""
     return PopupDismissSpec(
-        marker=target(
-            "百度极速版已完成签到弹层",
-            regex_locator(
-                "完成签到弹层标题文本", r"^明日签到\s*[+＋]\s*\d+\s*金币$",
-                region=Rect(.15, .16, .86, .23),
-            ),
-            ocr_locator(
-                "完成签到弹层标题OCR", r"^明日签到\s*[+＋]\s*\d+\s*金币$", mode="regex",
-                region=Rect(.15, .16, .86, .23), confidence=.5,
-            ),
+        marker=region_text_target(
+            "百度极速版已完成签到弹层", r"^明日签到\s*[+＋]\s*\d+\s*金币$", Rect(.15, .16, .86, .23),
+            strategy="完成签到弹层标题", confidence=.5, mode="regex",
         ),
         close_target=target(
             "百度极速版关闭已完成签到弹层",
@@ -295,12 +290,9 @@ def baidu_lite_spec() -> AppSpec:
     )
     chest_choice = chest_choice_popup("百度极速版")
     boost_popup = PopupDismissSpec(
-        marker=target(
-            "百度极速版阅读翻倍推广面板",
-            text_locator("阅读翻倍推广标题文本", "送你一个翻倍特权",
-                         region=Rect(.25, .27, .77, .31)),
-            ocr_locator("阅读翻倍推广标题OCR", "送你一个翻倍特权", mode="exact",
-                        region=Rect(.25, .27, .77, .31), confidence=.65),
+        marker=region_text_target(
+            "百度极速版阅读翻倍推广面板", "送你一个翻倍特权", Rect(.25, .27, .77, .31),
+            strategy="阅读翻倍推广标题", confidence=.65,
         ),
         close_target=target(
             "百度极速版关闭阅读翻倍推广",
@@ -649,15 +641,14 @@ class BaiduCoinPoolRewardTask:
     @staticmethod
     def targets():
         return (
-            target("百度极速版聚财金币已备好",
-                   regex_locator("聚财金币标题文本", r"^\d+\s*金币已备好[!！]?$",
-                                 region=Rect(.16, .215, .85, .265)),
-                   ocr_locator("聚财金币标题OCR", r"^\d+\s*金币已备好[!！]?$", mode="regex",
-                               region=Rect(.16, .215, .85, .265), confidence=.45)),
-            target("百度极速版聚财免费领取",
-                   text_locator("聚财直接领取文本", "直接领取", region=Rect(.18, .68, .83, .76)),
-                   ocr_locator("聚财直接领取OCR", "直接领取", mode="exact",
-                               region=Rect(.18, .68, .83, .76), confidence=.65)),
+            region_text_target(
+                "百度极速版聚财金币已备好", r"^\d+\s*金币已备好[!！]?$", Rect(.16, .215, .85, .265),
+                strategy="聚财金币标题", confidence=.45, mode="regex",
+            ),
+            region_text_target(
+                "百度极速版聚财免费领取", "直接领取", Rect(.18, .68, .83, .76),
+                strategy="聚财直接领取", confidence=.65,
+            ),
         )
 
     def _visible(self, context, observation):
@@ -691,10 +682,9 @@ class BaiduCoinPoolRewardTask:
         if not self._visible(context, observation):
             return StepOutcome.skipped("当前没有已确认的聚财免费领取面板")
         resolved = context.actions.resolve_in(goals[1], observation)
-        context.mark_daily_action(action, DailyActionStatus.PENDING_CONFIRMATION,
-                                  evidence_target_id=goals[0].target_id)
-        if not context.actions.tap_resolved(resolved.target):
-            context.mark_daily_action(action, DailyActionStatus.UNCERTAIN)
+        if not submit_daily_once(
+            context, action, resolved.target, evidence_target_id=goals[0].target_id,
+        ):
             return StepOutcome.unconfirmed("聚财免费领取输入未确认，保留提交记录")
         last = observation
         def received(current):
@@ -717,29 +707,6 @@ class BaiduCoinPoolRewardTask:
                               evidence_target_id=receipt.target_id)
         return StepOutcome.success("聚财基础金币免费领取完成")
 
-
-@dataclass(frozen=True, slots=True)
-class BaiduLiteWorkflowBuilder:
-    base: DailyWorkflowBuilder
-    coin_pool: BaiduCoinPoolRewardTask
-
-    @property
-    def tasks(self):
-        return self.base.tasks
-
-    @property
-    def navigation(self):
-        return self.base.navigation
-
-    def build(self, context):
-        definition = self.base.build(context)
-        steps = list(definition.steps)
-        index = next((i for i, step in enumerate(steps) if step.step_id == "记录余额"), len(steps))
-        steps.insert(index, StepDefinition(
-            "领取聚财基础金币", "领取聚财基础金币", self.coin_pool.run,
-            task_scope=TaskScope.FULL_ONLY,
-        ))
-        return replace(definition, steps=tuple(steps))
 
 
 @dataclass(frozen=True, slots=True)
@@ -851,11 +818,9 @@ class BaiduChestRewardTask:
 
     def _claim_free_choice(self, context: AppContext, choice) -> StepOutcome:
         """二选一面板优先免费档，广告待确认不影响独立免费奖励。"""
-        direct = target(
-            "百度极速版宝箱免费金币",
-            regex_locator("宝箱免费选项文本", r"^选\s*\d+\s*金币$", region=Rect(.08, .52, .47, .61)),
-            ocr_locator("宝箱免费选项OCR", r"^选\s*\d+\s*金币$", mode="regex",
-                        region=Rect(.08, .52, .47, .61), confidence=.65),
+        direct = region_text_target(
+            "百度极速版宝箱免费金币", r"^选\s*\d+\s*金币$", Rect(.08, .52, .47, .61),
+            strategy="宝箱免费选项", confidence=.65, mode="regex",
         )
         receipt = target(
             "百度极速版免费宝箱到账",
@@ -1213,7 +1178,6 @@ def create_plugin() -> ComposedAppPlugin:
             check_in_challenge_popup,
         ),
         max_dismissals=6,
-        check_after_entry=True,
     )
     # 签到先读取完成凭据；其他步骤再关闭结果层，避免遮住已达标红包。
     reward_task_page = replace(task_page, popups=(_completed_signin_panel(), *task_page.popups))
@@ -1237,10 +1201,13 @@ def create_plugin() -> ComposedAppPlugin:
             BaiduCheckInNavigator(spec, task_page),
         ).run,
     )
-    plugin = create_daily_plugin(
+    return create_daily_plugin(
         spec,
         navigation=navigation,
         tasks=tasks,
+        insertions=(StepInsertion("记录余额", StepDefinition(
+            "领取聚财基础金币", "领取聚财基础金币", coin_pool.run, task_scope=TaskScope.FULL_ONLY,
+        )),),
         ready_steps=lambda _: (StepDefinition(
             "领取已有内容红包", "领取已有达标内容红包", pending.run,
             recovery=navigation.recover_home, task_scope=TaskScope.FULL_ONLY,
@@ -1259,4 +1226,3 @@ def create_plugin() -> ComposedAppPlugin:
             ),
         ),
     )
-    return ComposedAppPlugin(spec, BaiduLiteWorkflowBuilder(plugin.workflow, coin_pool))

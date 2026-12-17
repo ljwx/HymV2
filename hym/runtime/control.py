@@ -39,7 +39,7 @@ class RemoteControlCoordinator:
             # otherwise consume the whole retry interval and trigger another
             # request on the very next rest tick.
             self._next_pause_poll_at = self._now_seconds() + self.retry_interval_seconds
-            return None
+            return self._last_control_state
         self._next_pause_poll_at = self._now_seconds() + self.poll_interval_seconds
         self._last_control_state = state
         return state
@@ -79,12 +79,17 @@ class RemoteControlCoordinator:
             except Exception as error:
                 self._remember_error(error)
                 continue
+            self._last_control_state = state
+            if state.desired_state == "stopped":
+                self._next_pause_poll_at = self._now_seconds() + self.poll_interval_seconds
+                return "stopped"
             if not state.pause_requested and state.desired_state != "paused":
                 self._next_pause_poll_at = self._now_seconds() + self.poll_interval_seconds
                 return "manual"
             if state.pause_until_ms is not None:
                 deadline_ms = min(deadline_ms, state.pause_until_ms)
         self._next_pause_poll_at = self._now_seconds() + self.poll_interval_seconds
+        self._last_control_state = None
         return "timeout"
 
     def claim_command(self, *, force: bool = False) -> RemoteCommand | None:
@@ -161,6 +166,35 @@ class DeviceControlRuntime:
         self.emit_error(uuid4().hex)
         return command
 
+    def serve(self, *, session: Any, run_cycle: Callable[..., str], loop_interval_seconds: float) -> None:
+        """远程模式只执行队列命令。停止期间仍允许独立的设备控制。"""
+        while True:
+            state = self.poll_control()
+            if state is not None and state.desired_state == "paused":
+                reason = self.wait(state)
+                self.report_state("stopped" if reason == "stopped" else "idle")
+                continue
+            stopped = state is not None and state.desired_state == "stopped"
+            self.report_state("stopped" if stopped else "idle")
+            command = self.claim_command()
+            if command is None:
+                self.coordinator.clock.sleep(self.coordinator.poll_interval_seconds)
+                continue
+            if stopped and command.scope not in {
+                TaskScope.DEVICE_VOLUME, TaskScope.SCREEN_BRIGHTNESS, TaskScope.DEVICE_HOME,
+                TaskScope.DEVICE_LOCK, TaskScope.DEVICE_UNLOCK,
+            }:
+                self.coordinator.complete_command(
+                    command, succeeded=False, message="设备已停止，请先恢复后再执行任务",
+                )
+                continue
+            if not stopped:
+                self.report_state("running")
+            self.run_command(
+                command, session=session, run_cycle=run_cycle, loop_interval_seconds=loop_interval_seconds,
+            )
+            self.poll_control(force=True)
+
     def run_command(
         self,
         command: RemoteCommand,
@@ -179,6 +213,16 @@ class DeviceControlRuntime:
         message = ""
         app_ids = {command.app_id} if command.app_id else None
         for round_index in range(command.rounds):
+            if round_index:
+                state = self.poll_control(force=True)
+                if state is not None and (
+                    state.desired_state == "stopped"
+                    or (state.desired_state == "paused" and self.wait(state) == "stopped")
+                ):
+                    self.report_state("stopped")
+                    message = "任务已按停止指令终止"
+                    statuses.append("cancelled")
+                    break
             if not session.connect():
                 message = "设备连接失败"
                 statuses.append("failed")
@@ -311,7 +355,7 @@ class DeviceControlRuntime:
         *,
         trace_id: str | None = None,
         context: AppContext | None = None,
-    ) -> None:
+    ) -> str:
         if context is not None:
             context.actions.press(SystemKey.HOME)
             context.emit(
@@ -330,6 +374,8 @@ class DeviceControlRuntime:
                 status="waiting",
             )
         reason = self.coordinator.wait_for_resume(state)
+        if reason == "stopped":
+            return reason
         self.coordinator.report_state("running", force=True)
         message = "收到继续指令，恢复执行" if reason == "manual" else "暂停达到 45 分钟，自动恢复执行"
         if context is not None:
@@ -352,6 +398,7 @@ class DeviceControlRuntime:
             context.trace_id if context is not None else trace_id or uuid4().hex,
             context=context,
         )
+        return reason
 
     def state_from(self, request: InterruptionRequest) -> DeviceControlState:
         return DeviceControlState(

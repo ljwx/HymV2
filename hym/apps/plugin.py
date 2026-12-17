@@ -4,7 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
-from hym.apps.daily import DailyTaskSet, DailyWorkflowBuilder, ExtraStepFactory, TaskHandler
+from hym.apps.daily import DailyTaskSet, DailyWorkflowBuilder, ExtraStepFactory, StepInsertion, TaskHandler
 from hym.apps.specs import AppSpec, AudioContentSpec, NewsContentSpec, VideoContentSpec
 from hym.core.models import WorkflowResult
 from hym.runtime.audio import AudioContentTask, DefaultAudioPlayback
@@ -65,6 +65,7 @@ def create_daily_plugin(
     extra_steps: ExtraStepFactory | None = None,
     cleanup_steps: ExtraStepFactory | None = None,
     ready_steps: ExtraStepFactory | None = None,
+    insertions: tuple[StepInsertion, ...] = (),
 ) -> ComposedAppPlugin:
     """按需组合现有任务；特殊 App 可以替换单项任务或整个工作流。"""
 
@@ -87,6 +88,7 @@ def create_daily_plugin(
         extra_steps=extra_steps,
         cleanup_steps=cleanup_steps,
         ready_steps=ready_steps,
+        insertions=insertions,
     )
     return ComposedAppPlugin(spec, workflow)
 

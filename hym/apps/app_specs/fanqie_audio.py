@@ -44,13 +44,14 @@ from hym.apps.targets import (
     text_locator,
 )
 from hym.core.control import TaskScope
-from hym.core.models import AppIdentity, Point, Rect, SystemKey, UiTreeSource, WorkflowStatus
+from hym.core.models import AppIdentity, Point, Rect, UiTreeSource, WorkflowStatus
 from hym.core.pages import ObservationProfile, PageSpec
 from hym.runtime.ads import AdStateMachine
 from hym.runtime.reward_policy import efficiency_enabled
-from hym.runtime.audio import AudioContentTask
+from hym.runtime.audio import AudioContentTask, stop_audio_step
 from hym.runtime.context import AppContext
 from hym.runtime.navigation import NavigationController
+from hym.runtime.rewards.direct import tap_and_return
 from hym.runtime.workflow import StepDefinition, StepOutcome
 
 
@@ -329,17 +330,6 @@ class FanqieAudioPlayback:
 
 
 @dataclass(frozen=True, slots=True)
-class FanqieAudioStopTask:
-    app: AppIdentity
-
-    def run(self, context: AppContext) -> StepOutcome:
-        result = context.session.stop_app(self.app)
-        if not result.succeeded:
-            return StepOutcome.failure(f"停止番茄畅听失败: {result.message}")
-        return StepOutcome.success("番茄畅听已停止，后台音频已结束")
-
-
-@dataclass(frozen=True, slots=True)
 class FanqieAudioTaskPageNavigator:
     """效率模式关闭营销遮挡，独立广告任务负责有预算的观看。"""
 
@@ -431,15 +421,11 @@ class FanqieAudioClaimTask:
         for claim_target in claim_targets:
             if not self.task_page(context):
                 break
-            if context.actions.tap_target(claim_target, timeout=1.5):
+            if tap_and_return(context, claim_target, timeout=1.5):
                 claimed.append(claim_target.target_id)
-                context.timing.operation_delay()
-                # 领取结果层文案会变化，返回后再由任务页导航恢复。
-                context.actions.press(SystemKey.BACK)
-                context.timing.operation_delay()
         if not claimed:
             return StepOutcome.skipped("当前没有可领取的听书奖励")
-        return StepOutcome.success("听书奖励领取完成", claimed_targets=claimed)
+        return StepOutcome.success("听书奖励已提交，到账未核实", claimed_targets=claimed, reward_state="unconfirmed")
 
 
 def create_plugin() -> ComposedAppPlugin:
@@ -473,7 +459,6 @@ def create_plugin() -> ComposedAppPlugin:
         TaskPagePopupNavigator(
             navigation,
             (task_popup, claim_popup),
-            check_after_entry=True,
         ),
     )
     content = AudioContentTask(
@@ -482,7 +467,7 @@ def create_plugin() -> ComposedAppPlugin:
         navigation,
         FanqieAudioPlayback(),
     )
-    stop = FanqieAudioStopTask(spec.identity)
+    stop = stop_audio_step(spec.identity, "番茄畅听")
     return create_daily_plugin(
         spec,
         navigation=navigation,
@@ -497,15 +482,5 @@ def create_plugin() -> ComposedAppPlugin:
                 task_scope=TaskScope.FULL_ONLY,
             ),
         ),
-        cleanup_steps=lambda _: (
-            StepDefinition(
-                "停止应用",
-                "停止番茄畅听",
-                stop.run,
-                max_attempts=2,
-                capture_on_failure=False,
-                allow_interruption_after=False,
-                task_scope=TaskScope.CLEANUP,
-            ),
-        ),
+        cleanup_steps=lambda _: (stop,),
     )

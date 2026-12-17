@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import traceback
-from typing import Any, Callable, Sequence
+from typing import TYPE_CHECKING, Callable, Sequence
 
 from hym.core.events import EventLevel
 from hym.core.models import SystemKey
 
+if TYPE_CHECKING:
+    from hym.runtime.cycle_plan import AppJob
 
-def finish_cycle(session, jobs: Sequence[Any], trace_id: str, emit_worker: Callable[..., None]) -> int:
+
+def finish_cycle(session, jobs: Sequence[AppJob], trace_id: str, emit_worker: Callable[..., None]) -> int:
     """停止本轮应用并锁屏；失败只计为一处收尾异常。"""
 
     failed: list[str] = []
@@ -45,7 +48,7 @@ def finish_cycle(session, jobs: Sequence[Any], trace_id: str, emit_worker: Calla
     return int(bool(failed))
 
 
-def record_unhandled_app_error(job: Any, error: Exception) -> None:
+def record_unhandled_app_error(job: AppJob, error: Exception) -> None:
     context = job.context
     stack = traceback.format_exc()
     artifacts = context.diagnostics.capture(
@@ -71,7 +74,7 @@ def record_unhandled_app_error(job: Any, error: Exception) -> None:
     )
 
 
-def next_pending_index(jobs: Sequence[Any], current_index: int) -> int | None:
+def next_pending_index(jobs: Sequence[AppJob], current_index: int) -> int | None:
     for offset in range(1, len(jobs) + 1):
         index = (current_index + offset) % len(jobs)
         if not jobs[index].completed:
@@ -81,7 +84,7 @@ def next_pending_index(jobs: Sequence[Any], current_index: int) -> int | None:
 
 def rest_before_next_app(
     clock,
-    jobs: Sequence[Any],
+    jobs: Sequence[AppJob],
     current_index: int,
     *,
     on_tick: Callable[[], bool] | None = None,

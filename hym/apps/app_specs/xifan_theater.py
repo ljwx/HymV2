@@ -48,7 +48,6 @@ from hym.core.models import (
     AppIdentity,
     Point,
     Rect,
-    SystemKey,
     UiTreeSource,
     WorkflowStatus,
 )
@@ -56,6 +55,7 @@ from hym.core.pages import ObservationProfile, PageSpec
 from hym.runtime.context import AppContext, DailyActionStatus
 from hym.runtime.navigation import NavigationController
 from hym.runtime.rewards import BalanceTask, CheckInTask
+from hym.runtime.rewards.direct import tap_and_return
 from hym.runtime.workflow import StepDefinition, StepOutcome
 
 
@@ -309,18 +309,15 @@ class XifanDirectRewardTask:
             default_stddev=0.3,
         )
         for attempt in range(claim_limit):
-            if context.actions.tap_target(reward, timeout=1.0):
+            if tap_and_return(context, reward, timeout=1.0):
                 claimed += 1
-                context.timing.operation_delay()
-                context.actions.press(SystemKey.BACK)
-                context.timing.operation_delay()
                 continue
             if attempt < claim_limit - 1:
                 context.actions.swipe_up()
                 context.timing.operation_delay()
         if claimed == 0:
             return StepOutcome.skipped("当前没有已达标的直接金币奖励")
-        return StepOutcome.success("喜番直接金币奖励领取完成", claimed_count=claimed)
+        return StepOutcome.success("喜番直接金币已提交，到账未核实", claimed_count=claimed, reward_state="unconfirmed")
 
 
 @dataclass(frozen=True, slots=True)

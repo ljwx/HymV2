@@ -505,7 +505,6 @@ def create_hongguo_plugin(spec: AppSpec) -> ComposedAppPlugin:
     task_page = TaskPagePopupNavigator(
         navigation,
         spec.navigation.home_intercepts,
-        check_after_entry=True,
     )
     tasks = create_daily_task_set(
         spec,

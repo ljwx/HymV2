@@ -51,7 +51,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 
 from hym.apps.app_specs.common import FRAME, GROUP, IMAGE, RECYCLER, text_target
-from hym.apps.daily import DailyWorkflowBuilder
+from hym.apps.daily import StepInsertion
 from hym.apps.plugin import ComposedAppPlugin, create_daily_plugin, create_daily_task_set
 from hym.apps.specs import (
     AdSpec,
@@ -68,6 +68,7 @@ from hym.apps.specs import (
     WithdrawalSpec,
 )
 from hym.apps.targets import (
+    region_text_target,
     activity_locator,
     coordinate_locator,
     desc_locator,
@@ -86,8 +87,10 @@ from hym.core.pages import ObservationProfile, PageSpec
 from hym.core.targets import LocatorKind, LocatorSpec
 from hym.runtime.context import AppContext, DailyActionStatus
 from hym.runtime.navigation import NavigationController
-from hym.runtime.rewards import BalanceTask, CheckInTask, _confirmation_grace_elapsed
+from hym.runtime.rewards import BalanceTask, CheckInTask
+from hym.runtime.rewards.check_in import confirmation_grace_elapsed
 from hym.runtime.navigation_budget import navigation_operation
+from hym.runtime.rewards.direct import submit_daily_once
 from hym.runtime.workflow import StepDefinition, StepOutcome
 
 
@@ -111,12 +114,9 @@ def _regular_signin_panel():
 
 
 def _regular_signin_claim():
-    return target(
-        "抖音常规签到领取按钮",
-        regex_locator("常规签到领取文本", r"^签到领(?:\s*\d+)?$",
-                      region=Rect(.18, .58, .82, .65)),
-        ocr_locator("常规签到领取OCR", r"^签到领(?:\s*\d+)?$", mode="regex",
-                    region=Rect(.18, .58, .82, .65), confidence=.65),
+    return region_text_target(
+        "抖音常规签到领取按钮", r"^签到领(?:\s*\d+)?$", Rect(.18, .58, .82, .65),
+        strategy="常规签到领取", confidence=.65, mode="regex",
     )
 
 
@@ -152,11 +152,9 @@ def _restore_task_list_top(context, spec=None):
 def _expanded_group_coupon_popup():
     """旧机新版大卡片；不复用较矮卡片的关闭坐标。"""
     return PopupDismissSpec(
-        marker=target(
-            "抖音大卡片团购超值券弹窗",
-            text_locator("大卡片团购券名称文本", "团购超值券", region=Rect(.53, .26, .80, .29)),
-            ocr_locator("大卡片团购券名称OCR", "团购超值券", mode="exact",
-                        region=Rect(.53, .26, .80, .29), confidence=.65),
+        marker=region_text_target(
+            "抖音大卡片团购超值券弹窗", "团购超值券", Rect(.53, .26, .80, .29),
+            strategy="大卡片团购券名称", confidence=.65,
         ),
         close_target=target(
             "抖音关闭大卡片团购超值券",
@@ -747,12 +745,9 @@ def douyin_spec() -> AppSpec:
             max_transitions=6,
             # 冷启动可能先展示昨日缓存的“明天领”；只用当前明确的去签到按钮反证。
             revalidate_cached=True,
-            not_done_targets=(target(
-                "抖音新人签到仍可领取",
-                text_locator("新人任务去签到反证文本", "去签到",
-                             region=Rect(.70, .50, .98, .75)),
-                ocr_locator("新人任务去签到反证OCR", "去签到", mode="exact",
-                            region=Rect(.70, .50, .98, .75), confidence=.65),
+            not_done_targets=(region_text_target(
+                "抖音新人签到仍可领取", "去签到", Rect(.70, .50, .98, .75),
+                strategy="新人任务去签到反证", confidence=.65,
             ),),
         ),
 
@@ -1012,17 +1007,13 @@ class DouyinRegularCheckInTask:
         if not recent_search:
             _restore_task_list_top(context, self.spec)
         panel, claim = _regular_signin_panel(), _regular_signin_claim()
-        row = target(
-            "抖音常规签到任务行",
-            text_locator("常规签到行标题文本", "签到", region=Rect(.12, .12, .41, .92)),
-            ocr_locator("常规签到行标题OCR", "签到", mode="exact",
-                        region=Rect(.12, .12, .41, .92), confidence=.65),
+        row = region_text_target(
+            "抖音常规签到任务行", "签到", Rect(.12, .12, .41, .92),
+            strategy="常规签到行标题", confidence=.65,
         )
-        entry = target(
-            "抖音常规签到行去签到",
-            text_locator("常规签到行去签到文本", "去签到", region=Rect(.70, .12, .98, .92)),
-            ocr_locator("常规签到行去签到OCR", "去签到", mode="exact",
-                        region=Rect(.70, .12, .98, .92), confidence=.65),
+        entry = region_text_target(
+            "抖音常规签到行去签到", "去签到", Rect(.70, .12, .98, .92),
+            strategy="常规签到行去签到", confidence=.65,
         )
         observation = None
         search_swipes = max(0, min(3, int(context.option("regular_check_in_search_swipes", 3))))
@@ -1079,10 +1070,9 @@ class DouyinRegularCheckInTask:
                      data={"action_id": action, "strategy_id": button.target.strategy_id,
                            "point": {"x": button.target.point.x, "y": button.target.point.y},
                            "evidence": button.target.evidence}, artifacts=artifacts)
-        context.mark_daily_action(action, DailyActionStatus.PENDING_CONFIRMATION,
-                                  workflow_id="daily", step_id="领取常规签到")
-        if not context.actions.tap_resolved(button.target):
-            context.mark_daily_action(action, DailyActionStatus.UNCERTAIN)
+        if not submit_daily_once(
+            context, action, button.target, workflow_id="daily", step_id="领取常规签到",
+        ):
             return StepOutcome.unconfirmed("常规签到领取结果不明")
         return self._confirm(context)
 
@@ -1119,22 +1109,6 @@ class DouyinRegularCheckInTask:
         return StepOutcome.success("常规签到完成，钱包天天金币记录独立保留")
 
 
-@dataclass(frozen=True, slots=True)
-class DouyinWorkflowBuilder:
-    base: DailyWorkflowBuilder
-
-    @property
-    def tasks(self):
-        return self.base.tasks
-
-    def build(self, context):
-        definition = self.base.build(context)
-        steps = list(definition.steps)
-        regular = next(step for step in steps if step.step_id == "领取常规签到")
-        steps.remove(regular)
-        steps.insert(next(i for i, step in enumerate(steps) if step.step_id == "每日签到"), regular)
-        return replace(definition, steps=tuple(steps))
-
 
 @dataclass(frozen=True, slots=True)
 class DouyinCheckInTask(CheckInTask):
@@ -1144,7 +1118,7 @@ class DouyinCheckInTask(CheckInTask):
         state = CheckInTask._match_state(self, context, spec, stages, observation, committed=committed)
         if (state is not None or not committed or observation is None
                 or observation.activity.package_name != self.app_spec.identity.package_name
-                or not _confirmation_grace_elapsed(context)):
+                or not confirmation_grace_elapsed(context)):
             return state
         if any(p.marker is not None and context.actions.resolve_in(p.marker, observation).found
                for p in self.app_spec.navigation.task_intercepts):
@@ -1159,10 +1133,10 @@ class DouyinCheckInTask(CheckInTask):
                             for index, crop in enumerate(crops)),
                           ocr_locator(name + "OCR", text, mode="exact", region=region, confidence=.65))
         pending = exact("抖音钱包今日仍可领", "今日可领", Rect(.05, .20, .46, .43))
-        amount = target("抖音钱包今日正数金币",
-                        regex_locator("今日正数金币文本", r"^[1-9]\d*$", region=Rect(.28, .20, .46, .43)),
-                        ocr_locator("今日正数金币OCR", r"^[1-9]\d*$", mode="regex",
-                                    region=Rect(.28, .20, .46, .43), confidence=.65))
+        amount = region_text_target(
+            "抖音钱包今日正数金币", r"^[1-9]\d*$", Rect(.28, .20, .46, .43),
+            strategy="今日正数金币", confidence=.65, mode="regex",
+        )
         # 原图宽裁剪会把相邻“去实名”和收益箭头合并进标题；局部仍要求完整文字。
         markers = (exact("抖音钱包标题", "我的钱包", Rect(.05, .03, .55, .12),
                          crops=(Rect(.10, .045, .32, .085),)),
@@ -1201,20 +1175,9 @@ class DouyinPendingWatchRewardTask:
         if not self.go_task_page(context):
             return StepOutcome.failure("领取看视频奖励时无法进入任务页")
         _restore_task_list_top(context, getattr(self.go_task_page, "spec", None))
-        claim = target(
-            "抖音新人看视频待领奖励",
-            text_locator(
-                "新人看视频立即领取文本",
-                "立即领取",
-                region=Rect(0.65, 0.23, 0.98, 0.38),
-            ),
-            ocr_locator(
-                "新人看视频立即领取OCR",
-                "立即领取",
-                mode="exact",
-                region=Rect(0.65, 0.23, 0.98, 0.38),
-                confidence=0.45,
-            ),
+        claim = region_text_target(
+            "抖音新人看视频待领奖励", "立即领取", Rect(0.65, 0.23, 0.98, 0.38),
+            strategy="新人看视频立即领取", confidence=0.45,
         )
         if not context.actions.tap_target(claim, timeout=2.0):
             return StepOutcome.skipped("当前没有已达标的新人看视频奖励")
@@ -1278,13 +1241,14 @@ def create_plugin() -> ComposedAppPlugin:
     tasks = replace(tasks, check_in=DouyinCheckInTask(spec, task_page).run,
                     balance=BalanceTask(spec, DouyinBalancePageNavigator(task_page)).run)
     regular = DouyinRegularCheckInTask(spec, task_page)
-    plugin = create_daily_plugin(
+    return create_daily_plugin(
         spec,
         navigation=navigation,
         tasks=tasks,
-        ready_steps=lambda _: (StepDefinition(
+        insertions=(StepInsertion("每日签到", StepDefinition(
             "领取常规签到", "领取常规签到", regular.run, task_scope=TaskScope.CHECK_IN,
-        ), StepDefinition(
+        )),),
+        ready_steps=lambda _: (StepDefinition(
             "领取已有看视频奖励", "领取已有达标看视频奖励", pending_watch_reward.run,
             recovery=navigation.recover_home, task_scope=TaskScope.FULL_ONLY,
         ),),
@@ -1298,4 +1262,3 @@ def create_plugin() -> ComposedAppPlugin:
             ),
         ),
     )
-    return ComposedAppPlugin(spec, DouyinWorkflowBuilder(plugin.workflow))

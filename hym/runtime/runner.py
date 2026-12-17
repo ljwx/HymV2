@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -24,7 +24,7 @@ from hym.core.events import (
     AutomationEvent,
     EventLevel,
 )
-from hym.core.models import SystemKey, WorkflowStatus
+from hym.core.models import StepResult, SystemKey
 from hym.core.pages import ObservationProfile
 from hym.core.ports import DeviceFactoryPort, LocatorPort, RemoteControlPort
 from hym.core.randomness import bounded_normal
@@ -34,6 +34,8 @@ from hym.runtime.actions import ActionController
 from hym.runtime.behavior import BehaviorTiming
 from hym.runtime.context import AppContext
 from hym.runtime.control import DeviceControlRuntime, RemoteControlCoordinator
+from hym.runtime.cycle_plan import AppJob, CyclePlanner
+from hym.runtime.cycle_summary import CycleSummary
 from hym.runtime.cycle_support import (
     finish_cycle,
     next_pending_index,
@@ -52,7 +54,7 @@ from hym.runtime.lease import DeviceBusyError, DeviceLease
 from hym.runtime.schedule import DailyAppScheduler
 from hym.runtime.session import DeviceSession
 from hym.runtime.safety import AppRiskDetected, detect_app_risk, risk_block_is_active
-from hym.runtime.workflow import WorkflowExecution, WorkflowExecutor
+from hym.runtime.workflow import WorkflowExecutor
 
 
 def run_device_from_config(
@@ -105,17 +107,6 @@ def clear_app_risk_blocks(
         state.set(f"{device_id}:{app_id}", "runtime:risk_block", None)
         print(f"已清除风险熔断: {app_id}", flush=True)
     return 0
-
-
-@dataclass(slots=True)
-class _AppJob:
-    settings: AppRunSettings
-    plugin: AppPlugin
-    context: AppContext
-    execution: WorkflowExecution
-    started: bool = False
-    suspended: bool = False
-    completed: bool = False
 
 
 class DeviceWorker:
@@ -215,91 +206,20 @@ class DeviceWorker:
                     finally:
                         self.session.close()
 
-                next_cycle_at = self.clock.now().timestamp()
-                if self.remote_runtime:
-                    self.remote_runtime.report_state("idle", force=True)
-                while True:
-                    trace_id = uuid4().hex
-                    control = self.remote_runtime.poll_control() if self.remote_runtime else None
-                    if control is not None:
-                        if control.desired_state == "stopped":
-                            self.remote_runtime.report_state("stopped")
-                            command = self.remote_runtime.claim_command()
-                            if command is not None:
-                                if command.scope in {
-                                    TaskScope.DEVICE_VOLUME,
-                                    TaskScope.SCREEN_BRIGHTNESS,
-                                    TaskScope.DEVICE_HOME,
-                                    TaskScope.DEVICE_LOCK,
-                                    TaskScope.DEVICE_UNLOCK,
-                                }:
-                                    self.remote_runtime.run_command(
-                                        command,
-                                        session=self.session,
-                                        run_cycle=self._run_cycle,
-                                        loop_interval_seconds=self.settings.loop_interval_seconds,
-                                    )
-                                else:
-                                    self.remote_control.complete_command(
-                                        command,
-                                        succeeded=False,
-                                        message="设备已停止，请先恢复后再执行任务",
-                                    )
-                                self.remote_runtime.report_state("stopped", force=True)
-                                continue
-                            self.clock.sleep(self.settings.reporting.control_poll_interval_seconds)
-                            continue
-                        if control.desired_state == "paused":
-                            self.remote_runtime.wait(control, trace_id=trace_id)
-                            self.remote_runtime.report_state("idle")
-                            continue
-                        self.remote_runtime.report_state("idle")
-
-                    command = self.remote_runtime.claim_command() if self.remote_runtime else None
-                    if command is not None:
-                        self.remote_runtime.report_state("running")
-                        self.remote_runtime.run_command(
-                            command,
-                            session=self.session,
-                            run_cycle=self._run_cycle,
-                            loop_interval_seconds=self.settings.loop_interval_seconds,
-                        )
-                        after = self.remote_runtime.poll_control(force=True)
-                        self.remote_runtime.report_state(
-                            "stopped" if after is not None and after.desired_state == "stopped" else "idle"
-                        )
-                        next_cycle_at = self.clock.now().timestamp() + self.settings.loop_interval_seconds
-                        continue
-
-                    # 启用远程控制时，running 表示设备可接单；具体任务必须由命令队列触发。
-                    if self.remote_runtime is not None:
-                        self.clock.sleep(self.settings.reporting.control_poll_interval_seconds)
-                        continue
-
-                    now = self.clock.now().timestamp()
-                    if now >= next_cycle_at:
-                        if not self.session.connect():
-                            return 2
-                        try:
-                            if self.remote_runtime:
-                                self.remote_runtime.report_state("running")
-                            self._run_cycle()
-                        finally:
-                            self.session.close()
-                            if self.remote_runtime:
-                                after = self.remote_runtime.poll_control(force=True)
-                                self.remote_runtime.report_state(
-                                    "stopped" if after is not None and after.desired_state == "stopped" else "idle"
-                                )
-                        next_cycle_at = self.clock.now().timestamp() + self.settings.loop_interval_seconds
-                        continue
-
-                    poll_seconds = (
-                        self.settings.reporting.control_poll_interval_seconds
-                        if self.remote_runtime is not None
-                        else self.settings.loop_interval_seconds
+                if self.remote_runtime is not None:
+                    self.remote_runtime.serve(
+                        session=self.session, run_cycle=self._run_cycle,
+                        loop_interval_seconds=self.settings.loop_interval_seconds,
                     )
-                    self.clock.sleep(min(poll_seconds, max(0.0, next_cycle_at - now)))
+                    return 0
+                while True:
+                    if not self.session.connect():
+                        return 2
+                    try:
+                        self._run_cycle()
+                    finally:
+                        self.session.close()
+                    self.clock.sleep(self.settings.loop_interval_seconds)
         except DeviceBusyError as error:
             trace_id = uuid4().hex
             self._emit_worker_event(
@@ -435,492 +355,165 @@ class DeviceWorker:
         sequential: bool = False,
     ) -> str:
         trace_id = uuid4().hex
-        jobs: list[_AppJob] = []
-        try:
-            return self._execute_cycle(
-                trace_id, jobs, app_ids=app_ids, task_scope=task_scope,
-                force=force, sequential=sequential,
-            )
-        except KeyboardInterrupt:
-            # SIGINT 仍向上退出；先在会话与设备租约关闭前执行同一收尾。
-            # 不完成中断的 App，也不清空已经落盘的业务提交记录。
-            try:
-                self._finish_cycle(jobs, trace_id)
-            except Exception as error:
-                self._emit_worker_event(
-                    trace_id, "runtime.cycle.cleanup.failed", "中断收尾失败", str(error),
-                    level=EventLevel.ERROR, status="failed",
-                )
-            self._emit_worker_event(
-                trace_id, "runtime.cycle.stopped", "执行轮次已停止",
-                "收到中断信号，已结束业务并执行收尾", status="cancelled",
-                data={"reason": "keyboard_interrupt"},
-            )
-            raise
-
-    def _execute_cycle(
-        self, trace_id: str, jobs: list[_AppJob], *, app_ids: set[str] | None,
-        task_scope: TaskScope, force: bool, sequential: bool,
-    ) -> str:
-        cycle_started = self.clock.now()
+        summary = CycleSummary(self.clock.now())
         self._cycle_stopped = False
-        self._cycle_business_date = self.clock.now().astimezone().date()
+        self._cycle_business_date = summary.started_at.astimezone().date()
         self._emit_worker_event(
-            trace_id,
-            "runtime.cycle.started",
-            "执行轮次开始",
-            "开始新一轮设备任务",
-            status="started",
+            trace_id, "runtime.cycle.started", "执行轮次开始", "开始新一轮设备任务", status="started",
         )
-        unlock_result = self.session.unlock()
-        if not unlock_result.succeeded:
-            message = unlock_result.message or "未知原因"
+        unlock = self.session.unlock()
+        if not unlock.succeeded:
             self._emit_worker_event(
-                trace_id,
-                "runtime.cycle.prepare.failed",
-                "轮次准备失败",
-                f"设备解锁失败，取消本轮任务: {message}",
-                level=EventLevel.ERROR,
-                status="failed",
+                trace_id, "runtime.cycle.prepare.failed", "轮次准备失败",
+                f"设备解锁失败，取消本轮任务: {unlock.message or '未知原因'}",
+                level=EventLevel.ERROR, status="failed",
             )
+            summary.issues += 1
             self._emit_worker_event(
-                trace_id,
-                "runtime.cycle.finished",
-                "执行轮次结束",
-                "本轮设备任务未开始，设备解锁失败",
-                level=EventLevel.ERROR,
-                status="failed",
-                data={
-                    "duration_ms": max(0, int((self.clock.now() - cycle_started).total_seconds() * 1000)),
-                    "app_succeeded": 0,
-                    "issue_count": 1,
-                },
+                trace_id, "runtime.cycle.finished", "执行轮次结束", "本轮设备任务未开始，设备解锁失败",
+                level=EventLevel.ERROR, status="failed", data=summary.fields(self.clock.now()),
             )
             return "failed"
-        self._emit_worker_event(
-            trace_id,
-            "runtime.cycle.prepare.finished",
-            "轮次准备完成",
-            "设备已解锁，准备执行应用任务",
-            status="success",
-        )
-        executor = WorkflowExecutor()
-        interruption_policy = InterruptionPolicy(
-            self.settings.interruptions,
-            self.clock,
-            self.random,
-        )
-        issue_count = 0
-        successful_app_count = 0
-        already_done_app_count = 0
-        skipped_app_count = 0
-        partial_app_count = 0
-        failed_app_count = 0
-        step_success_count = 0
-        step_already_done_count = 0
-        step_skipped_count = 0
-        step_partial_count = 0
-        step_failed_count = 0
-        safety = getattr(self.settings, "safety", SafetySettings())
-        for app_settings in self.device_settings.apps:
-            if not app_settings.enabled:
-                continue
-            if app_ids is not None and app_settings.app_id not in app_ids:
-                continue
-            if app_settings.flow_steps is not None and not any(step.enabled for step in app_settings.flow_steps):
-                self._emit_worker_event(
-                    trace_id, "app.flow.disabled", "应用流程已停用",
-                    f"{app_settings.app_id} 没有启用的业务步骤，跳过本轮",
-                    status="skipped", app_id=app_settings.app_id,
-                )
-                skipped_app_count += 1
-                continue
-            namespace = f"{self.session.descriptor.device_id}:{app_settings.app_id}"
-            risk_block = self.state.get(namespace, "runtime:risk_block", None)
-            if safety.enabled and risk_block_is_active(risk_block, self.clock.now()):
-                self._emit_worker_event(
-                    trace_id,
-                    "app.risk.blocked",
-                    "应用已被风险熔断",
-                    (f"{app_settings.app_id} 服务繁忙冷却尚未结束"
-                     if risk_block.get("requires_manual_clear") is False
-                     else f"{app_settings.app_id} 已冻结，需人工确认后清除风险块"),
-                    level=EventLevel.ERROR,
-                    status="blocked",
-                    app_id=app_settings.app_id,
-                    data=risk_block,
-                )
-                issue_count += 1
-                failed_app_count += 1
-                continue
-            run_key = f"safety:{self._cycle_business_date.isoformat()}:run_count"
-            run_record = self.state.get(namespace, run_key, {})
-            run_count = int(run_record.get("count", 0)) if isinstance(run_record, dict) else 0
-            configured_run_limit = int(
-                app_settings.options.get("daily_run_limit", safety.daily_run_limit)
-            )
-            run_limit = min(max(1, configured_run_limit), safety.daily_run_limit)
-            if safety.enabled and run_count >= run_limit:
-                self._emit_worker_event(
-                    trace_id,
-                    "app.safety.daily_limit_reached",
-                    "应用每日运行上限",
-                    f"{app_settings.app_id} 今天已运行 {run_count} 次，跳过本轮",
-                    level=EventLevel.WARNING,
-                    status="skipped",
-                    app_id=app_settings.app_id,
-                    data={"run_count": run_count, "run_limit": run_limit},
-                )
-                issue_count += 1
-                skipped_app_count += 1
-                continue
-            scheduler = getattr(self, "scheduler", None)
-            if (
-                not force
-                and scheduler is not None
-                and not scheduler.is_due(app_settings.app_id, app_settings.options)
-            ):
-                continue
-            plugin = self.registry.get(app_settings.app_id)
-            if plugin is None:
-                self._emit_worker_event(
-                    trace_id,
-                    "app.plugin.missing",
-                    "应用插件缺失",
-                    f"没有注册应用插件: {app_settings.app_id}",
-                    level=EventLevel.ERROR,
-                    status="failed",
-                    app_id=app_settings.app_id,
-                )
-                issue_count += 1
-                failed_app_count += 1
-                continue
-            if task_scope is TaskScope.AD_REWARD:
-                app_settings = replace(
-                    app_settings,
-                    options={**app_settings.options, "execute_ad_probability": 1.0},
-                )
-            context = self._create_context(trace_id, app_settings, plugin)
-            allow_random_interruption = (
-                not sequential and bool(context.option("allow_interruptions", True))
-            )
-            remote_runtime = getattr(self, "remote_runtime", None)
-            if remote_runtime is not None or allow_random_interruption:
-                context.safe_point_handler = (
-                    lambda checkpoint, data, current=context, allow_random=allow_random_interruption:
-                    remote_runtime.yield_at_safe_point(
-                        current, interruption_policy, checkpoint, data, allow_random=allow_random
-                    ) if remote_runtime is not None else interruption_policy.yield_if_requested(checkpoint, data)
-                )
-            try:
-                definition = plugin.build_workflow(context).for_scope(task_scope)
-            except ValueError as error:
-                context.emit(
-                    "app.task.unsupported",
-                    "任务类型不支持",
-                    str(error),
-                    level=EventLevel.WARNING,
-                    status="skipped",
-                )
-                issue_count += 1
-                skipped_app_count += 1
-                continue
-            jobs.append(
-                _AppJob(
-                    app_settings,
-                    plugin,
-                    context,
-                    executor.create(
-                        definition.workflow_id,
-                        definition.display_name,
-                        definition.steps,
-                    ),
-                )
-            )
 
-        if force and not jobs and not issue_count:
-            issue_count += 1
+        jobs: list[AppJob] = []
+        try:
             self._emit_worker_event(
-                trace_id,
-                "runtime.command.empty",
-                "控制任务无法执行",
-                "没有找到支持该任务范围的已启用应用",
-                level=EventLevel.ERROR,
-                status="failed",
+                trace_id, "runtime.cycle.prepare.finished", "轮次准备完成",
+                "设备已解锁，准备执行应用任务", status="success",
             )
-        current_index = self._next_pending_index(jobs, -1)
-        while current_index is not None:
-            job = jobs[current_index]
-            context = job.context
-            if not job.started:
-                job.started = True
-                context.start_run_budget()
-                if safety.enabled:
-                    namespace = context.namespace
-                    key = f"safety:{context.business_date.isoformat()}:run_count"
-                    record = self.state.get(namespace, key, {})
-                    count = int(record.get("count", 0)) if isinstance(record, dict) else 0
-                    self.state.set(
-                        namespace,
-                        key,
-                        {"count": count + 1, "last_started_at": self.clock.now().isoformat()},
-                    )
-                scheduler = getattr(self, "scheduler", None)
-                if scheduler is not None:
-                    scheduler.mark_started(job.settings.app_id, job.settings.options)
-                context.emit(
-                    "app.started",
-                    "应用任务开始",
-                    f"开始执行{job.plugin.spec.display_name}",
-                    status="started",
-                    data={"business_date": context.business_date.isoformat()},
-                )
-            elif job.suspended:
-                context.resume_run_budget()
-                executor.resume(context, job.execution)
-                job.suspended = False
-
+            interruptions = InterruptionPolicy(self.settings.interruptions, self.clock, self.random)
+            planner = CyclePlanner(
+                device_id=self.session.descriptor.device_id, registry=self.registry,
+                state=self.state, clock=self.clock, safety=getattr(self.settings, "safety", SafetySettings()),
+                scheduler=getattr(self, "scheduler", None), remote=getattr(self, "remote_runtime", None),
+                create_context=self._create_context, emit=self._emit_worker_event,
+            )
+            jobs = planner.build(
+                trace_id, self.device_settings.apps, summary, interruptions,
+                app_ids=app_ids, task_scope=task_scope, force=force, sequential=sequential,
+            )
+            disconnected = self._run_jobs(jobs, summary, interruptions, sequential=sequential)
+        except (KeyboardInterrupt, Exception) as error:
+            # 保留原始异常与待确认记录，在会话关闭前尽力锁屏。
             try:
+                self._finish_cycle(jobs, trace_id)
+            except Exception as cleanup_error:
+                self._emit_worker_event(
+                    trace_id, "runtime.cycle.cleanup.failed", "中断收尾失败", str(cleanup_error),
+                    level=EventLevel.ERROR, status="failed",
+                )
+            if isinstance(error, KeyboardInterrupt):
+                self._emit_worker_event(
+                    trace_id, "runtime.cycle.stopped", "执行轮次已停止",
+                    "收到中断信号，已结束业务并执行收尾", status="cancelled",
+                    data={"reason": "keyboard_interrupt"},
+                )
+            raise
+
+        if disconnected is not None:
+            summary.fail_app()
+            self._emit_worker_event(
+                trace_id, "runtime.cycle.finished", "执行轮次结束",
+                f"设备连接重试已耗尽，本轮在 {disconnected} 处终止",
+                level=EventLevel.ERROR, status="failed",
+                data={**summary.fields(self.clock.now()), "failed_app_id": disconnected,
+                      "reason": "device_connection_exhausted"},
+            )
+            return "failed"
+        if self._cycle_stopped:
+            self._emit_worker_event(
+                trace_id, "runtime.cycle.stopped", "执行轮次已停止",
+                "设备已在安全点停止所有任务", status="cancelled",
+            )
+            return "cancelled"
+        summary.issues += self._finish_cycle(jobs, trace_id)
+        status, level = summary.outcome()
+        self._emit_worker_event(
+            trace_id, "runtime.cycle.finished", "执行轮次结束",
+            f"本轮结束：{summary.apps.describe()}；步骤{summary.steps.describe()}",
+            level=level, status=status, data=summary.fields(self.clock.now()),
+        )
+        return status
+
+    def _run_jobs(
+        self, jobs: list[AppJob], summary: CycleSummary, interruptions: InterruptionPolicy,
+        *, sequential: bool,
+    ) -> str | None:
+        """推进工作流至完成或停止。连接耗尽时返回中断处的应用 ID。"""
+        executor = WorkflowExecutor()
+        index = next_pending_index(jobs, -1)
+        while index is not None:
+            job = jobs[index]
+            context = job.context
+            if getattr(self.session, "connection_exhausted", False):
+                return job.settings.app_id
+            request = None
+            try:
+                if not job.started:
+                    job.start(getattr(self.settings, "safety", SafetySettings()), getattr(self, "scheduler", None))
+                elif job.suspended:
+                    context.resume_run_budget()
+                    executor.resume(context, job.execution)
+                    job.suspended = False
                 result = executor.run_next(context, job.execution)
             except WorkflowYield as interruption:
-                executor.suspend(context, job.execution, interruption.request)
-                job.suspended = True
-                context.pause_run_budget()
-                current_index = self._handle_interruption(
-                    jobs,
-                    current_index,
-                    interruption.request,
-                )
-                continue
+                request = interruption.request
             except Exception as error:
                 context.pause_run_budget()
                 if getattr(self.session, "connection_exhausted", False):
-                    return self._finish_connection_lost_cycle(
-                        trace_id,
-                        cycle_started,
-                        job.settings.app_id,
-                        successful_app_count=successful_app_count,
-                        already_done_app_count=already_done_app_count,
-                        skipped_app_count=skipped_app_count,
-                        failed_app_count=failed_app_count,
-                    )
-                self._record_unhandled_app_error(job, error)
-                issue_count += 1
-                failed_app_count += 1
+                    return job.settings.app_id
+                record_unhandled_app_error(job, error)
+                summary.fail_app()
                 job.completed = True
-                self._finish_app(context, job.plugin.spec.identity)
-                current_index = self._rest_before_next_app(jobs, current_index)
-                continue
-
-            if getattr(self.session, "connection_exhausted", False):
-                context.pause_run_budget()
-                return self._finish_connection_lost_cycle(
-                    trace_id,
-                    cycle_started,
-                    job.settings.app_id,
-                    successful_app_count=successful_app_count,
-                    already_done_app_count=already_done_app_count,
-                    skipped_app_count=skipped_app_count,
-                    failed_app_count=failed_app_count,
-                )
-
-            remote_runtime = getattr(self, "remote_runtime", None)
-            pause_request = remote_runtime.pause_request(
-                "step.finished",
-                {
-                    "step_id": result.step_id if result is not None else None,
-                    "next_step_id": job.execution.next_step_id,
-                },
-                context=context,
-            ) if remote_runtime is not None else None
-            if pause_request is not None:
-                if job.execution.done:
-                    remote_runtime.wait(remote_runtime.state_from(pause_request), context=context)
-                else:
-                    executor.suspend(context, job.execution, pause_request)
-                    job.suspended = True
+            else:
+                # 已返回的步骤立即计数，即使稍后断连或该工作流被挂起。
+                if result is not None:
+                    summary.steps.record(result.status)
+                if getattr(self.session, "connection_exhausted", False):
                     context.pause_run_budget()
-                    current_index = self._handle_interruption(jobs, current_index, pause_request)
-                    continue
+                    return job.settings.app_id
+                request = self._step_interruption(job, result, interruptions, sequential)
+                if job.execution.done:
+                    workflow = executor.finish(context, job.execution)
+                    context.pause_run_budget()
+                    context.emit(
+                        "app.finished", "应用任务结束", f"{job.plugin.spec.display_name}本轮执行结束",
+                        status=workflow.status.value, data=summary.record_workflow(workflow),
+                    )
+                    job.completed = True
 
-            if job.execution.done:
-                workflow_result = executor.finish(context, job.execution)
-                context.pause_run_budget()
-                step_success_count += sum(
-                    step.status is WorkflowStatus.SUCCESS for step in workflow_result.steps
-                )
-                step_already_done_count += sum(
-                    step.status is WorkflowStatus.ALREADY_DONE for step in workflow_result.steps
-                )
-                step_skipped_count += sum(
-                    step.status is WorkflowStatus.SKIPPED for step in workflow_result.steps
-                )
-                step_partial_count += sum(
-                    step.status is WorkflowStatus.PARTIAL for step in workflow_result.steps
-                )
-                step_failed_count += sum(
-                    step.status not in {
-                        WorkflowStatus.SUCCESS,
-                        WorkflowStatus.ALREADY_DONE,
-                        WorkflowStatus.SKIPPED,
-                        WorkflowStatus.PARTIAL,
-                    }
-                    for step in workflow_result.steps
-                )
-                context.emit(
-                    "app.finished",
-                    "应用任务结束",
-                    f"{job.plugin.spec.display_name}本轮执行结束",
-                    status=workflow_result.status.value,
-                    data={
-                        "workflow_id": workflow_result.workflow_id,
-                        "duration_ms": max(
-                            0,
-                            int((workflow_result.finished_at - workflow_result.started_at).total_seconds() * 1000),
-                        ),
-                        "step_total": len(workflow_result.steps),
-                        "step_succeeded": sum(
-                            step.status in {WorkflowStatus.SUCCESS, WorkflowStatus.ALREADY_DONE}
-                            for step in workflow_result.steps
-                        ),
-                        "step_skipped": sum(
-                            step.status is WorkflowStatus.SKIPPED for step in workflow_result.steps
-                        ),
-                        "step_failed": sum(
-                            step.status not in {
-                                WorkflowStatus.SUCCESS,
-                                WorkflowStatus.ALREADY_DONE,
-                                WorkflowStatus.SKIPPED,
-                                WorkflowStatus.PARTIAL,
-                            }
-                            for step in workflow_result.steps
-                        ),
-                        "step_partial": sum(
-                            step.status is WorkflowStatus.PARTIAL for step in workflow_result.steps
-                        ),
-                    },
-                )
-                if workflow_result.status in {
-                    WorkflowStatus.SUCCESS,
-                }:
-                    successful_app_count += 1
-                elif workflow_result.status is WorkflowStatus.ALREADY_DONE:
-                    already_done_app_count += 1
-                elif workflow_result.status is WorkflowStatus.SKIPPED:
-                    skipped_app_count += 1
-                    issue_count += 1
-                elif workflow_result.status is WorkflowStatus.PARTIAL:
-                    partial_app_count += 1
-                    issue_count += 1
-                else:
-                    failed_app_count += 1
-                    issue_count += 1
-                job.completed = True
+            if job.completed:
+                if request is not None:
+                    self._handle_interruption(jobs, index, request)
+                    if self._cycle_stopped:
+                        break
                 self._finish_app(context, job.plugin.spec.identity)
-                current_index = self._rest_before_next_app(jobs, current_index)
-                continue
-
-            definition = job.execution.definition.steps[job.execution.next_index - 1]
-            request = None
-            if (
-                result is not None
-                and not sequential
-                and definition.allow_interruption_after
-                and bool(context.option("allow_interruptions", True))
-            ):
-                request = interruption_policy.request(
-                    "step.finished",
-                    {
-                        "step_id": result.step_id,
-                        "next_step_id": job.execution.next_step_id,
-                    },
-                )
-            if request is not None:
+                index = self._rest_before_next_app(jobs, index)
+            elif request is not None:
                 executor.suspend(context, job.execution, request)
                 job.suspended = True
                 context.pause_run_budget()
-                current_index = self._handle_interruption(jobs, current_index, request)
+                index = self._handle_interruption(jobs, index, request)
+        return None
 
-        if self._cycle_stopped:
-            self._emit_worker_event(
-                trace_id,
-                "runtime.cycle.stopped",
-                "执行轮次已停止",
-                "设备已在安全点停止所有任务",
-                status="cancelled",
-            )
-            return "cancelled"
-        issue_count += self._finish_cycle(jobs, trace_id)
-        cycle_status = "success"
-        cycle_level = EventLevel.INFO
-        if issue_count:
-            completed = successful_app_count + already_done_app_count
-            cycle_status = "partial" if completed or skipped_app_count or partial_app_count else "failed"
-            cycle_level = EventLevel.WARNING if cycle_status == "partial" else EventLevel.ERROR
-        completed = successful_app_count + already_done_app_count
-        self._emit_worker_event(
-            trace_id,
-            "runtime.cycle.finished",
-            "执行轮次结束",
-            (
-                f"本轮结束：成功 {successful_app_count}、已完成 {already_done_app_count}、"
-                f"跳过 {skipped_app_count}、部分完成 {partial_app_count}、失败 {failed_app_count}；"
-                f"步骤成功 {step_success_count}、已完成 {step_already_done_count}、"
-                f"跳过 {step_skipped_count}、部分完成 {step_partial_count}、失败 {step_failed_count}"
-            ),
-            level=cycle_level,
-            status=cycle_status,
-            data={
-                "duration_ms": max(0, int((self.clock.now() - cycle_started).total_seconds() * 1000)),
-                "app_succeeded": successful_app_count,
-                "app_already_done": already_done_app_count,
-                "app_completed": completed,
-                "app_skipped": skipped_app_count,
-                "app_partial": partial_app_count,
-                "app_failed": failed_app_count,
-                "step_succeeded": step_success_count,
-                "step_already_done": step_already_done_count,
-                "step_skipped": step_skipped_count,
-                "step_partial": step_partial_count,
-                "step_failed": step_failed_count,
-                "issue_count": issue_count,
-            },
-        )
-        return cycle_status
+    def _step_interruption(
+        self, job: AppJob, result: StepResult | None, policy: InterruptionPolicy, sequential: bool,
+    ) -> InterruptionRequest | None:
+        execution = job.execution
+        data = {"step_id": result.step_id if result else None, "next_step_id": execution.next_step_id}
+        remote = getattr(self, "remote_runtime", None)
+        if remote is not None:
+            request = remote.pause_request("step.finished", data, context=job.context)
+            if request is not None:
+                return request
+        if execution.done or result is None or sequential:
+            return None
+        step = execution.definition.steps[execution.next_index - 1]
+        if step.allow_interruption_after and job.context.option("allow_interruptions", True):
+            return policy.request("step.finished", data)
+        return None
 
-    def _finish_connection_lost_cycle(
-        self,
-        trace_id: str,
-        cycle_started,
-        app_id: str,
-        *,
-        successful_app_count: int,
-        already_done_app_count: int,
-        skipped_app_count: int,
-        failed_app_count: int,
-    ) -> str:
-        self._emit_worker_event(
-            trace_id,
-            "runtime.cycle.finished",
-            "执行轮次结束",
-            f"设备连接重试已耗尽，本轮在 {app_id} 处终止",
-            level=EventLevel.ERROR,
-            status="failed",
-            data={
-                "duration_ms": max(0, int((self.clock.now() - cycle_started).total_seconds() * 1000)),
-                "app_succeeded": successful_app_count,
-                "app_already_done": already_done_app_count,
-                "app_completed": successful_app_count + already_done_app_count,
-                "app_skipped": skipped_app_count,
-                "app_failed": failed_app_count + 1,
-                "issue_count": 1,
-                "failed_app_id": app_id,
-                "reason": "device_connection_exhausted",
-            },
-        )
-        return "failed"
-
-    def _finish_cycle(self, jobs: list[_AppJob], trace_id: str) -> int:
+    def _finish_cycle(self, jobs: list[AppJob], trace_id: str) -> int:
         return finish_cycle(self.session, jobs, trace_id, self._emit_worker_event)
 
     def _create_context(
@@ -958,7 +551,7 @@ class DeviceWorker:
 
     def _handle_interruption(
         self,
-        jobs: list[_AppJob],
+        jobs: list[AppJob],
         current_index: int,
         request: InterruptionRequest,
     ) -> int | None:
@@ -967,7 +560,10 @@ class DeviceWorker:
         if request.kind is InterruptionKind.USER_PAUSE:
             remote_runtime = getattr(self, "remote_runtime", None)
             if remote_runtime is not None:
-                remote_runtime.wait(remote_runtime.state_from(request), context=context)
+                reason = remote_runtime.wait(remote_runtime.state_from(request), context=context)
+                if reason == "stopped":
+                    self._stop_jobs(jobs)
+                    return None
             return current_index
         if request.kind is InterruptionKind.USER_STOP:
             context.actions.press(SystemKey.HOME)
@@ -977,12 +573,7 @@ class DeviceWorker:
                 "已在安全点停止当前轮次并返回桌面",
                 status="cancelled",
             )
-            for candidate in jobs:
-                candidate.completed = True
-            self._cycle_stopped = True
-            remote_runtime = getattr(self, "remote_runtime", None)
-            if remote_runtime is not None:
-                remote_runtime.report_state("stopped", force=True)
+            self._stop_jobs(jobs)
             return None
         candidates = [
             index
@@ -1041,13 +632,6 @@ class DeviceWorker:
         )
         return current_index
 
-    @staticmethod
-    def _next_pending_index(jobs: list[_AppJob], current_index: int) -> int | None:
-        return next_pending_index(jobs, current_index)
-
-    def _record_unhandled_app_error(self, job: _AppJob, error: Exception) -> None:
-        record_unhandled_app_error(job, error)
-
     def _finish_app(self, context: AppContext, app) -> None:
         stop_probability = float(context.option("stop_app_probability", 0.5))
         if context.random.random() >= stop_probability:
@@ -1059,7 +643,7 @@ class DeviceWorker:
 
     def _rest_before_next_app(
         self,
-        jobs: list[_AppJob],
+        jobs: list[AppJob],
         current_index: int,
     ) -> int | None:
         return rest_before_next_app(
@@ -1069,7 +653,7 @@ class DeviceWorker:
             on_tick=lambda: self._continue_app_rest(jobs),
         )
 
-    def _continue_app_rest(self, jobs: list[_AppJob]) -> bool:
+    def _continue_app_rest(self, jobs: list[AppJob]) -> bool:
         remote_runtime = getattr(self, "remote_runtime", None)
         if remote_runtime is None:
             return True
@@ -1077,17 +661,23 @@ class DeviceWorker:
         if state is None or state.desired_state == "running":
             return True
         if state.desired_state == "paused":
-            remote_runtime.wait(state)
+            if remote_runtime.wait(state) == "stopped":
+                self._stop_jobs(jobs)
+                return False
             state = remote_runtime.poll_control(force=True)
             if state is None or state.desired_state == "running":
                 return True
         if state.desired_state == "stopped":
-            for job in jobs:
-                job.completed = True
-            self._cycle_stopped = True
-            remote_runtime.report_state("stopped", force=True)
+            self._stop_jobs(jobs)
             return False
         return True
+
+    def _stop_jobs(self, jobs: list[AppJob]) -> None:
+        for job in jobs:
+            job.completed = True
+        self._cycle_stopped = True
+        if self.remote_runtime is not None:
+            self.remote_runtime.report_state("stopped", force=True)
 
     def _emit_worker_event(
         self,

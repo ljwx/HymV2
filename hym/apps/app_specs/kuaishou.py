@@ -69,6 +69,7 @@ from hym.apps.specs import (
     WithdrawalSpec,
 )
 from hym.apps.targets import (
+    region_text_target,
     activity_locator,
     coordinate_locator,
     desc_locator,
@@ -199,12 +200,9 @@ def _signin_receipt_popup():
 
 
 def _scrolled_task_header():
-    return target(
-        "快手任务列表悬浮收益栏",
-        regex_locator("任务列表悬浮金币栏文本", r"^金币\s*[:：]\s*\d[\d,]*$",
-                      region=Rect(0, .06, .28, .10)),
-        ocr_locator("任务列表悬浮金币栏OCR", r"^金币\s*[:：]\s*\d[\d,]*$", mode="regex",
-                    region=Rect(0, .06, .28, .10), confidence=.45),
+    return region_text_target(
+        "快手任务列表悬浮收益栏", r"^金币\s*[:：]\s*\d[\d,]*$", Rect(0, .06, .28, .10),
+        strategy="任务列表悬浮金币栏", confidence=.45, mode="regex",
     )
 
 
@@ -402,11 +400,9 @@ def kuaishou_spec() -> AppSpec:
     )
 
     coin_pool_popup = PopupDismissSpec(
-        marker=target(
-            "快手投币瓜分推广弹窗",
-            text_locator("投币活动标题文本", "瓜分百亿金币", region=Rect(.12, .32, .90, .46)),
-            ocr_locator("投币活动标题OCR", "瓜分百亿金币", mode="exact",
-                        region=Rect(.12, .32, .90, .46), confidence=.45),
+        marker=region_text_target(
+            "快手投币瓜分推广弹窗", "瓜分百亿金币", Rect(.12, .32, .90, .46),
+            strategy="投币活动标题", confidence=.45,
         ),
         close_target=target(
             "快手关闭投币瓜分推广",
@@ -466,17 +462,13 @@ def kuaishou_spec() -> AppSpec:
     )
 
     livestream_coupon_popup = PopupDismissSpec(
-        marker=target(
-            "快手双十一直播消费券弹窗",
-            text_locator("直播消费券标题文本", "双11购物节消费券", region=Rect(.25, .36, .75, .40)),
-            ocr_locator("直播消费券标题OCR", "双11购物节消费券", mode="exact",
-                        region=Rect(.25, .36, .75, .40), confidence=.65),
+        marker=region_text_target(
+            "快手双十一直播消费券弹窗", "双11购物节消费券", Rect(.25, .36, .75, .40),
+            strategy="直播消费券标题", confidence=.65,
         ),
-        close_target=target(
-            "快手关闭双十一直播消费券",
-            regex_locator("直播消费券底部叉号文本", r"^[×Xx✕✖]$", region=Rect(.475, .73, .525, .75)),
-            ocr_locator("直播消费券底部叉号OCR", r"^[×Xx✕✖]$", mode="regex",
-                        region=Rect(.475, .73, .525, .75), confidence=.3),
+        close_target=region_text_target(
+            "快手关闭双十一直播消费券", r"^[×Xx✕✖]$", Rect(.475, .73, .525, .75),
+            strategy="直播消费券底部叉号", confidence=.3, mode="regex",
         ),
     )
 
@@ -643,13 +635,9 @@ def kuaishou_spec() -> AppSpec:
                 CheckInStageSpec(
                     "打开签到日历核对",
                     (
-                        target(
-                            "快手签到行查看日历",
-                            text_locator("签到行查看日历文本", "查看日历", region=Rect(.75, .15, .99, .92)),
-                            ocr_locator(
-                                "签到行查看日历OCR", "查看日历", mode="exact",
-                                region=Rect(.75, .15, .99, .92), confidence=.65,
-                            ),
+                        region_text_target(
+                            "快手签到行查看日历", "查看日历", Rect(.75, .15, .99, .92),
+                            strategy="签到行查看日历", confidence=.65,
                         ),
                     ),
                     state_markers=(
@@ -912,10 +900,10 @@ def kuaishou_spec() -> AppSpec:
 
 def _private_message_ad_markers():
     return (
-        target("快手推广私信咨询按钮",
-               text_locator("推广私信咨询文本", "私信咨询", region=Rect(.18, .30, .85, .72)),
-               ocr_locator("推广私信咨询OCR", "私信咨询", mode="exact",
-                           region=Rect(.18, .30, .85, .72), confidence=.65)),
+        region_text_target(
+            "快手推广私信咨询按钮", "私信咨询", Rect(.18, .30, .85, .72),
+            strategy="推广私信咨询", confidence=.65,
+        ),
         target("快手推广结束重播提示",
                text_locator("推广结束重播文本", "点击重播", region=Rect(.25, .58, .75, .80)),
                ocr_locator("推广结束重播OCR", "点击重播", mode="exact",
@@ -1086,41 +1074,33 @@ class KuaishouPendingWatchRewardTask:
     def run(self, context: AppContext) -> StepOutcome:
         if not self.navigation.go_task_page(context):
             return StepOutcome.failure("领取快手已获得金币时无法进入任务页")
-        pending = target(
-            "快手看视频待领取金币",
-            regex_locator("待领取金币文本", r"\d+金币待领取", region=Rect(.04, .38, .74, .49)),
-            ocr_locator("待领取金币OCR", r"\d+金币待领取", mode="regex",
-                        region=Rect(.04, .38, .74, .49), confidence=.4),
+        pending = region_text_target(
+            "快手看视频待领取金币", r"\d+金币待领取", Rect(.04, .38, .74, .49),
+            strategy="待领取金币", confidence=.4, mode="regex",
         )
         if not context.actions.exists(pending, timeout=0):
             return StepOutcome.skipped("当前没有可领取的快手看视频金币")
         progress = context.step_progress("kuaishou.pending_watch_reward")
         if progress.get("submitted") and not progress.get("confirmed"):
             return StepOutcome.unconfirmed("本轮已提交看视频金币领取，不重复点击")
-        claim = target(
-            "快手看视频金币领取按钮",
-            text_locator("领金币按钮文本", "领金币", region=Rect(.73, .38, .97, .49)),
-            ocr_locator("领金币按钮OCR", "领金币", mode="exact",
-                        region=Rect(.73, .38, .97, .49), confidence=.4),
+        claim = region_text_target(
+            "快手看视频金币领取按钮", "领金币", Rect(.73, .38, .97, .49),
+            strategy="领金币按钮", confidence=.4,
         )
         if not context.actions.tap_target(claim, timeout=1):
             return StepOutcome.skipped("待领取金币按钮当前不可用")
         progress["submitted"] = True
         progress["confirmed"] = False
-        receipt = target(
-            "快手看视频金币领取回执",
-            text_locator("任务完成奖励文本", "任务完成奖励", region=Rect(.15, .28, .85, .38)),
-            ocr_locator("任务完成奖励OCR", "任务完成奖励", mode="exact",
-                        region=Rect(.15, .28, .85, .38), confidence=.4),
+        receipt = region_text_target(
+            "快手看视频金币领取回执", "任务完成奖励", Rect(.15, .28, .85, .38),
+            strategy="任务完成奖励", confidence=.4,
         )
         if not context.actions.exists(receipt, timeout=8):
             return StepOutcome.unconfirmed("已提交快手看视频金币领取，未取得完成回执")
         progress["confirmed"] = True
-        close = target(
-            "快手关闭看视频领取回执",
-            text_locator("继续赚钱文本", "继续赚钱", region=Rect(.20, .61, .80, .74)),
-            ocr_locator("继续赚钱OCR", "继续赚钱", mode="exact",
-                        region=Rect(.20, .61, .80, .74), confidence=.4),
+        close = region_text_target(
+            "快手关闭看视频领取回执", "继续赚钱", Rect(.20, .61, .80, .74),
+            strategy="继续赚钱", confidence=.4,
         )
         context.actions.tap_target(close, timeout=1)
         context.record_reward("kuaishou_watch_reward", "快手看视频金币已取得领取回执，到账可能延迟",
@@ -1221,11 +1201,9 @@ class KuaishouChestRewardTask:
         if choose_direct:
             if progress.get("direct_submitted"):
                 return StepOutcome.unconfirmed("本轮宝箱直接领取已提交，等待回执，不重复领取")
-            direct = target(
-                "快手宝箱直接领取",
-                text_locator("宝箱直接领文本", "直接领", region=Rect(.08, .50, .49, .80)),
-                ocr_locator("宝箱直接领OCR", "直接领", mode="exact",
-                            region=Rect(.08, .50, .49, .80), confidence=.4),
+            direct = region_text_target(
+                "快手宝箱直接领取", "直接领", Rect(.08, .50, .49, .80),
+                strategy="宝箱直接领", confidence=.4,
             )
             resolved = context.actions.resolve(direct, timeout=2)
             if not resolved.found:

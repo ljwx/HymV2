@@ -51,7 +51,6 @@ class TaskPagePopupNavigator:
     navigation: NavigationController
     popups: tuple[PopupDismissSpec, ...]
     max_dismissals: int = 3
-    check_after_entry: bool = False  # 兼容旧声明；最终验收现统一由公共导航执行。
 
     @navigation_operation
     def __call__(self, context: AppContext) -> bool:

@@ -40,13 +40,11 @@ from dataclasses import dataclass
 from hym.apps.specs import AppSpec, AudioContentSpec, NavigationSpec
 from hym.apps.plugin import ComposedAppPlugin, create_daily_plugin
 from hym.apps.targets import id_locator, query_locator, target
-from hym.core.control import TaskScope
 from hym.core.models import AppIdentity, UiTreeSource
 from hym.core.pages import ObservationProfile, PageSpec
-from hym.runtime.audio import AudioContentTask, AudioPlayback, DefaultAudioPlayback
+from hym.runtime.audio import AudioContentTask, AudioPlayback, DefaultAudioPlayback, stop_audio_step
 from hym.runtime.context import AppContext
 from hym.runtime.navigation import NavigationController
-from hym.runtime.workflow import StepDefinition, StepOutcome
 
 
 def ximalaya_spec() -> AppSpec:
@@ -152,19 +150,6 @@ class XimalayaPlayback:
         return self.fallback.ensure_playing(context, spec)
 
 
-@dataclass(frozen=True, slots=True)
-class XimalayaStopTask:
-    """结束本轮任务后停止应用，确保后台音频同步结束。"""
-
-    app: AppIdentity
-
-    def run(self, context: AppContext) -> StepOutcome:
-        result = context.session.stop_app(self.app)
-        if not result.succeeded:
-            return StepOutcome.failure(f"停止喜马拉雅失败: {result.message}")
-        return StepOutcome.success("喜马拉雅已停止，后台音频已结束")
-
-
 def create_plugin() -> ComposedAppPlugin:
     """组合音频会话、专用播放入口和 App 级停止步骤。"""
 
@@ -179,20 +164,10 @@ def create_plugin() -> ComposedAppPlugin:
         navigation,
         XimalayaPlayback(DefaultAudioPlayback()),
     )
-    stop_task = XimalayaStopTask(spec.identity)
+    stop = stop_audio_step(spec.identity, "喜马拉雅")
     return create_daily_plugin(
         spec,
         navigation=navigation,
         content_handler=content.run,
-        cleanup_steps=lambda _: (
-            StepDefinition(
-                "停止应用",
-                "停止喜马拉雅",
-                stop_task.run,
-                max_attempts=2,
-                capture_on_failure=False,
-                allow_interruption_after=False,
-                task_scope=TaskScope.CLEANUP,
-            ),
-        ),
+        cleanup_steps=lambda _: (stop,),
     )

@@ -38,6 +38,7 @@ from hym.apps.specs import (
     WithdrawalSpec,
 )
 from hym.apps.targets import (
+    region_text_target,
     activity_locator,
     coordinate_locator,
     id_locator,
@@ -136,12 +137,9 @@ def _jump_game_popup() -> PopupDismissSpec:
 
 
 def _weekly_sign_in_panel() -> TargetSpec:
-    return target(
-        "番茄小说七日金币签到面板",
-        regex_locator("七日金币签到标题文本", r"^7天签到得\s*\d+\s*金币$",
-                      region=Rect(.18, .24, .80, .28)),
-        ocr_locator("七日金币签到标题OCR", r"^7天签到得\s*\d+\s*金币$", mode="regex",
-                    region=Rect(.18, .24, .80, .28), confidence=.65),
+    return region_text_target(
+        "番茄小说七日金币签到面板", r"^7天签到得\s*\d+\s*金币$", Rect(.18, .24, .80, .28),
+        strategy="七日金币签到标题", confidence=.65, mode="regex",
     )
 
 
@@ -168,12 +166,9 @@ def _sign_in_panel() -> PopupDismissSpec:
 
 def _shopping_coupon_popup() -> PopupDismissSpec:
     return PopupDismissSpec(
-        marker=target(
-            "番茄小说惊喜电商券弹窗",
-            text_locator("惊喜电商券标题文本", "番茄送你惊喜电商券",
-                         region=Rect(.22, .32, .80, .37)),
-            ocr_locator("惊喜电商券标题OCR", "番茄送你惊喜电商券", mode="exact",
-                        region=Rect(.22, .32, .80, .37), confidence=.5),
+        marker=region_text_target(
+            "番茄小说惊喜电商券弹窗", "番茄送你惊喜电商券", Rect(.22, .32, .80, .37),
+            strategy="惊喜电商券标题", confidence=.5,
         ),
         close_target=target(
             "番茄小说关闭惊喜电商券",
@@ -367,11 +362,9 @@ def fanqie_novel_spec() -> AppSpec:
             ocr_locator("抢先体验更新标题OCR", "新版本邀请你来抢先体验", mode="exact",
                         region=Rect(.22, .52, .78, .55), confidence=.45),
         ),
-        close_target=target(
-            "番茄小说暂不更新",
-            text_locator("更新以后再说文本", "以后再说", region=Rect(.18, .69, .43, .75)),
-            ocr_locator("更新以后再说OCR", "以后再说", mode="exact",
-                        region=Rect(.18, .69, .43, .75), confidence=.45),
+        close_target=region_text_target(
+            "番茄小说暂不更新", "以后再说", Rect(.18, .69, .43, .75),
+            strategy="更新以后再说", confidence=.45,
         ),
     )
     return AppSpec(
@@ -420,12 +413,9 @@ def fanqie_novel_spec() -> AppSpec:
             stages=(
                 CheckInStageSpec(
                     "领取七日签到金币",
-                    (target(
-                        "番茄小说七日签到直接领取",
-                        text_locator("七日签到立即领取文本", "立即领取",
-                                     region=Rect(.35, .62, .66, .655)),
-                        ocr_locator("七日签到立即领取OCR", "立即领取", mode="exact",
-                                    region=Rect(.35, .62, .66, .655), confidence=.65),
+                    (region_text_target(
+                        "番茄小说七日签到直接领取", "立即领取", Rect(.35, .62, .66, .655),
+                        strategy="七日签到立即领取", confidence=.65,
                     ),),
                     state_markers=(_weekly_sign_in_panel(),), wait_seconds=2.0,
                 ),
@@ -795,11 +785,9 @@ class FanqieNovelReadingRewardTask:
             return StepOutcome.failure("领取阅读奖励时无法进入任务页")
         panel = _reading_reward_panel()
         title = text_target("番茄小说读书挑战标题", "读书挑战赛")
-        claim = target(
-            "番茄小说已成熟阅读奖励",
-            text_locator("阅读挑战立即领取文本", "立即领取", region=Rect(.72, .55, .94, .66)),
-            ocr_locator("阅读挑战立即领取OCR", "立即领取", mode="exact",
-                        region=Rect(.72, .55, .94, .66), confidence=.4),
+        claim = region_text_target(
+            "番茄小说已成熟阅读奖励", "立即领取", Rect(.72, .55, .94, .66),
+            strategy="阅读挑战立即领取", confidence=.4,
         )
         observation = context.actions.observe_for((panel, title, claim), include_screenshot=True)
         if observation is None:
@@ -812,21 +800,16 @@ class FanqieNovelReadingRewardTask:
                 return StepOutcome.failure("无法打开阅读奖励")
             if not context.actions.exists(panel, timeout=8):
                 return StepOutcome.failure("阅读奖励选择面板尚未出现")
-        direct = target(
-            "番茄小说阅读奖励直接领取",
-            regex_locator("阅读奖励直接领取文本", r"^直接领取\s*\d+\s*金币$",
-                          region=Rect(.22, .58, .80, .68)),
-            ocr_locator("阅读奖励直接领取OCR", r"^直接领取\s*\d+\s*金币$", mode="regex",
-                        region=Rect(.22, .58, .80, .68), confidence=.4),
+        direct = region_text_target(
+            "番茄小说阅读奖励直接领取", r"^直接领取\s*\d+\s*金币$", Rect(.22, .58, .80, .68),
+            strategy="阅读奖励直接领取", confidence=.4, mode="regex",
         )
         if not context.actions.tap_target(direct, timeout=2):
             return StepOutcome.skipped("阅读奖励没有无广告的直接领取选项")
         progress["submitted"] = True
-        next_task = target(
-            "番茄小说阅读奖励后续任务",
-            text_locator("阅读挑战去阅读文本", "去阅读", region=Rect(.72, .55, .94, .66)),
-            ocr_locator("阅读挑战去阅读OCR", "去阅读", mode="exact",
-                        region=Rect(.72, .55, .94, .66), confidence=.4),
+        next_task = region_text_target(
+            "番茄小说阅读奖励后续任务", "去阅读", Rect(.72, .55, .94, .66),
+            strategy="阅读挑战去阅读", confidence=.4,
         )
         confirmed = context.actions.wait_until(
             (panel, title, next_task),
@@ -1035,11 +1018,9 @@ class FanqieNovelChestRewardTask:
             return StepOutcome.unconfirmed("本轮已提交宝箱基础奖励，不重复点击")
         if not submitted and not context.actions.exists(_chest_choice_panel(), timeout=4):
             return None
-        direct = target(
-            "番茄小说宝箱无广告基础奖励",
-            regex_locator("宝箱基础金币文本", r"^选\s*\d+\s*金币$", region=Rect(.10, .45, .49, .68)),
-            ocr_locator("宝箱基础金币OCR", r"^选\s*\d+\s*金币$", mode="regex",
-                        region=Rect(.10, .45, .49, .68), confidence=.3),
+        direct = region_text_target(
+            "番茄小说宝箱无广告基础奖励", r"^选\s*\d+\s*金币$", Rect(.10, .45, .49, .68),
+            strategy="宝箱基础金币", confidence=.3, mode="regex",
         )
         if not submitted:
             resolved = context.actions.resolve(direct, timeout=2)
@@ -1124,27 +1105,13 @@ class FanqieNovelMealSubsidyTask:
     def run(self, context: AppContext) -> StepOutcome:
         if not self.go_task_page(context):
             return StepOutcome.skipped("领取饭点补贴时无法进入任务页")
-        row = target(
-            "番茄小说饭点补贴任务行",
-            regex_locator("饭点补贴标题文本", r"饭点补贴|吃饭补贴|三餐补贴",
-                          region=Rect(.03, .20, .65, .90)),
-            ocr_locator("饭点补贴标题OCR", r"饭点补贴|吃饭补贴|三餐补贴", mode="regex",
-                        region=Rect(.03, .20, .65, .90), confidence=.45),
+        row = region_text_target(
+            "番茄小说饭点补贴任务行", r"饭点补贴|吃饭补贴|三餐补贴", Rect(.03, .20, .65, .90),
+            strategy="饭点补贴标题", confidence=.45, mode="regex",
         )
-        entry = target(
-            "番茄小说饭点补贴入口",
-            text_locator(
-                "饭点补贴去领取文本",
-                "去领取",
-                region=Rect(0.65, 0.58, 0.98, 0.75),
-            ),
-            ocr_locator(
-                "饭点补贴去领取OCR",
-                "去领取",
-                mode="exact",
-                region=Rect(0.65, 0.58, 0.98, 0.75),
-                confidence=0.4,
-            ),
+        entry = region_text_target(
+            "番茄小说饭点补贴入口", "去领取", Rect(0.65, 0.58, 0.98, 0.75),
+            strategy="饭点补贴去领取", confidence=0.4,
         )
         preserved = self.app_spec.navigation.task_preserve
         observation = context.actions.observe_for((row, entry, *preserved), include_screenshot=True)
@@ -1217,10 +1184,6 @@ class FanqieNovelTaskPageNavigator:
     bonus_action: TargetSpec
     bonus_close: TargetSpec
     ad: AdSpec
-
-    @property
-    def check_after_entry(self) -> bool:
-        return self.base.check_after_entry
 
     @property
     def max_dismissals(self) -> int:
@@ -1321,7 +1284,6 @@ def create_plugin() -> ComposedAppPlugin:
             navigation,
             (raffle_popup, jump_game_popup, reservation_popup),
             max_dismissals=5,
-            check_after_entry=True,
         ),
         bonus_action,
         bonus_close,

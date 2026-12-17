@@ -25,7 +25,7 @@ from hym.apps.app_specs import (
 from hym.apps.app_specs.baidu_audio import (
     BaiduAudioCheckInTask,
     BaiduAudioTaskPageNavigator,
-    BaiduAudioWorkflowBuilder,
+    check_login,
     create_plugin as create_baidu_audio_plugin,
 )
 from hym.apps.app_specs.baidu_lite import (
@@ -119,9 +119,9 @@ class AppSpecLayoutTest(unittest.TestCase):
             emit=MagicMock(),
         )
 
-        outcome = BaiduAudioWorkflowBuilder._check_login(context)
+        outcome = check_login(context)
 
-        self.assertIsInstance(builder, BaiduAudioWorkflowBuilder)
+        self.assertIs(builder.insertions[0].step.handler, check_login)
         self.assertEqual(WorkflowStatus.FATAL, outcome.status)
         self.assertIn("账号未登录", outcome.message)
         context.emit.assert_called_once()
@@ -876,7 +876,6 @@ class AppSpecLayoutTest(unittest.TestCase):
         task_page = plugin.workflow.tasks.check_in.__self__.go_task_page
 
         self.assertIsInstance(task_page, BaiduAudioTaskPageNavigator)
-        self.assertTrue(task_page.base.check_after_entry)
         self.assertIn(
             "百度畅听版瓜分金币弹窗",
             {popup.marker.target_id for popup in task_page.base.popups},
@@ -895,7 +894,6 @@ class AppSpecLayoutTest(unittest.TestCase):
         task_page = plugin.workflow.tasks.check_in.__self__.go_task_page
 
         self.assertIsInstance(task_page, FanqieAudioTaskPageNavigator)
-        self.assertTrue(task_page.base.check_after_entry)
         self.assertNotIn(
             "恭喜获得文本",
             {
@@ -912,7 +910,6 @@ class AppSpecLayoutTest(unittest.TestCase):
         task_page = check_in_task.go_task_page
 
         self.assertIsNotNone(spec.check_in)
-        self.assertTrue(task_page.check_after_entry)
         self.assertIn(
             "头条极速版七天签到弹窗",
             {popup.marker.target_id for popup in task_page.popups},
@@ -1341,7 +1338,6 @@ class AppSpecLayoutTest(unittest.TestCase):
             record_reward=MagicMock(),
         )
         base = MagicMock(return_value=True)
-        base.check_after_entry = True
         base.max_dismissals = 5
         base.popups = ()
         navigator = FanqieNovelTaskPageNavigator(
@@ -1416,7 +1412,6 @@ class AppSpecLayoutTest(unittest.TestCase):
         check_in_task = plugin.workflow.tasks.check_in.__self__
         task_page = check_in_task.go_task_page
 
-        self.assertTrue(task_page.check_after_entry)
         self.assertEqual(5, task_page.max_dismissals)
         self.assertIn(
             "番茄小说跳一跳活动弹窗",

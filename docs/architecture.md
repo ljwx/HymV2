@@ -1,6 +1,8 @@
 # Hym 自动化架构
 
-2026-10-17 对执行核心做收敛式重构：等待入口共用状态轮询，定位缓存不能提升弱兜底，签到提交保护覆盖红果与喜番，移除重复恢复与单轮进程重放，隔离状态/诊断故障并区分采集决策与完成。现有分层保留。本文描述设计原则，未代表所有路径已经符合；已实施项、剩余缺口和旧代码对照见[执行逻辑梳理与重构评估](/Users/tzm/developer/python/project/HymV2/docs/architecture-review-2026-10-17.md)，当前设备证据见[执行核心实跑报告](/Users/tzm/developer/python/project/HymV2/docs/validation-2026-10-17-architecture.md)。
+先看[架构分析与源码导读](hym-design.md)了解调用链和状态流转。处理页面改版时查阅[公共操作复用手册](hym-maintenance.md)。
+
+2026-10-17 对执行核心做收敛式重构：等待入口共用状态轮询，定位缓存不能提升弱兜底，签到提交保护覆盖红果与喜番，移除重复恢复与单轮进程重放，隔离状态/诊断故障并区分采集决策与完成。现有分层保留。本文描述设计原则，未代表所有路径已经符合；已实施项、剩余缺口和旧代码对照见[执行逻辑梳理与重构评估](architecture-review-2026-10-17.md)，当前设备证据见[执行核心实跑报告](validation-2026-10-17-architecture.md)。
 
 ## 目标
 
@@ -27,6 +29,23 @@ Scheduler
 ```
 
 领域层不能引用 Poco、Airtest、ADB 或具体 OCR 类型。底层返回归一化坐标、标准节点、图像帧和结构化结果。
+
+## 运行边界与维护入口
+
+新框架的入口为 `python -m hym`。旧版 `launch/`、`apprun/` 和 `device/` 留作行为对照。新框架直接通过 [Airtest 连接](../hym/adapters/airtest_connection.py) 创建 Android 和可选的 Poco 客户端。连接阶段只建立会话，显式解锁由运行器调用。Poco 依赖进程内的 Airtest 当前设备绑定，初始化失败和断开连接时都要恢复原绑定。设备间继续使用进程隔离。
+
+| 需要改动的行为 | 维护入口 | 需要保留的约束 |
+| --- | --- | --- |
+| 注册应用与组合任务 | [registry.py](../hym/apps/registry.py)、[plugin.py](../hym/apps/plugin.py) | 创建默认注册表时才加载内置应用。导入运行器不应触发具体应用加载 |
+| 选择本轮应用、检查风险与每日次数 | [cycle_plan.py](../hym/runtime/cycle_plan.py) | 工作流构建失败只影响本应用。只有实际启动才消耗每日额度，恢复切片不重复计数 |
+| 会话、工作流切换和收尾 | [runner.py](../hym/runtime/runner.py)、[cycle_support.py](../hym/runtime/cycle_support.py) | 设备连接重试耗尽后终止本轮。正常完成和键盘中断执行收尾，远程停止沿用返回桌面的语义 |
+| 远程接单与暂停恢复 | [control.py](../hym/runtime/control.py) | 暂停中收到停止指令不能上报恢复。最后一步和多轮命令之间都要处理停止 |
+| 应用与步骤统计 | [cycle_summary.py](../hym/runtime/cycle_summary.py) | 步骤返回后立即计数。断连保留已执行步骤和前序问题，未结束的应用不能计为成功 |
+| 通用奖励任务 | [rewards/](../hym/runtime/rewards/) | 由包入口导出六个任务类。签到、余额、提现信息、时段及广告奖励分别维护，采集任务共享金额解析和未确认结果 |
+
+`app.finished` 的 `step_succeeded` 包含本次成功和此前已完成。轮次事件的 `step_succeeded` 和 `step_already_done` 分别计数。显式停用所有步骤计入跳过，不增加问题数。超过每日运行上限或请求了应用不支持的任务范围会增加问题数。插件自身构建异常记录为 `app.prepare.failed`。
+
+改动这些边界时，可离线运行 `.venv/bin/python -m pytest -q tests`、`.venv/bin/python -m hym --check-config` 和 `.venv/bin/python -m hym --show-flows`。离线验证覆盖调度和接口约定，锁屏、Poco 服务启动与设备重连仍需真机验证。
 
 ## 工作流组合
 
@@ -154,7 +173,7 @@ Worker 保持长连接。默认不做额外健康轮询，设备操作失败时�
 
 任务页导航提供 `NavigationResult`，区分到达、未配置、观察失败、加载未就绪、遮挡、冷却和恢复超时。既有 `go_task_page()` 保留布尔接口；业务通过 `runtime.task_navigation.navigate_task_page()` 适配 App 包装，并取得最终原因。包装在内层导航成功后验收失败，不得沿用内层成功。签到、余额、提现信息和时段奖励的失败输出保留 `navigation_status`。
 
-`TaskPagePopupNavigator` 只向公共导航声明额外弹窗及关闭上限，公共导航负责关闭、保留预期业务层、等待和最终验收。App 专属来源恢复仍留在对应 App，例如无底栏播放器的返回规则；这些规则共用公共导航预算，不能各自重新申请整段恢复时间。旧 `check_after_entry` 字段保留兼容，最终验收始终执行。
+`TaskPagePopupNavigator` 只向公共导航声明额外弹窗及关闭上限，公共导航负责关闭、保留预期业务层、等待和最终验收。App 专属来源恢复仍留在对应 App，例如无底栏播放器的返回规则；这些规则共用公共导航预算，不能各自重新申请整段恢复时间。最终验收始终执行，无需额外开关。
 
 控件轮询时长与单轮采集时长分开。`observation_timeout_seconds` 默认 12 秒，是一轮原生观察及必要补图共用的 I/O 预算，并受导航剩余时间约束；`poco_tree_timeout_seconds` 设备元数据默认 8 秒。RPC 请求与独立 ADB 采集接收剩余超时，树超时后进入退避，不再套用 Poco 内部的固定等待重试。一次正常采集即使超过 2 秒控件轮询窗，仍允许完成；轮询到期后不启动下一轮，已有截图也不立即再采一张。该机制限制设备读取，不把连接初始化、OCR 计算或操作系统调度声称为严格的端到端硬时限。
 

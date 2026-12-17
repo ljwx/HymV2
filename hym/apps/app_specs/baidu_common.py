@@ -3,9 +3,10 @@ from dataclasses import dataclass, replace
 from collections.abc import Callable
 
 from hym.apps.specs import AppSpec, PopupDismissSpec
-from hym.apps.targets import coordinate_locator, desc_locator, ocr_locator, regex_locator, target, text_locator
+from hym.apps.targets import region_text_target, coordinate_locator, desc_locator, ocr_locator, regex_locator, target, text_locator
 from hym.core.models import Point, Rect, SwipeGesture, SystemKey, WorkflowStatus
 from hym.runtime.context import AppContext, DailyActionStatus
+from hym.runtime.rewards.direct import submit_daily_once
 from hym.runtime.workflow import StepOutcome
 
 
@@ -23,18 +24,13 @@ class BaiduContentRewardTask:
             ocr_locator("内容红包标题OCR", "看文章视频", mode="contains",
                         region=Rect(.03, .25, .72, .33), confidence=.45),
         )
-        pending = tuple(target(
-            f"百度第{index + 1}档内容红包待领取",
-            text_locator("内容红包待领取文本", "待领取",
-                         region=Rect(.065 + index * .148, .40, .205 + index * .148, .45)),
-            ocr_locator("内容红包待领取OCR", "待领取", mode="exact",
-                        region=Rect(.065 + index * .148, .40, .205 + index * .148, .45), confidence=.45),
+        pending = tuple(region_text_target(
+            f"百度第{index + 1}档内容红包待领取", "待领取", Rect(.065 + index * .148, .40, .205 + index * .148, .45),
+            strategy="内容红包待领取", confidence=.45,
         ) for index in range(6))
-        visible_pending = target(
-            "百度内容红包行仍有待领取",
-            text_locator("整行待领取文本", "待领取", region=Rect(.03, .40, .97, .45)),
-            ocr_locator("整行待领取OCR", "待领取", mode="exact",
-                        region=Rect(.03, .40, .97, .45), confidence=.45),
+        visible_pending = region_text_target(
+            "百度内容红包行仍有待领取", "待领取", Rect(.03, .40, .97, .45),
+            strategy="整行待领取", confidence=.45,
         )
         receipt = target(
             "百度内容红包领取回执",
@@ -85,10 +81,9 @@ class BaiduContentRewardTask:
                 break
             index, button = candidate
             checkpoint = f"content_reward:{index}"
-            context.mark_daily_action(checkpoint, DailyActionStatus.PENDING_CONFIRMATION,
-                                      workflow_id="daily", step_id="领取内容红包")
-            if not context.actions.tap_resolved(button):
-                context.mark_daily_action(checkpoint, DailyActionStatus.UNCERTAIN)
+            if not submit_daily_once(
+                context, checkpoint, button, workflow_id="daily", step_id="领取内容红包",
+            ):
                 return StepOutcome.unconfirmed("内容红包点击结果不明，保留待确认记录")
             last = None
             def confirmed(current):

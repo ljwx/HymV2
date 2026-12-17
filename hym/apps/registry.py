@@ -4,23 +4,6 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Protocol
 
-from hym.apps.app_specs.baidu_lite import create_plugin as create_baidu_lite_plugin
-from hym.apps.app_specs.baidu_audio import create_plugin as create_baidu_audio_plugin
-from hym.apps.app_specs.douyin import create_plugin as create_douyin_plugin
-from hym.apps.app_specs.fanqie_audio import create_plugin as create_fanqie_audio_plugin
-from hym.apps.app_specs.fanqie_novel import create_plugin as create_fanqie_novel_plugin
-from hym.apps.app_specs.hema_theater import create_plugin as create_hema_theater_plugin
-from hym.apps.app_specs.hongguo_comic import create_plugin as create_hongguo_comic_plugin
-from hym.apps.app_specs.hongguo_short_drama import (
-    create_plugin as create_hongguo_short_drama_plugin,
-)
-from hym.apps.app_specs.huolong_comic import create_plugin as create_huolong_comic_plugin
-from hym.apps.app_specs.kuaishou import create_plugin as create_kuaishou_plugin
-from hym.apps.app_specs.qutoutiao import create_plugin as create_qutoutiao_plugin
-from hym.apps.app_specs.toutiao_lite import create_plugin as create_toutiao_lite_plugin
-from hym.apps.app_specs.wukong_browser import create_plugin as create_wukong_browser_plugin
-from hym.apps.app_specs.xifan_theater import create_plugin as create_xifan_theater_plugin
-from hym.apps.app_specs.ximalaya import create_plugin as create_ximalaya_plugin
 from hym.apps.specs import iter_target_specs
 from hym.core.models import AppIdentity, WorkflowResult
 from hym.runtime.context import AppContext
@@ -74,6 +57,25 @@ class AppRegistry:
 
 
 def create_default_registry() -> AppRegistry:
+    # 只有组装默认插件时才加载具体应用，独立运行器可以使用自己的注册表。
+    from hym.apps.app_specs.baidu_lite import create_plugin as create_baidu_lite_plugin
+    from hym.apps.app_specs.baidu_audio import create_plugin as create_baidu_audio_plugin
+    from hym.apps.app_specs.douyin import create_plugin as create_douyin_plugin
+    from hym.apps.app_specs.fanqie_audio import create_plugin as create_fanqie_audio_plugin
+    from hym.apps.app_specs.fanqie_novel import create_plugin as create_fanqie_novel_plugin
+    from hym.apps.app_specs.hema_theater import create_plugin as create_hema_theater_plugin
+    from hym.apps.app_specs.hongguo_comic import create_plugin as create_hongguo_comic_plugin
+    from hym.apps.app_specs.hongguo_short_drama import (
+        create_plugin as create_hongguo_short_drama_plugin,
+    )
+    from hym.apps.app_specs.huolong_comic import create_plugin as create_huolong_comic_plugin
+    from hym.apps.app_specs.kuaishou import create_plugin as create_kuaishou_plugin
+    from hym.apps.app_specs.qutoutiao import create_plugin as create_qutoutiao_plugin
+    from hym.apps.app_specs.toutiao_lite import create_plugin as create_toutiao_lite_plugin
+    from hym.apps.app_specs.wukong_browser import create_plugin as create_wukong_browser_plugin
+    from hym.apps.app_specs.xifan_theater import create_plugin as create_xifan_theater_plugin
+    from hym.apps.app_specs.ximalaya import create_plugin as create_ximalaya_plugin
+
     registry = AppRegistry()
     plugin_factories = (
         create_kuaishou_plugin,

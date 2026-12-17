@@ -83,7 +83,8 @@ def test_empty_visual_failure_retains_foreground_and_screenshot_cause_without_fa
     assert any('screencap returned zero bytes' in warning for warning in result.metadata['warnings'])
     assert not any(call[0] in {'keyevent', 'touch', 'swipe', 'disconnect'} for call in manager.dev.calls)
 
-from hym.adapters.airtest_poco import AirtestPocoDeviceAdapter, create_legacy_device_manager, _decode_png_frame
+from hym.adapters.airtest_connection import create_airtest_connection
+from hym.adapters.airtest_poco import AirtestPocoDeviceAdapter, _decode_png_frame
 from hym.core.models import (
     ActionStatus,
     ActivityInfo,
@@ -288,7 +289,7 @@ class AirtestPocoDeviceAdapterTest(unittest.TestCase):
     def test_disabled_application_tree_does_not_create_poco_monitor(self):
         android = Mock(return_value=self.manager.dev)
         with patch.dict(sys.modules, {"airtest.core.android": SimpleNamespace(Android=android)}):
-            manager = create_legacy_device_manager(DeviceDescriptor(
+            manager = create_airtest_connection(DeviceDescriptor(
                 "device-1", connection="serial-1", metadata={"poco_tree_read_attempts": 0},
             ))
 
@@ -296,6 +297,41 @@ class AirtestPocoDeviceAdapterTest(unittest.TestCase):
         self.assertIs(self.manager.dev, manager.dev)
         self.assertTrue(manager.device_ready)
         android.assert_called_once_with(serialno="serial-1", cap_method="ADBCAP")
+
+    def test_poco_connection_owns_binding_without_legacy_device_or_implicit_unlock(self):
+        from airtest.core.helper import G
+        device, poco = Mock(), Mock()
+        previous = G._DEVICE
+        modules = {
+            "airtest.core.android": SimpleNamespace(Android=Mock(return_value=device)),
+            "poco.drivers.android.uiautomation": SimpleNamespace(AndroidUiautomationPoco=poco),
+            "device.DeviceManager": None,
+        }
+        with patch.dict(sys.modules, modules):
+            connection = create_airtest_connection(DeviceDescriptor("device"))
+            try:
+                self.assertIs(G.DEVICE, device)
+                poco.assert_called_once_with(device=device, use_airtest_input=True, screenshot_each_action=False)
+                device.unlock.assert_not_called()
+                device.swipe.assert_not_called()
+            finally:
+                connection.disconnect()
+            self.assertIs(G._DEVICE, previous)
+            device.disconnect.assert_called_once()
+
+    def test_failed_poco_setup_releases_airtest_and_restores_binding(self):
+        from airtest.core.helper import G
+        device = Mock()
+        previous = G._DEVICE
+        with patch.dict(sys.modules, {
+            "airtest.core.android": SimpleNamespace(Android=Mock(return_value=device)),
+            "poco.drivers.android.uiautomation": SimpleNamespace(
+                AndroidUiautomationPoco=Mock(side_effect=RuntimeError("Poco failed")),
+            ),
+        }), self.assertRaisesRegex(RuntimeError, "Poco failed"):
+            create_airtest_connection(DeviceDescriptor("device"))
+        self.assertIs(G._DEVICE, previous)
+        device.disconnect.assert_called_once()
 
     def test_translates_normalized_touch_and_swipe_to_pixels(self):
         self.adapter.tap(Point(0.25, 0.5), duration_seconds=0.2)

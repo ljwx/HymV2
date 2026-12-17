@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 
 from hym.apps.app_specs.common import TaskPagePopupNavigator, text_target
 from hym.apps.app_specs.baidu_common import BaiduContentRewardTask, balance_header, chest_choice_popup, restore_rewards_header, scrolled_rewards_header
-from hym.apps.daily import DailyWorkflowBuilder
+from hym.apps.daily import StepInsertion
 from hym.apps.plugin import ComposedAppPlugin, create_daily_plugin, create_daily_task_set
 from hym.apps.specs import (
     AdSpec,
@@ -28,6 +28,7 @@ from hym.apps.specs import (
     WithdrawalSpec,
 )
 from hym.apps.targets import (
+    region_text_target,
     activity_locator,
     coordinate_locator,
     desc_locator,
@@ -47,7 +48,7 @@ from hym.runtime.context import AppContext, DailyActionStatus
 from hym.runtime.navigation import NavigationController
 from hym.runtime.rewards import CheckInTask
 from hym.runtime.reward_policy import run_optional_ad
-from hym.runtime.workflow import StepDefinition, StepOutcome, WorkflowDefinition
+from hym.runtime.workflow import StepDefinition, StepOutcome
 
 
 _LOGIN_REQUIRED = target(
@@ -68,10 +69,9 @@ _LOGIN_REQUIRED = target(
                 region=Rect(.15, .10, .85, .20), confidence=.4),
 )
 
-_SHORT_DRAMA_TASK_TAB = target(
-    "百度畅听短剧页任务底栏",
-    text_locator("短剧任务底栏文本", "任务", region=Rect(.37, .94, .63, 1)),
-    ocr_locator("短剧任务底栏OCR", "任务", mode="exact", region=Rect(.37, .94, .63, 1), confidence=.4),
+_SHORT_DRAMA_TASK_TAB = region_text_target(
+    "百度畅听短剧页任务底栏", "任务", Rect(.37, .94, .63, 1),
+    strategy="短剧任务底栏", confidence=.4,
 )
 _BAIDU_SOURCE_TAB = target(
     "百度畅听奖励来源百度底栏",
@@ -83,48 +83,19 @@ _BAIDU_SOURCE_TAB = target(
 )
 
 
-@dataclass(frozen=True, slots=True)
-class BaiduAudioWorkflowBuilder:
-    """账号未登录时在业务任务前快速结束，避免逐项导航重试。"""
-
-    base: DailyWorkflowBuilder
-
-    @property
-    def tasks(self):
-        return self.base.tasks
-
-    def build(self, context: AppContext) -> WorkflowDefinition:
-        definition = self.base.build(context)
-        login_check = StepDefinition(
-            "检查登录状态",
-            "检查登录状态",
-            self._check_login,
-            required=True,
-            continue_on_failure=False,
-            capture_on_failure=False,
-            allow_interruption_after=False,
-            task_scope=TaskScope.SETUP,
-        )
-        return WorkflowDefinition(
-            definition.workflow_id,
-            definition.display_name,
-            (*definition.steps[:2], login_check, *definition.steps[2:]),
-        )
-
-    @staticmethod
-    def _check_login(context: AppContext) -> StepOutcome:
-        if not context.actions.exists(_LOGIN_REQUIRED, timeout=1.5):
-            return StepOutcome.success("当前未发现登录拦截")
-        context.emit(
-            "app.account.login_required",
-            "应用账号未登录",
-            "百度畅听版账号未登录，本轮不执行奖励任务",
-            level=EventLevel.WARNING,
-            workflow_id="daily",
-            step_id="检查登录状态",
-            status="blocked",
-        )
-        return StepOutcome.failure("账号未登录，已停止百度畅听版本轮任务", retryable=False)
+def check_login(context: AppContext) -> StepOutcome:
+    if not context.actions.exists(_LOGIN_REQUIRED, timeout=1.5):
+        return StepOutcome.success("当前未发现登录拦截")
+    context.emit(
+        "app.account.login_required",
+        "应用账号未登录",
+        "百度畅听版账号未登录，本轮不执行奖励任务",
+        level=EventLevel.WARNING,
+        workflow_id="daily",
+        step_id="检查登录状态",
+        status="blocked",
+    )
+    return StepOutcome.failure("账号未登录，已停止百度畅听版本轮任务", retryable=False)
 
 
 def _scrolled_rewards_header() -> TargetSpec:
@@ -383,12 +354,9 @@ def baidu_audio_spec() -> AppSpec:
         ),
     )
     helper_prompt = PopupDismissSpec(
-        marker=target(
-            "百度畅听版添加赚钱助手弹窗",
-            text_locator("赚钱助手标题文本", "添加赚钱助手", contains=True,
-                         region=Rect(.10, .45, .95, .53)),
-            ocr_locator("赚钱助手标题OCR", "添加赚钱助手",
-                        region=Rect(.10, .45, .95, .53), confidence=.4),
+        marker=region_text_target(
+            "百度畅听版添加赚钱助手弹窗", "添加赚钱助手", Rect(.10, .45, .95, .53),
+            strategy="赚钱助手标题", confidence=.4, mode="contains",
         ),
         close_target=target(
             "百度畅听版关闭赚钱助手推广",
@@ -644,13 +612,9 @@ def baidu_audio_spec() -> AppSpec:
                 CheckInStageSpec(
                     "直接领取今日签到",
                     (
-                        target(
-                            "百度畅听版直接领取签到",
-                            text_locator("畅听签到直接领取文本", "直接领取", region=Rect(.10, .70, .43, .79)),
-                            ocr_locator(
-                                "畅听签到直接领取OCR", "直接领取", mode="exact",
-                                region=Rect(.10, .70, .43, .79), confidence=.65,
-                            ),
+                        region_text_target(
+                            "百度畅听版直接领取签到", "直接领取", Rect(.10, .70, .43, .79),
+                            strategy="畅听签到直接领取", confidence=.65,
                         ),
                     ),
                     state_markers=(signin_panel,),
@@ -796,20 +760,9 @@ def baidu_audio_spec() -> AppSpec:
             ocr_locator("畅听看广告赚钱OCR", "看广告赚钱", confidence=0.45, priority=80),
         ),
         duration_reward=DurationRewardSpec(
-            reward_target=target(
-                "百度畅听版已成熟内容红包",
-                text_locator(
-                    "畅听待领取红包文本",
-                    "待领取",
-                    region=Rect(0.03, 0.25, 0.30, 0.48),
-                ),
-                ocr_locator(
-                    "畅听待领取红包OCR",
-                    "待领取",
-                    mode="exact",
-                    region=Rect(0.03, 0.25, 0.30, 0.48),
-                    confidence=0.45,
-                ),
+            reward_target=region_text_target(
+                "百度畅听版已成熟内容红包", "待领取", Rect(0.03, 0.25, 0.30, 0.48),
+                strategy="畅听待领取红包", confidence=0.45,
             ),
             success_target=target(
                 "百度畅听版内容红包到账",
@@ -985,7 +938,6 @@ def create_plugin() -> ComposedAppPlugin:
                 challenge,
             ),
             max_dismissals=5,
-            check_after_entry=True,
         ),
         coin_reward_ad,
         spec.ad,
@@ -1000,10 +952,19 @@ def create_plugin() -> ComposedAppPlugin:
         check_in=BaiduAudioCheckInTask(spec, task_page).run,
     )
     pending = BaiduAudioPendingRewardTask(spec, task_page)
-    plugin = create_daily_plugin(
+    return create_daily_plugin(
         spec,
         navigation=navigation,
         tasks=tasks,
+        insertions=(StepInsertion(
+            "处理启动弹窗",
+            StepDefinition(
+                "检查登录状态", "检查登录状态", check_login,
+                required=True, continue_on_failure=False, capture_on_failure=False,
+                allow_interruption_after=False, task_scope=TaskScope.SETUP,
+            ),
+            after=True,
+        ),),
         ready_steps=lambda _: (StepDefinition(
             "领取已有内容红包", "领取已有达标内容红包", pending.run,
             task_scope=TaskScope.FULL_ONLY,
@@ -1016,4 +977,3 @@ def create_plugin() -> ComposedAppPlugin:
             recovery=navigation.recover_home, task_scope=TaskScope.FULL_ONLY,
         ),),
     )
-    return ComposedAppPlugin(spec, BaiduAudioWorkflowBuilder(plugin.workflow))

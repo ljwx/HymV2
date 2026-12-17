@@ -15,6 +15,8 @@ from hym.runtime.rewards import (
     CheckInTask,
     DurationRewardTask,
     WithdrawalTask,
+)
+from hym.runtime.rewards.withdrawal import (
     _default_available_amount_pattern,
     _first_amount_in_region,
 )

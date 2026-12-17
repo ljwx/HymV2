@@ -35,6 +35,7 @@ from hym.apps.specs import (
     VideoContentSpec,
 )
 from hym.apps.targets import (
+    region_text_target,
     coordinate_locator,
     desc_locator,
     id_locator,
@@ -44,11 +45,12 @@ from hym.apps.targets import (
     text_locator,
 )
 from hym.core.control import TaskScope
-from hym.core.models import AppIdentity, Point, Rect, SystemKey, UiTreeSource, WorkflowStatus
+from hym.core.models import AppIdentity, Point, Rect, UiTreeSource, WorkflowStatus
 from hym.core.pages import ObservationProfile, PageSpec
 from hym.runtime.ads import AdStateMachine
 from hym.runtime.context import AppContext
 from hym.runtime.navigation import NavigationController
+from hym.runtime.rewards import TimedRewardTask
 from hym.runtime.workflow import StepDefinition, StepOutcome
 
 
@@ -274,43 +276,6 @@ def wukong_browser_spec() -> AppSpec:
 
 
 @dataclass(frozen=True, slots=True)
-class WukongPendingRewardTask:
-    """领取计时奖励行中已经达标的红包，不触碰未开启任务。"""
-
-    task_page: TaskPagePopupNavigator
-
-    def run(self, context: AppContext) -> StepOutcome:
-        pending = target(
-            "悟空浏览器已达标计时红包",
-            text_locator(
-                "计时红包待领取文本",
-                "待领取",
-                region=Rect(0.03, 0.68, 0.70, 0.81),
-            ),
-            ocr_locator(
-                "计时红包待领取OCR",
-                "待领取",
-                mode="exact",
-                region=Rect(0.03, 0.68, 0.70, 0.81),
-                confidence=0.45,
-            ),
-        )
-        claimed = 0
-        for _ in range(4):
-            if not self.task_page(context):
-                break
-            if not context.actions.tap_target(pending, timeout=1.5):
-                break
-            claimed += 1
-            context.timing.operation_delay()
-            context.actions.press(SystemKey.BACK)
-            context.timing.operation_delay()
-        if claimed == 0:
-            return StepOutcome.skipped("当前没有已达标的计时红包")
-        return StepOutcome.success("已达标计时红包领取完成", claimed_count=claimed)
-
-
-@dataclass(frozen=True, slots=True)
 class WukongAccumulatedRewardTask:
     """每轮领取一组累计金币，并只追加一次高额广告奖励。"""
 
@@ -320,20 +285,9 @@ class WukongAccumulatedRewardTask:
     def run(self, context: AppContext) -> StepOutcome:
         if not self.task_page(context):
             return StepOutcome.skipped("累计金币奖励前无法进入任务页")
-        claim = target(
-            "悟空浏览器累计金币领取",
-            text_locator(
-                "累计金币领取文本",
-                "领取金币",
-                region=Rect(0.30, 0.14, 0.70, 0.26),
-            ),
-            ocr_locator(
-                "累计金币领取OCR",
-                "领取金币",
-                mode="exact",
-                region=Rect(0.30, 0.14, 0.70, 0.26),
-                confidence=0.45,
-            ),
+        claim = region_text_target(
+            "悟空浏览器累计金币领取", "领取金币", Rect(0.30, 0.14, 0.70, 0.26),
+            strategy="累计金币领取", confidence=0.45,
         )
         if not context.actions.tap_target(claim, timeout=1.5):
             return StepOutcome.skipped("当前没有可领取的累计金币")
@@ -393,9 +347,16 @@ def create_plugin() -> ComposedAppPlugin:
         navigation,
         (surprise,),
         max_dismissals=2,
-        check_after_entry=True,
     )
-    pending = WukongPendingRewardTask(task_page)
+    pending = TimedRewardTask(
+        task_page=task_page,
+        limit=4,
+        label="计时红包",
+        pending=region_text_target(
+            "悟空浏览器已达标计时红包", "待领取", Rect(0.03, 0.68, 0.70, 0.81),
+            strategy="计时红包待领取", confidence=0.45,
+        ),
+    )
     accumulated = WukongAccumulatedRewardTask(spec, task_page)
     return create_daily_plugin(
         spec,

@@ -164,3 +164,25 @@ def coordinate_locator(strategy_id: str, point: Point, priority: int = 200) -> L
         priority=priority,
         options={"point": (point.x, point.y)},
     )
+
+
+def region_text_target(
+    target_id: str,
+    text: str,
+    region: Rect,
+    *,
+    strategy: str,
+    confidence: float,
+    mode: str = "exact",
+) -> TargetSpec:
+    """同一文字与区域先查 UI 树再用 OCR。不同区域或匹配模式请分别声明。"""
+    if mode == "regex":
+        native = regex_locator(f"{strategy}文本", text, region=region)
+    elif mode in {"exact", "contains"}:
+        native = text_locator(f"{strategy}文本", text, contains=mode == "contains", region=region)
+    else:
+        raise ValueError(f"未知文字匹配模式: {mode}")
+    return target(
+        target_id, native,
+        ocr_locator(f"{strategy}OCR", text, mode=mode, region=region, confidence=confidence),
+    )

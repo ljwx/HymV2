@@ -288,7 +288,7 @@ def test_empty_flow_skips_worker_job_and_does_not_consume_daily_run_limit():
     worker.settings = SimpleNamespace(interruptions=InterruptionSettings(enabled=False))
     worker.clock, worker.random = FakeClock(), DeterministicRandom()
     worker.device_settings = SimpleNamespace(apps=(AppRunSettings("kuaishou", flow_steps=()),))
-    worker.session = SimpleNamespace(unlock=lambda: ActionResult.success("unlock"))
+    worker.session = SimpleNamespace(descriptor=DeviceDescriptor("device"), unlock=lambda: ActionResult.success("unlock"))
     worker.state, worker.registry, worker._create_context = Mock(), Mock(), Mock()
     worker._emit_worker_event = Mock()
     worker._finish_cycle = Mock(return_value=0)

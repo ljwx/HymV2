@@ -10,52 +10,14 @@ from datetime import timedelta
 from hym.apps.specs import AppSpec, PopupDismissSpec
 from hym.core.events import EventLevel
 from hym.core.navigation import NavigationResult, NavigationStatus
-from hym.core.models import Observation, Rect, SystemKey, UiTreeSource
+from hym.core.models import Observation, Rect, SystemKey
 from hym.core.pages import PageMatchResult, PageMatchStatus, PageSpec
 from hym.core.targets import LocatorKind, LocatorSpec, ResolvedTarget, TargetSpec
 from hym.runtime.context import AppContext
+from hym.runtime.permissions import PERMISSION_TARGETS, dismiss_optional_permission
 from hym.runtime.task_navigation import record_navigation
 
 
-_INSTALLED_APPS_PERMISSION = TargetSpec(
-    "读取已安装应用提示",
-    tuple(
-        LocatorSpec(
-            f"已安装应用权限文本{index}",
-            LocatorKind.UI_QUERY,
-            options={"contains_text": phrase},
-        )
-        for index, phrase in enumerate(
-            (
-                "获取已安装应用",
-                "读取已安装应用",
-                "查看已安装应用",
-                "获取其他已安装应用",
-                "读取其他已安装应用",
-                "其他已安装的应用",
-                "已安装的应用列表",
-            ),
-            start=1,
-        )
-    ),
-)
-_OPTIONAL_PERMISSION_DENY = TargetSpec(
-    "拒绝非必要权限",
-    tuple(
-        LocatorSpec(f"{label}文本", LocatorKind.UI_TEXT, label, priority=index)
-        for index, label in enumerate(
-            ("不允许", "拒绝", "拒绝并不再询问", "禁止", "不同意", "取消", "暂不"),
-            start=10,
-        )
-    ),
-)
-_SYSTEM_PERMISSION_PACKAGES = frozenset(
-    (
-        "com.android.permissioncontroller",
-        "com.google.android.permissioncontroller",
-        "com.huawei.systemmanager",
-    )
-)
 _DIALOG_CLOSE = TargetSpec(
     "通用弹窗关闭",
     (
@@ -105,8 +67,7 @@ class NavigationController:
         launch_intercepts = (_SHORTCUT_PROMPT, *navigation.launch_intercepts)
         targets = [
             *navigation.launch_dismiss,
-            _INSTALLED_APPS_PERMISSION,
-            _OPTIONAL_PERMISSION_DENY,
+            *PERMISSION_TARGETS,
         ]
         for popup in launch_intercepts:
             targets.append(popup.close_target)
@@ -128,7 +89,7 @@ class NavigationController:
             if observation is None:
                 break
             observation = self._with_popup_close_evidence(context, launch_intercepts, observation)
-            target_id = self.dismiss_optional_permission(context, observation)
+            target_id = dismiss_optional_permission(context, observation)
             if target_id is None:
                 target_id = self.tap_first_in(context, navigation.launch_dismiss, observation)
             if target_id is None:
@@ -202,7 +163,7 @@ class NavigationController:
                         home_page, observation=observation, visual_fallback=False,
                     )
             if observation is not None:
-                permission_id = self.dismiss_optional_permission(context, observation)
+                permission_id = dismiss_optional_permission(context, observation)
                 if permission_id is not None:
                     after_popup(permission_id)
                     continue
@@ -818,28 +779,6 @@ class NavigationController:
             if result.found:
                 return result.target
         return None
-
-    @classmethod
-    def dismiss_optional_permission(
-        cls,
-        context: AppContext,
-        observation: Observation,
-    ) -> str | None:
-        """只拒绝系统权限弹窗或明确的已安装应用列表请求。"""
-
-        system_dialog = observation.activity.package_name in _SYSTEM_PERMISSION_PACKAGES
-        current = observation
-        if system_dialog:
-            native = context.actions.observe(
-                include_ui_tree=True,
-                include_screenshot=False,
-                ui_tree_source=UiTreeSource.SYSTEM,
-            )
-            if native is not None:
-                current = native
-        elif not context.actions.resolve_in(_INSTALLED_APPS_PERMISSION, current).found:
-            return None
-        return cls.tap_first_in(context, (_OPTIONAL_PERMISSION_DENY,), current)
 
     def emit_popup_dismissed(self, context: AppContext, target_id: str) -> None:
         context.emit(

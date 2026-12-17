@@ -4,13 +4,14 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from hym.apps.specs import AudioContentSpec
+from hym.core.control import TaskScope
 from hym.core.events import EventLevel
 from hym.core.models import AppIdentity
 from hym.runtime.context import AppContext
 from hym.runtime.navigation import NavigationController
 from hym.runtime.reward_policy import content_budget
 from hym.core.models import WorkflowStatus
-from hym.runtime.workflow import StepOutcome
+from hym.runtime.workflow import StepDefinition, StepOutcome
 
 
 class AudioPlayback(Protocol):
@@ -161,3 +162,17 @@ class AudioContentTask:
             {"listened_seconds": round(elapsed, 2), "requested_seconds": round(duration, 2),
              "recovery_count": recoveries},
         )
+
+
+def stop_audio_step(app: AppIdentity, label: str) -> StepDefinition:
+    """音频 App 主动选择收尾步骤，确保正常流程结束后停止后台播放。"""
+    def stop(context: AppContext) -> StepOutcome:
+        result = context.session.stop_app(app)
+        if not result.succeeded:
+            return StepOutcome.failure(f"停止{label}失败: {result.message}")
+        return StepOutcome.success(f"{label}已停止，后台音频已结束")
+
+    return StepDefinition(
+        "停止应用", f"停止{label}", stop, max_attempts=2,
+        capture_on_failure=False, allow_interruption_after=False, task_scope=TaskScope.CLEANUP,
+    )

@@ -29,6 +29,15 @@ class DailyTaskSet:
 
 
 @dataclass(frozen=True, slots=True)
+class StepInsertion:
+    """在默认流程中的指定步骤附近插入任务，显式配置仍可重排业务步骤。"""
+
+    anchor: str
+    step: StepDefinition
+    after: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class DailyWorkflowBuilder:
     """组合当前奖励类 App 的默认步骤；其他 App 可以提供自己的构建器。"""
 
@@ -38,6 +47,7 @@ class DailyWorkflowBuilder:
     extra_steps: ExtraStepFactory | None = None
     cleanup_steps: ExtraStepFactory | None = None
     ready_steps: ExtraStepFactory | None = None
+    insertions: tuple[StepInsertion, ...] = ()
 
     def build(self, context: AppContext) -> WorkflowDefinition:
         steps = [
@@ -65,6 +75,8 @@ class DailyWorkflowBuilder:
         if self.cleanup_steps is not None:
             # 清理步骤必须位于余额、提现等业务之后，例如停止后台音频。
             steps.extend(self.cleanup_steps(context))
+        if self.insertions:
+            steps = _insert_steps(steps, self.insertions)
         return WorkflowDefinition(
             "daily",
             f"{self.spec.display_name}每日任务",
@@ -187,3 +199,24 @@ class DailyWorkflowBuilder:
             if not result.succeeded:
                 return StepOutcome.failure(f"启动完成后音量检查失败: {result.message}")
         return StepOutcome.success("启动弹窗处理完成", closed_count=closed)
+
+
+def _insert_steps(steps: list[StepDefinition], insertions: tuple[StepInsertion, ...]) -> list[StepDefinition]:
+    """按声明顺序插入，锚点只允许引用原始步骤，避免隐式依赖。"""
+    anchors = {step.step_id for step in steps}
+    if len(anchors) != len(steps):
+        raise ValueError("默认流程存在重复步骤，无法确定插入位置")
+    ids = set(anchors)
+    for item in insertions:
+        if item.anchor not in anchors:
+            raise ValueError(f"{item.step.step_id} 的定位步骤不存在: {item.anchor}")
+        if item.step.step_id in ids:
+            raise ValueError(f"步骤重复: {item.step.step_id}")
+        ids.add(item.step.step_id)
+    ordered = []
+    for step in steps:
+        matching = [item for item in insertions if item.anchor == step.step_id]
+        ordered.extend(item.step for item in matching if not item.after)
+        ordered.append(step)
+        ordered.extend(item.step for item in matching if item.after)
+    return ordered

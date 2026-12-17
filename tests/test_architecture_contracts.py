@@ -286,6 +286,18 @@ def test_runtime_modules_import_in_fresh_process_without_loading_registry(module
     assert result.returncode == 0, result.stderr
 
 
+def test_device_worker_does_not_import_concrete_apps_or_legacy_runtime():
+    code = """
+import sys
+from hym.runtime.runner import DeviceWorker
+assert not any(name.startswith("hym.apps.app_specs.") for name in sys.modules)
+assert "device.DeviceManager" not in sys.modules
+"""
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                            cwd=Path(__file__).resolve().parents[1])
+    assert result.returncode == 0, result.stderr
+
+
 def test_lazy_public_imports_still_support_existing_callers():
     from hym.apps import AppRegistry, create_default_registry
     from hym.apps.app_specs import kuaishou_spec
