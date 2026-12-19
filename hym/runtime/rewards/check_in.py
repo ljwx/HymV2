@@ -249,6 +249,13 @@ class CheckInTask:
             if state is None:
                 break
 
+            # 动态面板可能在 OCR 期间重排。写账本之前只复核原阶段，
+            # 接受新位置、已完成或遮挡，绝不沿用失效坐标。
+            if state[0] == "action" and state[1].recheck_before_submit:
+                pending_stages = (state[1],)
+                state = context.actions.wait_until(targets, match_state, timeout=0)
+                if state is None:
+                    break
             kind, stage, target, resolved = state
             if kind == "rejected":
                 return self._rejected(context, execution, target, resolved, last_observation)
@@ -345,7 +352,11 @@ class CheckInTask:
             )
             if stage.commit_action and not execution.prepare_submission(stage, target):
                 return StepOutcome.unconfirmed("每日动作账本不允许再次提交签到")
-            if not context.actions.tap_resolved(resolved.target):
+            moved = (context.actions.swipe(stage.swipe) if stage.swipe is not None
+                     else context.actions.tap_resolved(resolved.target))
+            if not moved:
+                if stage.swipe is not None:
+                    return StepOutcome.failure(f"签到阶段滑动失败: {stage.stage_id}")
                 if execution.committed:
                     context.mark_daily_action(
                         "check_in",

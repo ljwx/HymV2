@@ -93,10 +93,12 @@ class AdRewardTask:
         uncertain = 0
         failed = 0
         unavailable = 0
+        skip_reason = None
         attempted = 0
         for index in range(1, total + 1):
             reason = optional_ad_reason(context, self.app_spec.ad, "广告奖励")
             if reason is not None:
+                skip_reason = reason
                 self._emit_finished(context, index, total, reason, "skipped")
                 break
             started_at = context.timing.clock.now()
@@ -142,6 +144,7 @@ class AdRewardTask:
             elif outcome.status is WorkflowStatus.PARTIAL:
                 uncertain += 1
             elif outcome.status is WorkflowStatus.SKIPPED:
+                skip_reason = outcome.message
                 unavailable += 1
             else:
                 failed += 1
@@ -163,7 +166,8 @@ class AdRewardTask:
             if outcome.status is not WorkflowStatus.SUCCESS:
                 break
         summary = self._summarize(completed, uncertain, failed, total, unavailable=unavailable)
-        return StepOutcome(summary.status, summary.message,
+        message = skip_reason if skip_reason and summary.status is WorkflowStatus.SKIPPED else summary.message
+        return StepOutcome(summary.status, message,
                            {**summary.outputs, "attempted": attempted, "not_attempted": total - attempted})
 
     @staticmethod

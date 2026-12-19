@@ -41,3 +41,25 @@ def test_product_close_matches_the_visible_cross_in_both_device_layouts(asset, s
     blank = Observation('test', observation.activity, screenshot=ImageFrame(width, height,
         np.full_like(pixels, 255).tobytes()))
     assert not locator.resolve(popup.close_target, blank).found
+
+
+def test_compact_signin_close_is_shared_and_excludes_the_chest():
+    from hym.apps.app_specs.kuaishou import _signin_receipt_popup
+    cv2 = pytest.importorskip('cv2')
+    np = pytest.importorskip('numpy')
+    resources = Path(__file__).resolve().parents[1] / 'resource'
+    icon = cv2.imread(str(resources / 'kuaishou/signin_close_bkl.png'))
+    locator = HybridLocator(random.Random(0), image_matcher=OpenCvTemplateMatcher(resources))
+    spec = kuaishou_spec()
+    for y in (251, 416):
+        pixels = np.zeros((1440, 720, 3), dtype=np.uint8)
+        pixels[y-22:y+22, 643:687] = icon
+        observation = Observation('bkl', ActivityInfo(spec.identity.package_name, 'KwaiRnActivity'),
+                                  screenshot=ImageFrame(720, 1440, pixels.tobytes()))
+        for target in (spec.check_in.close_target, _signin_receipt_popup().close_target):
+            result = locator.resolve(target, observation)
+            if y == 251:
+                assert result.target.strategy_id == '签到结果紧凑叉号'
+                assert abs(result.target.point.y - .174) < .002
+            else:
+                assert result.target is None or result.target.strategy_id != '签到结果紧凑叉号'

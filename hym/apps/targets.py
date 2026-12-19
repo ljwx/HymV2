@@ -127,7 +127,14 @@ def ocr_locator(
     mode: str = "contains",
     region: Rect | None = None,
     confidence: float = 0.72,
+    required_text: LocatorSpec | None = None,
 ) -> LocatorSpec:
+    """可要求同一帧的另一区域也出现指定文字，主目标仍决定位置。"""
+    if required_text is not None and required_text.kind is not LocatorKind.OCR_TEXT:
+        raise ValueError("同帧文字条件必须是 OCR 定位策略")
+    options: dict[str, Any] = {"mode": mode}
+    if required_text is not None:
+        options["required_text"] = required_text
     return LocatorSpec(
         strategy_id,
         LocatorKind.OCR_TEXT,
@@ -135,7 +142,7 @@ def ocr_locator(
         region=region,
         min_confidence=confidence,
         priority=priority,
-        options={"mode": mode},
+        options=options,
     )
 
 

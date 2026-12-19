@@ -260,6 +260,24 @@ class RewardPolicyTest(unittest.TestCase):
         clock.sleep(86400)
         self.assertEqual(20, content_budget(build('slow-device', 'app1')).remaining)
 
+    def test_ad_summary_preserves_budget_reason_before_and_after_search(self):
+        for budget in (40, 50):
+            with self.subTest(budget=budget):
+                current = context({'optional_ad_time_budget_seconds': budget})
+                current.sample_count = lambda *args: 1
+                current.actions = Mock()
+                current.actions.resolve.return_value = SimpleNamespace(
+                    found=True, target=SimpleNamespace(evidence="领福利"),
+                )
+                def navigate(ctx):
+                    ctx.timing.clock.sleep(10)
+                    return True
+                outcome = AdRewardTask(replace(kuaishou_spec(), ad=self.spec), navigate, Mock()).run(current)
+                self.assertEqual(WorkflowStatus.SKIPPED, outcome.status)
+                self.assertEqual("今天的额外广告时间预算不足", outcome.message)
+                self.assertEqual(int(budget == 50), outcome.outputs["attempted"])
+                current.actions.tap_resolved.assert_not_called()
+
     def test_missing_ad_entry_is_searched_once_without_repeated_navigation(self):
         current = context()
         current.sample_count = lambda *args: 3

@@ -5,7 +5,7 @@ from dataclasses import dataclass, field, fields, is_dataclass
 from enum import Enum
 from typing import Any, Mapping, TypeAlias
 
-from hym.core.models import AppIdentity, Rect
+from hym.core.models import AppIdentity, Rect, SwipeGesture
 from hym.core.pages import ObservationProfile, PageSpec
 from hym.core.targets import TargetSpec
 
@@ -16,6 +16,8 @@ class PopupDismissSpec:
 
     close_target: TargetSpec
     marker: TargetSpec | None = None
+    # 纯画布弹窗的标题也可能不在控件树中。仅启动阶段按需补图。
+    visual_on_launch: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,14 +63,21 @@ class CheckInStageSpec:
     wait_seconds: float | None = None
     reopen_for_confirmation: bool = False
     ad_after_action: bool = False
+    # 滑动阶段只用 action_targets 确认当前位置，不点击锚点。
+    swipe: SwipeGesture | None = None
+    recheck_before_submit: bool = False
 
     def __post_init__(self) -> None:
+        if self.recheck_before_submit and not self.commit_action:
+            raise ValueError("提交前复核仅适用于提交阶段")
         if not self.stage_id:
             raise ValueError("签到阶段 ID 不能为空")
         if not self.action_targets:
             raise ValueError(f"签到阶段 {self.stage_id} 至少需要一个动作目标")
         if self.wait_seconds is not None and self.wait_seconds < 0:
             raise ValueError(f"签到阶段 {self.stage_id} 等待时间不能小于零")
+        if self.swipe is not None and self.commit_action:
+            raise ValueError("滑动只能用于非提交导航阶段")
         if self.reopen_for_confirmation and self.commit_action:
             raise ValueError("结果复核只能重新打开非提交阶段")
 

@@ -266,6 +266,21 @@ class NavigationEfficiencyTest(unittest.TestCase):
         self.assertEqual([self.spec.navigation.home_tab.target_id], actions.tapped)
         self.assertEqual([], actions.pressed)
 
+    def test_launch_visual_popup_requires_marker_and_foreground_app(self):
+        spec = douyin_spec()
+        package = spec.identity.package_name
+        close = "抖音拒绝无声进入设置"
+        popup = {"抖音无声进入提示", close}
+        for seen, foreground, expected in (
+            (popup, package, [close]), ({close}, package, []), (popup, "other.app", []),
+        ):
+            with self.subTest(seen=seen, foreground=foreground):
+                actions = StubActions([set(), seen, set(), set()],
+                                      packages=[package, foreground, package, package])
+                count = NavigationController(spec).dismiss_launch(_context(actions))
+                self.assertEqual(expected, actions.tapped)
+                self.assertEqual(len(expected), count)
+
     def test_launch_denies_installed_apps_permission_from_same_observation(self):
         actions = StubActions(
             [

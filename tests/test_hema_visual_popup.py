@@ -82,3 +82,56 @@ def test_portrait_sdk_interference_needs_owned_activity_and_visible_footer_close
             assert close.strategy_id == '竖屏广告底部可见关闭图片'
             assert .89 < close.point.x < .93 and .90 < close.point.y < .94
     assert session.observations == session.taps == session.backs == 0
+
+
+@pytest.mark.parametrize('title,y,found', [
+    ('翻倍任务开启', 363, True),
+    ('翻倍任务开启', 254, False),
+    ('今日签到可领', 363, False),
+])
+def test_compact_boost_uses_only_the_foreground_close(title, y, found):
+    cv2 = pytest.importorskip('cv2')
+    np = pytest.importorskip('numpy')
+    resources = Path(__file__).resolve().parents[1] / 'resource'
+    context, session, spec = setup(lambda _: (), spec_factory=hema_theater_spec)
+    icon = cv2.imread(str(resources / 'hema_theater/boost_close_bkl.png'))
+    image = np.zeros((1440, 720, 3), dtype=np.uint8)
+    image[y-21:y+21, 587:629] = icon
+    context.actions.locator = HybridLocator(context.random, image_matcher=OpenCvTemplateMatcher(resources))
+    observation = Observation(context.device_id, session.activity,
+        screenshot=ImageFrame(720, 1440, image.tobytes()),
+        ocr_texts=(OcrText(title, Rect(.32, .392, .68, .432), 1, 'vision'),))
+    popup = next(p for p in spec.navigation.task_intercepts if p.close_target.target_id == '河马关闭内容翻倍推广')
+    close = NavigationController.find_popup_close_in(context, (popup,), observation)
+    assert (close is not None) == found
+    if found:
+        assert close.strategy_id == '内容翻倍推广紧凑叉号'
+        assert .25 < close.point.y < .26
+
+
+@pytest.mark.parametrize('text,confidence,found', [
+    ('去签到', 1., True), ('去领取', 1., False), ('领取', 1., False), ('去签到', .5, False),
+])
+def test_returning_user_section_shifts_only_the_daily_signin_entry(text, confidence, found):
+    context, session, spec = setup(lambda _: (), spec_factory=hema_theater_spec)
+    observation = Observation(context.device_id, session.activity, ocr_texts=(
+        OcrText('去领取', Rect(.75, .51, .94, .55), 1, 'vision'),
+        OcrText(text, Rect(.77, .77, .92, .81), confidence, 'vision'),
+    ))
+    stage = next(stage for stage in spec.check_in.stages if stage.swipe)
+    assert not stage.commit_action
+    assert context.actions.resolve_in(stage.action_targets[0], observation).found is found
+
+
+@pytest.mark.parametrize('text,confidence,y,found', [
+    ('点击领264', 1., .87, True), ('点击领264…', .95, .87, True),
+    ('点击领264', .5, .87, False), ('点击领264', 1., .4, False),
+    ('去领取', 1., .87, False), ('01:23领264', 1., .87, False),
+])
+def test_compact_chest_truncation_does_not_match_countdowns(text, confidence, y, found):
+    context, session, spec = setup(lambda _: (), spec_factory=hema_theater_spec)
+    observation = Observation(context.device_id, session.activity, ocr_texts=(
+        OcrText(text, Rect(.72, y-.01, .94, y+.01), confidence, 'vision'),
+    ))
+    assert context.actions.resolve_in(spec.duration_reward.reward_target, observation).found is found
+    assert not context.actions.resolve_in(spec.duration_reward.success_target, observation).found

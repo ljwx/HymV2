@@ -187,12 +187,18 @@ class HybridLocator:
             if key not in self._ocr_cache:
                 self._ocr_cache[key] = self._ocr.recognize(observation.screenshot, locator.region)
             items = self._ocr_cache[key]
-        return [
+        candidates = [
             _Candidate(item.bounds.center, item.bounds, item.confidence, item.text, {"engine": item.engine})
             for item in items
             if _text_matches(item.text, locator.query, locator.options)
             and _inside_region(item.bounds.center, locator.region)
         ]
+        required = locator.options.get("required_text")
+        if candidates and required is not None and not any(
+            item.confidence >= required.min_confidence for item in self._ocr_candidates(required, observation)
+        ):
+            return []
+        return candidates
 
     def _image_candidates(self, locator: LocatorSpec, observation: Observation) -> list[_Candidate]:
         if not locator.query:

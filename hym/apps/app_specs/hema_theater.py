@@ -500,11 +500,13 @@ def hema_theater_spec() -> AppSpec:
     )
     content_boost = PopupDismissSpec(
         marker=region_text_target(
-            "河马内容翻倍任务推广", "翻倍任务开启", Rect(.28, .40, .72, .44),
+            "河马内容翻倍任务推广", "翻倍任务开启", Rect(.28, .38, .72, .44),
             strategy="内容翻倍标题", confidence=.65,
         ),
         close_target=target(
             "河马关闭内容翻倍推广",
+            image_locator("内容翻倍推广紧凑叉号", "hema_theater/boost_close_bkl.png",
+                          region=Rect(.79, .228, .90, .29), confidence=.92),
             ocr_locator("内容翻倍推广可见叉号OCR", r"^[×Xx✕✖]$", mode="regex",
                         region=Rect(.81, .25, .88, .29), confidence=.3),
         ),
@@ -716,6 +718,8 @@ def hema_theater_spec() -> AppSpec:
                                 "河马紧凑任务行去签到OCR", "去签到", mode="exact",
                                 region=Rect(.75, .287, .95, .335), confidence=.65, priority=79,
                             ),
+                            ocr_locator("河马滚动后去签到OCR", "去签到", mode="exact",
+                                        region=Rect(.74, .40, .96, .48), confidence=.85),
                             ocr_locator(
                                 "签到领取OCR",
                                 "领取",
@@ -739,6 +743,21 @@ def hema_theater_spec() -> AppSpec:
                         ocr_locator("立即签到按钮局部OCR", r"^立即签到\s*\+\s*\d+金币$", mode="regex",
                                     region=Rect(.28, .66, .74, .69), confidence=.4, priority=79),
                     ),),
+                ),
+                # 老朋友专区会把签到行推到浮动宝箱后面，先移开再按正常行重新定位。
+                CheckInStageSpec(
+                    "移开签到行上的浮动宝箱",
+                    (region_text_target(
+                        "河马下移签到入口", "去签到", Rect(.73, .72, .96, .83),
+                        strategy="河马下移任务行去签到", confidence=.85,
+                    ),),
+                    state_markers=(region_text_target(
+                        "河马下移今日签到标题", "今日签到", Rect(.02, .685, .50, .84),
+                        strategy="河马下移今日签到", confidence=.85,
+                    ),),
+                    commit_action=False,
+                    reopen_for_confirmation=True,
+                    swipe=SwipeGesture(Point(.50, .71), Point(.50, .37), .78),
                 ),
             ),
             success_targets=(
@@ -840,6 +859,9 @@ def hema_theater_spec() -> AppSpec:
             reward_target=target(
                 "河马剧场宝箱奖励",
                 regex_locator("宝箱领取文本", r"点击领\d+金币", priority=20),
+                # 浮动宝箱截断单位，数字仅用于定位。仍需独立开箱回执。
+                ocr_locator("紧凑宝箱领取提示OCR", r"^点击领[1-9]\d{1,3}(?:…|⋯|\.{1,3})?$",
+                            mode="regex", region=Rect(.70, .69, 1, .94), confidence=.9),
                 ocr_locator(
                     "宝箱领取OCR",
                     r"点击领\s*\d+\s*金币",

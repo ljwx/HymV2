@@ -36,7 +36,7 @@
 - 任务入口：识别底部“赚钱”文字、描述或图片，支持底栏位置变化；不盲点中间拍摄按钮。任务页：“金币收益”/
   “现金收益”的文字或描述，以及新版“今日签到立即领…金币，做任务最高领…金币”描述，
   兼容“已签到N天”/标题“赚钱任务”/新版签到或看视频任务 OCR。
-  列表下翻时先点“返回顶部”，再识别签到。
+  优先处理当前可见的签到行。找不到时回顶，日常任务靠近屏底时有限上滑。
 - 视频广告：“当前直播间可用”/“广告”/“查看详情”/“立即下载”。
 - 普通视频：“全屏观看”或“拍同款”；长视频：“点击进入看全集”/“听抖音”/“合集”。
 - 激励广告入口只在右侧出现“去观看”时点击；播放页使用
@@ -82,12 +82,12 @@ from hym.apps.targets import (
     text_locator,
 )
 from hym.core.control import TaskScope
-from hym.core.models import AppIdentity, Point, Rect, SystemKey, UiTreeSource, WorkflowStatus
+from hym.core.models import AppIdentity, Point, Rect, SwipeGesture, SystemKey, UiTreeSource, WorkflowStatus
 from hym.core.pages import ObservationProfile, PageSpec
 from hym.core.targets import LocatorKind, LocatorSpec
 from hym.runtime.context import AppContext, DailyActionStatus
 from hym.runtime.navigation import NavigationController
-from hym.runtime.rewards import BalanceTask, CheckInTask
+from hym.runtime.rewards import BalanceTask, CheckInTask, WithdrawalTask
 from hym.runtime.rewards.check_in import confirmation_grace_elapsed
 from hym.runtime.navigation_budget import navigation_operation
 from hym.runtime.rewards.direct import submit_daily_once
@@ -194,6 +194,8 @@ def douyin_spec() -> AppSpec:
         ),
         required=True,
     )
+    # 任务页重新打开后可能恢复到中间位置，沿用相同的行标题与按钮偏移。
+    wallet_title_regions = (Rect(.12, .45, .41, .92), Rect(.12, .12, .41, .48))
     task_entry = target(
         "抖音任务入口",
         text_locator("赚钱底栏文本", "赚钱", region=Rect(0.18, 0.90, 0.82, 1.0), priority=10),
@@ -223,6 +225,9 @@ def douyin_spec() -> AppSpec:
         # 再在同一顶部按钮中读完整的“赚”，仍要求高置信度与精确文字。
         ocr_locator("顶部赚钱入口右移半遮挡OCR", "赚", mode="exact",
                     region=Rect(.745, .06, .80, .09), confidence=.95, priority=25),
+        # 紧凑页头左上多留字边，避免首笔被截掉，不降低单字置信度。
+        ocr_locator("顶部赚钱入口紧凑半遮挡OCR", "赚", mode="exact",
+                    region=Rect(.724, .046, .78, .09), confidence=.95, priority=26),
         image_locator("任务标签图片", "douyin/main_task_tab.png"),
         # 同一设备的底栏会切成中间“+”拍摄按钮，不能在未识别入口时盲点中间。
         required=True,
@@ -240,6 +245,10 @@ def douyin_spec() -> AppSpec:
         ocr_locator(
             "滚动页头金币收益OCR", "金币收益", mode="exact",
             region=Rect(.13, .075, .28, .10), confidence=.95,
+        ),
+        ocr_locator(
+            "滚动紧凑页头金币收益OCR", "金币收益", mode="exact",
+            region=Rect(.13, .046, .28, .08), confidence=.95,
         ),
         regex_locator(
             "任务列表签到奖励描述",
@@ -434,6 +443,18 @@ def douyin_spec() -> AppSpec:
             coordinate_locator("团购超值券底部关闭坐标", Point(.50, .773)),
         ),
     )
+    silent_prompt = region_text_target(
+        "抖音无声进入提示", "设置无声进入抖音", Rect(.23, .78, .77, .84),
+        strategy="无声进入标题", confidence=.9,
+    )
+    silent_popup = PopupDismissSpec(
+        marker=silent_prompt,
+        visual_on_launch=True,
+        close_target=region_text_target(
+            "抖音拒绝无声进入设置", "拒绝", Rect(.03, .90, .47, .995),
+            strategy="拒绝无声进入设置", confidence=.9,
+        ),
+    )
     reservation_popup = PopupDismissSpec(
         marker=target(
             "抖音预约礼包弹窗",
@@ -458,8 +479,8 @@ def douyin_spec() -> AppSpec:
             home_tab,
             task_entry,
             task_marker,
-            launch_intercepts=(dismiss_update, _expanded_group_coupon_popup(), group_coupon_popup, reservation_popup),
-            home_intercepts=(dismiss_update, coupon_popup, _expanded_group_coupon_popup(), group_coupon_popup, reservation_popup),
+            launch_intercepts=(dismiss_update, silent_popup, _expanded_group_coupon_popup(), group_coupon_popup, reservation_popup),
+            home_intercepts=(dismiss_update, silent_popup, coupon_popup, _expanded_group_coupon_popup(), group_coupon_popup, reservation_popup),
             task_intercepts=(coupon_popup, _expanded_group_coupon_popup(), group_coupon_popup, reservation_popup, PopupDismissSpec(
                 marker=target(
                     "抖音广告累计奖励评价弹窗",
@@ -479,7 +500,7 @@ def douyin_spec() -> AppSpec:
                 "douyin.home",
                 package_name,
                 (home_marker, home_tab),
-                forbidden_markers=(task_marker, update_prompt),
+                forbidden_markers=(task_marker, update_prompt, silent_prompt),
                 activity_patterns=(r"SplashActivity$",),
                 # 详情页也保留 viewpager；必须同时看到首页底栏，才能点击赚钱坐标。
                 minimum_markers=2,
@@ -498,13 +519,6 @@ def douyin_spec() -> AppSpec:
         # 中间阶段只负责导航，确认领取阶段才写入待确认检查点
         check_in=CheckInSpec(
             stages=(
-                CheckInStageSpec(
-                    "回到任务页顶部",
-                    (_return_to_top(),),
-                    commit_action=False,
-                    reopen_for_confirmation=True,
-                    wait_seconds=2.0,
-                ),
                 CheckInStageSpec(
                     "提交新人签到",
                     (
@@ -587,19 +601,19 @@ def douyin_spec() -> AppSpec:
                             ),
                             LocatorSpec(
                                 "天天金币签到行按钮", LocatorKind.ANCHOR_OFFSET,
-                                r"^(?:今日|明日)签到立即领\d+金币", region=Rect(0.05, 0.45, 0.72, 0.92),
+                                r"^(?:今日|明日)签到立即领\d+金币", region=Rect(0.05, 0.12, 0.72, 0.92),
                                 min_confidence=0.8, priority=90,
                                 options={"anchor_kind": LocatorKind.UI_REGEX.value,
                                          "offset_x": 0.42, "offset_y": -0.02},
                             ),
-                            LocatorSpec(
-                                "天天金币签到行按钮OCR", LocatorKind.ANCHOR_OFFSET,
-                                "天天领金币", region=Rect(0.12, 0.45, 0.41, 0.92),
-                                min_confidence=0.4, priority=91,
+                            *(LocatorSpec(
+                                "天天金币签到行按钮OCR" if i == 0 else "上半屏天天金币签到行按钮OCR",
+                                LocatorKind.ANCHOR_OFFSET, "天天领金币", region=region,
+                                min_confidence=0.4, priority=91 + i,
                                 options={"anchor_kind": LocatorKind.OCR_TEXT.value,
                                          "anchor_options": {"mode": "exact"},
                                          "offset_x": 0.57, "offset_y": 0.025},
-                            ),
+                            ) for i, region in enumerate(wallet_title_regions)),
                         ),
                     ),
                     state_markers=(
@@ -630,21 +644,19 @@ def douyin_spec() -> AppSpec:
                             regex_locator(
                                 "天天金币签到任务描述",
                                 r"(?:今日|明日)签到立即领\d+金币",
-                                region=Rect(0.05, 0.45, 0.70, 0.92),
+                                region=Rect(0.05, 0.12, 0.70, 0.92),
                             ),
                             ocr_locator(
                                 "天天金币签到任务说明OCR",
                                 r"(?:今日|明日)签到立即领\d+金币",
                                 mode="regex",
-                                region=Rect(0.05, 0.45, 0.70, 0.92),
+                                region=Rect(0.05, 0.12, 0.70, 0.92),
                                 confidence=0.6,
                             ),
-                            ocr_locator(
-                                "天天领金币OCR",
-                                "天天领金币",
-                                region=Rect(0.12, 0.45, 0.41, 0.92),
-                                confidence=0.4,
-                            ),
+                            *(ocr_locator(
+                                "天天领金币OCR" if i == 0 else "上半屏天天领金币OCR",
+                                "天天领金币", region=region, mode="exact", confidence=.4,
+                            ) for i, region in enumerate(wallet_title_regions)),
                         ),
                     ),
                     commit_action=False,
@@ -668,29 +680,36 @@ def douyin_spec() -> AppSpec:
                                 region=Rect(0.58, 0.20, 0.98, 0.45),
                                 confidence=0.45,
                             ),
-                            coordinate_locator("钱包今日领取坐标", Point(0.82, 0.33), priority=210),
                         ),
                     ),
-                    state_markers=(
-                        target(
-                            "抖音钱包今日可领",
-                            text_locator("累计金币收益文本", "累计金币收益", contains=True),
-                            text_locator(
-                                "钱包今日可领文本",
-                                "今日可领",
-                                contains=True,
-                                region=Rect(0.04, 0.18, 0.70, 0.48),
-                                priority=21,
-                            ),
-                            ocr_locator(
-                                "钱包今日可领OCR",
-                                r"今日可领|累计金币收益",
-                                mode="regex",
-                                region=Rect(0.04, 0.16, 0.98, 0.48),
-                                confidence=0.4,
-                            ),
-                        ),
-                    ),
+                    state_markers=(region_text_target(
+                        "抖音钱包今日可领", "今日可领", Rect(.05, .20, .46, .43),
+                        strategy="钱包今日可领", confidence=.6,
+                    ),),
+                    recheck_before_submit=True,
+                ),
+                # 回顶和上滑仅在本屏没有可处理的签到入口时使用。
+                CheckInStageSpec(
+                    "回到任务页顶部",
+                    (_return_to_top(),),
+                    commit_action=False,
+                    reopen_for_confirmation=True,
+                    wait_seconds=2.0,
+                ),
+                CheckInStageSpec(
+                    "展开日常任务列表",
+                    (region_text_target(
+                        "抖音屏底日常任务", "日常任务", Rect(.02, .76, .37, .96),
+                        strategy="屏底日常任务", confidence=.9,
+                    ),),
+                    state_markers=(region_text_target(
+                        "抖音赚钱任务页标题", "赚钱任务", Rect(.25, .03, .80, .14),
+                        strategy="赚钱任务页标题", confidence=.9,
+                    ),),
+                    commit_action=False,
+                    reopen_for_confirmation=True,
+                    swipe=SwipeGesture(Point(.50, .80), Point(.50, .40), .75),
+                    wait_seconds=2.0,
                 ),
             ),
             success_targets=(
@@ -741,8 +760,8 @@ def douyin_spec() -> AppSpec:
                 ),
             ),
             close_with_back=True,
-            # 返顶、打开钱包、两次反证、唯一补交、到账，另留一次干扰处置。
-            max_transitions=6,
+            # 回顶、上滑、打开钱包、两次反证、唯一补交、到账，另留一次干扰处置。
+            max_transitions=7,
             # 冷启动可能先展示昨日缓存的“明天领”；只用当前明确的去签到按钮反证。
             revalidate_cached=True,
             not_done_targets=(region_text_target(
@@ -1238,8 +1257,10 @@ def create_plugin() -> ComposedAppPlugin:
         navigation=navigation,
         task_page_navigator=task_page,
     )
+    account_page = DouyinBalancePageNavigator(task_page)
     tasks = replace(tasks, check_in=DouyinCheckInTask(spec, task_page).run,
-                    balance=BalanceTask(spec, DouyinBalancePageNavigator(task_page)).run)
+                    balance=BalanceTask(spec, account_page).run,
+                    withdrawal=WithdrawalTask(spec, account_page).run)
     regular = DouyinRegularCheckInTask(spec, task_page)
     return create_daily_plugin(
         spec,

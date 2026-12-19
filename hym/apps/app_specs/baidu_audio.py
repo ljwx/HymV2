@@ -69,6 +69,11 @@ _LOGIN_REQUIRED = target(
                 region=Rect(.15, .10, .85, .20), confidence=.4),
 )
 
+# 短剧播放器的广告卡可能盖住原有集数。只作来源页证据，不点击广告。
+_PLAYER_AD_DETAILS = region_text_target(
+    "畅听播放器底部详情广告", "查看详情", Rect(.03, .865, .71, .93),
+    strategy="畅听底部广告详情", confidence=.90,
+)
 _SHORT_DRAMA_TASK_TAB = region_text_target(
     "百度畅听短剧页任务底栏", "任务", Rect(.37, .94, .63, 1),
     strategy="短剧任务底栏", confidence=.4,
@@ -183,8 +188,9 @@ class BaiduAudioTaskPageNavigator:
             return (current is not None and current.activity.package_name == spec.identity.package_name
                     and spec.video is not None
                     and self._source_footer_found(context, spec, current)
-                    and context.actions.resolve_in(spec.video.feed_marker, current).found
                     and context.actions.resolve_in(_SHORT_DRAMA_TASK_TAB, current).found
+                    and (context.actions.resolve_in(spec.video.feed_marker, current).found
+                         or context.actions.resolve_in(_PLAYER_AD_DETAILS, current).found)
                     and not any(context.actions.resolve_in(t, current).found for t in protected))
         for _ in range(2):
             if not still_source(observation):
@@ -281,6 +287,17 @@ def baidu_audio_spec() -> AppSpec:
     package_name = "com.baidu.searchbox.tomas"
     profile = ObservationProfile(UiTreeSource.APPLICATION)
     chest_choice = chest_choice_popup("百度畅听版")
+    return_gift = PopupDismissSpec(
+        visual_on_launch=True,
+        marker=region_text_target(
+            "百度畅听版回归礼包", "回归大礼包", Rect(.33, .279, .67, .336),
+            strategy="回归大礼包标题", confidence=.9,
+        ),
+        close_target=region_text_target(
+            "百度畅听版关闭回归礼包", r"^[×Xx✕✖]$", Rect(.79, .28, .88, .36),
+            strategy="回归礼包右上角叉号", mode="regex", confidence=.3,
+        ),
+    )
     treasure_campaign = PopupDismissSpec(
         marker=target(
             "百度畅听版寻宝活动弹窗",
@@ -378,6 +395,15 @@ def baidu_audio_spec() -> AppSpec:
         coordinate_locator("畅听短剧底栏坐标", Point(0.30, 0.96)),
         required=True,
     )
+    # 海报把当前集和总集数拆成两行。单独的“第 N 集”也会出现在视频正文。
+    episode_pair = ocr_locator(
+        "畅听分行集数OCR", r"^第\s*[1-9]\d*\s*集$", mode="regex",
+        region=Rect(.70, .80, .99, .885), confidence=.85,
+        required_text=ocr_locator(
+            "畅听分行总集数OCR", r"^[共全]\s*[1-9]\d*\s*集$", mode="regex",
+            region=Rect(.205, .85, .57, .91), confidence=.85,
+        ),
+    )
     feed_marker = target(
         "百度畅听版短剧流标记",
         activity_locator("畅听沉浸短剧播放器Activity",
@@ -385,6 +411,7 @@ def baidu_audio_spec() -> AppSpec:
                          package_name=package_name),
         ocr_locator("畅听推荐流找剧页头OCR", "找剧", mode="exact",
                     region=Rect(.13, .065, .32, .11), confidence=.45),
+        episode_pair,
         regex_locator("畅听短剧集数文字", r"第\s*\d+\s*集.*[共全]\s*\d+\s*集"),
         ocr_locator("畅听短剧集数OCR", r"第\s*\d+\s*集.*[共全]\s*\d+\s*集",
                     mode="regex", region=Rect(0.0, 0.82, 0.78, 0.94), confidence=0.4),
@@ -549,9 +576,9 @@ def baidu_audio_spec() -> AppSpec:
             reselect_home_tab=True,
             select_home_tab_before_task=False,
             # 首次协议留给人工；营销挽留只能点取消，不点领取或同意。
-            launch_intercepts=(update_popup, chest_choice, helper_prompt, treasure_campaign),
-            home_intercepts=(navigation_ad_exit, navigation_ad, update_popup, chest_choice, leave_prompt, boost_prompt, challenge_prompt, helper_prompt, treasure_campaign),
-            task_intercepts=(navigation_ad_exit, navigation_ad, update_popup, chest_choice, leave_prompt, boost_prompt, challenge_prompt, helper_prompt, treasure_campaign),
+            launch_intercepts=(update_popup, chest_choice, helper_prompt, treasure_campaign, return_gift),
+            home_intercepts=(navigation_ad_exit, navigation_ad, update_popup, chest_choice, leave_prompt, boost_prompt, challenge_prompt, helper_prompt, treasure_campaign, return_gift),
+            task_intercepts=(navigation_ad_exit, navigation_ad, update_popup, chest_choice, leave_prompt, boost_prompt, challenge_prompt, helper_prompt, treasure_campaign, return_gift),
             task_preserve=(signin_panel,),
             home_page=PageSpec(
                 "baidu_audio.main",
@@ -802,6 +829,8 @@ def baidu_audio_spec() -> AppSpec:
                     text_locator("畅听广告文本", "广告", contains=True),
                     text_locator("畅听立即下载文本", "立即下载", contains=True, priority=21),
                     text_locator("畅听查看详情文本", "查看详情", contains=True, priority=22),
+                    ocr_locator("畅听紧凑短剧广告标签OCR", "广告", mode="exact",
+                                region=Rect(.55, .764, .75, .845), confidence=.85),
                     ocr_locator("畅听短剧流广告标签OCR", "广告", mode="exact",
                                 region=Rect(.63, .81, .73, .845), confidence=.45),
                 ),

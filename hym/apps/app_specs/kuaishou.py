@@ -178,6 +178,12 @@ def _signin_success():
     )
 
 
+def _signin_close_icon():
+    # 紧凑结果面板的叉号在 y=.174，文字识别常为空。限定右上角，避开下方宝箱。
+    return image_locator("签到结果紧凑叉号", "kuaishou/signin_close_bkl.png",
+                         region=Rect(.87, .14, .98, .21), confidence=.93, priority=69)
+
+
 def _signin_receipt_popup():
     """签到凭据交给签到任务；领取其他奖励前才清理这个结果层。"""
     return PopupDismissSpec(
@@ -189,6 +195,7 @@ def _signin_receipt_popup():
         ),
         close_target=target(
             "快手关闭签到结果",
+            _signin_close_icon(),
             layout_locator("签到结果关闭结构", IMAGE, position=(.92, .195),
                            size=(.071, .031), position_tolerance=.025, size_tolerance=.6),
             ocr_locator("签到结果关闭局部OCR", r"^[×Xx✕✖]$", mode="regex",
@@ -259,6 +266,7 @@ def kuaishou_spec() -> AppSpec:
     )
     task_close = target(
         "快手任务弹窗关闭",
+        _signin_close_icon(),
         image_locator("任务页关闭图片", "kuaishou/task_tab_page_close_icon.png"),
         layout_locator("任务页关闭结构", IMAGE, position=(0.92, 0.1921), size=(0.0708, 0.0314)),
         ocr_locator("签到结果关闭局部OCR", r"^[×Xx✕✖]$", mode="regex",
@@ -399,6 +407,16 @@ def kuaishou_spec() -> AppSpec:
         ),
     )
 
+    meal_exit_popup = PopupDismissSpec(
+        marker=region_text_target(
+            "快手饭补挽留弹窗", r"^现在能领[早午晚]饭补贴哦[！!]?$", Rect(.37, .515, .95, .61),
+            strategy="饭补挽留标题", confidence=.85, mode="regex",
+        ),
+        close_target=region_text_target(
+            "快手离开饭补挽留", "狠心离开", Rect(.06, .81, .50, .92),
+            strategy="饭补左侧离开", confidence=.85,
+        ),
+    )
     coin_pool_popup = PopupDismissSpec(
         marker=region_text_target(
             "快手投币瓜分推广弹窗", "瓜分百亿金币", Rect(.12, .32, .90, .46),
@@ -557,6 +575,7 @@ def kuaishou_spec() -> AppSpec:
             home_intercepts=(
                 product_card_popup,
                 livestream_coupon_popup,
+                meal_exit_popup,
                 PopupDismissSpec(
                     close_target=text_target(
                         "快手确认离开",

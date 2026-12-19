@@ -65,6 +65,7 @@ class NavigationController:
     def dismiss_launch(self, context: AppContext) -> int:
         navigation = self.spec.navigation
         launch_intercepts = (_SHORTCUT_PROMPT, *navigation.launch_intercepts)
+        visual_popups = tuple(p for p in launch_intercepts if p.visual_on_launch and p.marker is not None)
         targets = [
             *navigation.launch_dismiss,
             *PERMISSION_TARGETS,
@@ -75,7 +76,7 @@ class NavigationController:
                 targets.append(popup.marker)
 
         closed = 0
-        # 最多处理两层连续弹窗，正常启动只观察一次。
+        # 最多处理两层连续弹窗，每层只读取一次应用控件树。
         for attempt in range(2):
             used_activity_fallback = False
             observation = context.actions.observe_for(targets, include_screenshot=False)
@@ -93,11 +94,15 @@ class NavigationController:
             if target_id is None:
                 target_id = self.tap_first_in(context, navigation.launch_dismiss, observation)
             if target_id is None:
-                target_id = self.dismiss_popup_in(
-                    context,
-                    launch_intercepts,
-                    observation,
-                )
+                close = self.find_popup_close_in(context, launch_intercepts, observation)
+                if (close is None and visual_popups and observation.screenshot is None
+                        and not observation.ocr_texts
+                        and observation.activity.package_name == self.spec.identity.package_name):
+                    visual = context.actions.with_screenshot(observation)
+                    if visual is not None and visual.activity.package_name == self.spec.identity.package_name:
+                        close = self.find_popup_close_in(context, visual_popups, visual)
+                if close is not None and context.actions.tap_resolved(close):
+                    target_id = close.target_id
             if target_id is None:
                 if used_activity_fallback and attempt == 0:
                     context.timing.operation_delay()

@@ -598,7 +598,7 @@ def test_locator_query_typo_is_rejected_before_any_device_action():
 TASK = (label('title', '任务中心'), label('content', '日常任务'))
 
 
-@pytest.mark.parametrize('row_y', [.64, .80])
+@pytest.mark.parametrize('row_y', [.428, .64, .80])
 @pytest.mark.parametrize('native', [True, False])
 @pytest.mark.parametrize('day', ['今日', '明日'])
 def test_douyin_wallet_entry_follows_signin_row_and_ignores_neighbor_claim_buttons(row_y, native, day):
@@ -3137,14 +3137,16 @@ def test_audio_task_entry_requires_a_visible_bottom_tab(scene):
         assert resolved.target.point == bounds.center
 
 
-@pytest.mark.parametrize('scene', ['short_drama', 'cash_home', 'reward', 'foreign', 'unrelated'])
+@pytest.mark.parametrize('scene', ['short_drama', 'cash_home', 'reward', 'foreign', 'unrelated', 'ad_card'])
 def test_audio_returns_to_baidu_before_using_shared_wallet_entry(scene):
     def nodes(s):
         source = replace(label('source', '百度'), bounds=Rect(.03, .97, .15, .995))
         if s.taps or scene == 'cash_home':
             return (source, replace(label('cash', '领现金'), bounds=Rect(.45, .97, .55, .995)))
         result = (source, replace(label('task', '任务'), bounds=Rect(.47, .97, .53, .995)))
-        if scene != 'unrelated':
+        if scene == 'ad_card':
+            result += (replace(label('ad', '查看详情'), bounds=Rect(.4, .87, .64, .90)),)
+        elif scene != 'unrelated':
             result += (label('player', '全屏观看'),)
         if scene == 'reward':
             result += (label('reward', '金币到账'),)
@@ -3157,7 +3159,7 @@ def test_audio_returns_to_baidu_before_using_shared_wallet_entry(scene):
     with patch.object(NavigationController, 'hard_restart_app') as restart:
         navigator._restore_player_source(context)
         navigator._restore_player_source(context)
-    assert session.taps == int(scene == 'short_drama')
+    assert session.taps == int(scene in {'short_drama', 'ad_card'})
     assert session.backs == 0
     restart.assert_not_called()
 
@@ -6065,3 +6067,169 @@ def test_fanqie_completed_ad_uses_visible_close_button_before_back():
     assert outcome.status is WorkflowStatus.SUCCESS
     assert session.taps == 1
     assert session.backs == 0
+
+
+@pytest.mark.parametrize('scene,swipes,opens', [
+    ('visible', 0, 1), ('below_fold', 1, 1), ('stuck', 1, 0),
+    ('no_header', 0, 0), ('no_section', 0, 0), ('foreign', 0, 0),
+])
+def test_douyin_wallet_search_never_taps_section_or_returns_past_visible_row(scene, swipes, opens):
+    def nodes(s):
+        if s.taps:
+            return (replace(label('receipt', '今日已领'), bounds=Rect(.72, .31, .87, .33)),)
+        if scene == 'visible' or scene == 'below_fold' and s.swipe_gestures:
+            return (
+                replace(label('top', '返回顶部'), bounds=Rect(.80, .05, .95, .08)),
+                replace(label('row', '天天领金币'), bounds=Rect(.16, .54, .37, .57)),
+                replace(label('desc', description='今日签到立即领10金币，做任务最高领1000金币'),
+                        bounds=Rect(.16, .57, .71, .61)),
+            )
+        return (
+            replace(label('header', '首页' if scene == 'no_header' else '赚钱任务'),
+                    bounds=Rect(.4, .05, .6, .08)),
+            replace(label('section', '其他任务' if scene == 'no_section' else '日常任务'),
+                    bounds=Rect(.04, .91, .22, .94)),
+        )
+
+    context, session, spec = setup(nodes, spec_factory=douyin_spec, check_in_state_timeout_seconds=0)
+    if scene == 'foreign':
+        session.activity = ActivityInfo('other.package', 'MainActivity')
+    outcome = DouyinCheckInTask(spec, lambda _: True).run(context)
+    assert (outcome.status is WorkflowStatus.ALREADY_DONE) is bool(opens)
+    assert len(session.swipe_gestures) == swipes
+    assert session.taps == opens
+    assert context.action_records.read('check_in')['submission_attempts'] == 0
+
+
+def test_check_in_swipe_cannot_commit():
+    stage = next(stage for stage in douyin_spec().check_in.stages if stage.swipe)
+    with pytest.raises(ValueError, match='滑动'):
+        replace(stage, commit_action=True, reopen_for_confirmation=False)
+
+
+@pytest.mark.parametrize('second', ['moved', 'gone', 'receipt', 'foreign'])
+def test_douyin_wallet_revalidates_after_card_moves_before_writing_ledger(second):
+    context, session, spec = setup(lambda _: (), spec_factory=douyin_spec, check_in_state_timeout_seconds=0)
+    def nodes(s):
+        if s.taps or s.observations > 1 and second == 'receipt':
+            return (replace(label('done', '今日已领'), bounds=Rect(.72, .36, .87, .40)),)
+        if s.observations == 1:
+            return tuple(replace(node, bounds=Rect(.75, .33, .83, .35)) if node.node_id == 'claim'
+                         else node for node in pending_wallet_nodes())
+        if second == 'gone':
+            return pending_wallet_nodes()[:-1]
+        return pending_wallet_nodes()
+    session.nodes = nodes
+    original_observe = session.observe
+    def observe(request):
+        if second == 'foreign' and session.observations:
+            session.activity = ActivityInfo('other.package', 'OtherActivity')
+        return original_observe(request)
+    session.observe = observe
+    # 关闭初始缓存复核，第一帧即为提交前的动态钱包卡片。
+    spec = replace(spec, check_in=replace(spec.check_in, revalidate_cached=False))
+    with patch.object(session, 'tap', wraps=session.tap) as tap:
+        outcome = DouyinCheckInTask(spec, lambda _: True).run(context)
+    assert tap.call_count == int(second == 'moved')
+    assert context.action_records.read('check_in')['submission_attempts'] == tap.call_count
+    if second == 'moved':
+        assert outcome.status is WorkflowStatus.SUCCESS
+        assert .36 < tap.call_args.args[0].y < .40
+    elif second == 'receipt':
+        assert outcome.status is WorkflowStatus.ALREADY_DONE
+
+
+def test_kuaishou_meal_exit_dismissed_before_restarting_same_activity():
+    def nodes(s):
+        if s.taps:
+            return (replace(label('home', '首页'), bounds=Rect(.04, .93, .16, .99)),)
+        if s.backs:
+            return (
+                replace(label('title', '现在能领晚饭补贴哦！'), bounds=Rect(.4, .55, .91, .58)),
+                replace(label('leave', '狠心离开'), bounds=Rect(.19, .85, .4, .89)),
+                replace(label('claim', '立即领取'), bounds=Rect(.62, .85, .85, .89)),
+            )
+        return (label('title', '任务中心'),)
+    context, session, spec = setup(nodes)
+    original_tap = session.tap
+    def leave(point, duration):
+        assert point.x < .5 and point.y > .81
+        session.activity = ActivityInfo(spec.identity.package_name, 'HomeActivity')
+        return original_tap(point, duration)
+    session.tap = leave
+    with patch.object(NavigationController, 'hard_restart_app') as restart:
+        assert KuaishouNavigationController(spec).go_home(context)
+    restart.assert_not_called()
+    assert session.taps == session.backs == 1
+
+
+@pytest.mark.parametrize('moves', [True, False])
+def test_hema_floating_chest_cannot_receive_signin_tap(moves):
+    def nodes(s):
+        if not s.swipe_gestures or not moves:
+            return (
+                replace(label('daily', '今日签到'), bounds=Rect(.05, .76, .26, .79)),
+                replace(label('entry', '去签到'), bounds=Rect(.78, .77, .91, .81)),
+            )
+        if not s.taps:
+            return (replace(label('entry', '去签到'), bounds=Rect(.78, .40, .91, .44)),)
+        return (replace(label('receipt', '明日签到可领'), bounds=Rect(.10, .38, .50, .42)),)
+    context, session, spec = setup(nodes, spec_factory=hema_theater_spec, check_in_state_timeout_seconds=0)
+    with patch.object(session, 'tap', wraps=session.tap) as tap:
+        CheckInTask(spec, lambda _: True).run(context)
+    assert len(session.swipe_gestures) == 1
+    assert tap.call_count == int(moves)
+    if moves:
+        assert tap.call_args.args[0].y < .5
+    assert context.action_records.read('check_in')['submission_attempts'] == 0
+
+
+@pytest.mark.parametrize('scene', ['gift', 'missing_close', 'unrelated', 'wrong_corner'])
+def test_audio_return_gift_never_uses_the_withdrawal_button(scene):
+    context, session, spec = setup(lambda _: (), spec_factory=baidu_audio_spec)
+    popup = next(p for p in spec.navigation.launch_intercepts if p.marker.target_id == '百度畅听版回归礼包')
+    assert popup in spec.navigation.home_intercepts and popup in spec.navigation.task_intercepts
+    texts = [OcrText('回归大礼包' if scene != 'unrelated' else '红包已入账',
+                     Rect(.38, .295, .63, .32), 1., 'vision'),
+             OcrText('立即提现', Rect(.32, .61, .67, .68), 1., 'vision')]
+    if scene != 'missing_close':
+        texts.append(OcrText('X', Rect(.81, .31, .86, .33) if scene != 'wrong_corner'
+                             else Rect(.81, .18, .86, .20), .3, 'vision'))
+    observation = Observation(context.device_id, ActivityInfo(spec.identity.package_name, 'RedPacketTaskGuideActivity'),
+                              ocr_texts=tuple(texts))
+    close = NavigationController.find_popup_close_in(context, (popup,), observation)
+    assert (close is not None) == (scene == 'gift')
+    if close:
+        assert close.point.y < .36 and close.point.x > .79
+
+
+@pytest.mark.parametrize('case', ['both', 'caption', 'missing_total', 'weak_total', 'misplaced', 'other_frame'])
+def test_audio_split_episode_title_requires_both_parts_in_one_observation(case):
+    context, session, spec = setup(lambda _: (), spec_factory=baidu_audio_spec)
+    episode = OcrText('第1集', Rect(.75, .82, .91, .86), 1, 'vision')
+    total = OcrText('共69集', Rect(.25, .86, .42, .90), 1, 'vision')
+    if case == 'caption':
+        episode = replace(episode, text='推荐第1集')
+    if case == 'weak_total':
+        total = replace(total, confidence=.4)
+    if case == 'misplaced':
+        total = replace(total, bounds=Rect(.2, .6, .4, .63))
+    def match(texts):
+        observation = Observation(context.device_id, session.activity, ocr_texts=texts)
+        return context.actions.resolve_in(spec.video.feed_marker, observation)
+    if case == 'other_frame':
+        assert not match((total,)).found
+    result = match((episode,) if case in {'other_frame', 'missing_total'} else (episode, total))
+    assert result.found is (case == 'both')
+    if result.found:
+        assert result.target.point == episode.bounds.center
+
+
+def test_douyin_wallet_does_not_submit_using_only_total_or_a_missing_button():
+    for missing in ('pending', 'claim'):
+        context, session, spec = setup(
+            lambda _: tuple(x for x in pending_wallet_nodes() if x.node_id != missing),
+            spec_factory=douyin_spec, check_in_state_timeout_seconds=0,
+        )
+        DouyinCheckInTask(spec, lambda _: True).run(context)
+        assert session.taps == context.action_records.read('check_in')['submission_attempts'] == 0

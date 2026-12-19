@@ -140,3 +140,22 @@ def test_scrolled_task_page_survives_missing_ui_tree_with_visible_sticky_header(
     assert result.found is found
     if found:
         assert result.target.strategy_id == '滚动页头金币收益OCR'
+
+
+def test_compact_task_header_and_silent_prompt_are_region_scoped():
+    nav = douyin_spec().navigation
+    locator = HybridLocator(DeterministicRandom())
+    def observe(*texts):
+        return Observation('bkl', ActivityInfo(douyin_spec().identity.package_name, 'SplashActivity'),
+                           ocr_texts=texts)
+    header = observe(OcrText('金币收益', Rect(.14, .05, .27, .07), 1, 'vision'))
+    assert locator.resolve(nav.task_marker, header).target.strategy_id == '滚动紧凑页头金币收益OCR'
+    popup = next(p for p in nav.launch_intercepts if p.marker.target_id == '抖音无声进入提示')
+    assert popup in nav.home_intercepts and popup.marker in nav.home_page.forbidden_markers
+    title = OcrText('设置无声进入抖音', Rect(.25, .79, .75, .83), 1, 'vision')
+    settings = OcrText('去设置', Rect(.67, .93, .84, .96), 1, 'vision')
+    reject = OcrText('拒绝', Rect(.20, .93, .32, .96), 1, 'vision')
+    assert locator.resolve(popup.marker, observe(title, settings)).found
+    assert not locator.resolve(popup.close_target, observe(title, settings)).found
+    assert not locator.resolve(popup.marker, observe(reject)).found
+    assert locator.resolve(popup.close_target, observe(title, reject, settings)).target.point.x < .47

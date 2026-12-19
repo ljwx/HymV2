@@ -34,6 +34,10 @@ pending = region_text_target(
 
 [今日头条](../hym/apps/app_specs/toutiao_lite.py) 的时长红包也使用同一任务，但 UI 文本要求精确，OCR 允许包含。它仍用 `target(..., text_locator(...), ocr_locator(...))` 分别声明，避免改变现有规则。一个目标内的多种定位策略是备选关系。需要标题与按钮同时可见时，分别创建目标并用同一帧检查。
 
+如果一行文字单独出现很常见，只有与另一行同时出现才可信，可用 `ocr_locator(..., required_text=ocr_locator(...))`。例如[百度畅听版](../hym/apps/app_specs/baidu_audio.py)的短剧海报要求右下角有“第 N 集”，左下角有“共 M 集”或“全 M 集”。两处各自满足区域和置信度才算命中，返回位置取自主定位策略。
+
+画布弹窗可能连标题都不在控件树中。对这类启动弹窗，在 `PopupDismissSpec` 同时配置标题、关闭按钮和 `visual_on_launch=True`。普通启动规则都未命中时才为同一应用补图，只有关闭按钮而缺少标题时不会点击。复测时要覆盖切换到其他应用的情况。
+
 ## 3. 案例二，复用计时红包任务
 
 头条和悟空的稳定流程都是恢复任务页、找已达标入口、点击、返回、重新识别。对应的公共代码在 [direct.py](../hym/runtime/rewards/direct.py)。
@@ -103,6 +107,14 @@ def login_after_launch(check_login):
 5. 若 App 明确支持反证补交，应使用签到状态机已有的校验和限次规则。普通单次提交没有补交功能。
 
 参考 [douyin.py](../hym/apps/app_specs/douyin.py) 的 `DouyinRegularCheckInTask`、[baidu_lite.py](../hym/apps/app_specs/baidu_lite.py) 的 `BaiduCoinPoolRewardTask` 和 [baidu_common.py](../hym/apps/app_specs/baidu_common.py) 的 `BaiduContentRewardTask`。
+
+### 签到入口离屏或提交按钮移动时怎么处理
+
+先在该 App 的 `CheckInSpec.stages` 中按优先级排列阶段。公共状态机会先查弹窗和完成凭据，随后按顺序选择第一个满足条件的阶段。以抖音钱包为例，滚动后“返回顶部”和“天天领金币”能同时出现，所以打开钱包必须排在回顶前面。
+
+- 入口在屏外时，给非提交阶段设置 `swipe=SwipeGesture(...)` 和 `commit_action=False`。用 `state_markers` 确认页面，用 `action_targets` 确认当前列表位置。两者同帧匹配才滑动，匹配到的锚点不会被点击。滑动后重新观察，不能把滑动记为已签到。
+- 面板加载后按钮会移动时，给提交阶段设置 `recheck_before_submit=True`。写入待确认记录前会重新观察原阶段。按钮移位就用新位置，出现回执就按回执处理，按钮消失或切到其他应用就停止本次提交。避免给这类按钮设置坐标兜底，否则无法通过复核判断它是否消失。
+- 测试至少覆盖入口和回顶同屏、滑动后页面不动、按钮移动或消失、复核时已有回执。排查时对照 `reward.check_in.stage.matched` 和 `action.checkpoint.changed`，前者表示识别到阶段，只有后者能说明账本是否记下提交。
 
 ## 6. 只替换一个 App 的一种任务
 
