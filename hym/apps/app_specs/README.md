@@ -2,7 +2,7 @@
 
 改版处理和公共组件选型示例见[App 改版与公共操作复用手册](../../../docs/hym-maintenance.md)。
 
-每个 App 的真实流程、任务限制和匹配标记都放在同名 Python 文件顶部。修改前先核对该说明，
+真实流程、任务限制和匹配标记的说明在同名 Python 模块或包的入口。修改前先核对该说明，
 修改后把新观察到的页面分支和证据一起补进去，不要只改代码而不记录真实场景。
 
 ## 先判断改哪一层
@@ -55,7 +55,7 @@ id_locator("新版金币入口ID", prefix + "new_coin_entry")
 
 定位优先级数字越小越先尝试；某台设备上次成功的策略会在下一次优先复用。默认顺序是：
 ID 10、文字/描述 20、正则 30、结构 60、图片 70、OCR 80、固定坐标 200。
-一般不需要手工填写 priority。固定坐标只适合作为已经校准的最后兜底，不能单独用来识别页面。
+一般不需要手工填写 priority。固定坐标只适用于已经实测稳定且能确认页面身份的操作。动态领取按钮和可选广告入口必须定位到当前控件，只有弹窗标题时不能推断按钮仍在原位置。
 
 ## 页面标记
 
@@ -98,7 +98,7 @@ CheckInSpec(
             # 默认 commit_action=True，点击前写入每日检查点
         ),
     ),
-    success_targets=(text_target("签到成功", "明日再来"),),
+    success_targets=(text_target("签到成功回执", "今日签到成功"),),
 )
 ```
 
@@ -106,8 +106,7 @@ CheckInSpec(
 真正领取奖励的阶段保持 `commit_action=True`，纯导航阶段必须写 `False`。成功标记必须是领取后
 才会出现的证据，不能把签到区域容器或活动标题直接当成功。
 
-提交动作点击前会记录“待确认”。即使进程中断或没识别到成功文案，当天也不会盲目重复点击。
-因此新分支必须正确区分导航动作和提交动作。
+提交前先检查输入额度，再写入待确认记录。会移动的按钮可设置 `recheck_before_submit=True`，用同一 Activity 的新观察复核原阶段。“明日再来”等通用文案必须与对应面板同帧出现。涉及补交时按[签到状态机规则](../../../docs/architecture-decisions-2026-12-21.md)核对反证和原提交目标。
 
 `passive_success_targets` 只用于“进入页面时已经签到”的状态证据。执行器会要求同一目标连续命中两次，
 期间任何可执行签到按钮都会优先处理。目标仍必须限定到签到任务行或签到卡片，不能使用页面上无区域约束的
@@ -120,6 +119,8 @@ CheckInSpec(
 当成人民币。页面不展示单位时应为该 App 配置带“余额/可提现”等标签的专用正则；无法可靠识别时跳过上报。
 
 ## 广告退出策略
+
+`AdSpec.exit_ready_markers` 表示已可以尝试退出，例如倒计时结束图标。`completion_markers` 只放奖励完成回执。同一帧有两类证据时优先采用回执。正常退出但任一轮缺少完成凭据时，结果为 `partial`。可以参考[快手的声明](kuaishou/ads.py)和[广告对照用例](../../../tests/test_ads.py)。
 
 新配置使用 `AdExitStrategy.CLOSE_FIRST` 或 `AdExitStrategy.BACK_FIRST` 明确声明广告完成后的首选退出动作。
 前者适合广告页直接出现关闭按钮，后者只用于必须先返回才出现退出确认弹窗的页面。
@@ -169,7 +170,7 @@ ad_markers=(
 ## 新增 App 独有任务
 
 只有现有签到、余额、时段奖励、广告和内容规格确实无法表达时，才增加专用代码。
-每个 App 文件底部都有 `create_plugin()`，注册表只调用它。单独增加一个任务时，通过组合函数注入：
+每个 App 都从模块或包入口导出 `create_plugin()`，注册表只调用它。单独增加一个任务时，通过组合函数注入：
 
 ```python
 from hym.apps.plugin import create_daily_plugin
@@ -251,19 +252,22 @@ def create_plugin():
 
 | App ID | 文件 | 主线与独有分支 |
 | --- | --- | --- |
+| `douyin` | [douyin/](douyin/__init__.py) | 常规签到和钱包各自确认，钱包与新人回执须匹配所提交的目标 |
+| `kuaishou` | [kuaishou/](kuaishou/__init__.py) | 视频前置与签到提交分开，宝箱和看视频奖励独立核验 |
 | `fanqie_novel` | `fanqie_novel.py` | 横向翻页阅读；欢迎红包、签到红包弹窗 |
 | `toutiao_lite` | `toutiao_lite.py` | 新闻阅读；低概率小说奖励、多种任务弹窗 |
 | `fanqie_audio` | `fanqie_audio.py` | 长时收听；结束后强制停止应用 |
 | `baidu_lite` | `baidu_lite.py` | 短视频；签到前单次上滑、到账弹窗 |
 | `wukong_browser` | `wukong_browser.py` | 短视频/短剧；任务页自动每日领取、时段奖励 |
 
-内容数量、停留时长和奖励概率优先改 `config/automation.json` 对应 App 块；页面文案、ID、坐标或流程分支只改表中对应文件。不要为了某一个 App 的偶发页面去修改公共导航、定位或任务执行器。
+内容数量、停留时长和奖励概率优先改 `config/automation.json` 对应 App 块；页面文案、ID、坐标或流程分支只改表中对应模块。不要为了某一个 App 的偶发页面去修改公共导航、定位或任务执行器。
 
 ## 修改后的检查
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -v
+.venv/bin/python -m pytest -q tests
 .venv/bin/python -m hym --check-config
+.venv/bin/python -m hym --show-flows
 .venv/bin/python -m hym --list-apps
 codegraph sync
 ```

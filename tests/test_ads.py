@@ -1,12 +1,14 @@
 import unittest
 from types import SimpleNamespace
 
+from hym.apps.app_specs import baidu_lite_spec, douyin_spec, kuaishou_spec
 from hym.apps.specs import AdExitStrategy, AdSpec
 from hym.apps.targets import coordinate_locator, target
-from hym.core.models import ActivityInfo, Observation, Point, SystemKey, WorkflowStatus
+from hym.core.models import ActivityInfo, Observation, Point, Rect, SystemKey, UiNode, WorkflowStatus
 from hym.core.targets import ResolveResult, ResolveStatus, ResolvedTarget
+from hym.locators.hybrid import HybridLocator
 from hym.runtime.ads import AdStateMachine
-from hym.testing import FakeClock
+from hym.testing import DeterministicRandom, FakeClock
 
 
 def _found(target_spec, observation_id="observation"):
@@ -238,6 +240,45 @@ class AdStateMachineTest(unittest.TestCase):
         self.assertEqual([35], context.timing.clock.sleeps)
         self.assertEqual(1, len(actions.pressed))
         self.assertTrue(all(request is False for request in actions.screenshot_requests))
+
+    def test_exit_hints_stop_waiting_but_only_a_receipt_can_confirm_the_reward(self):
+        locator = HybridLocator(DeterministicRandom())
+        bounds = Rect(.30, .07, .52, .13)
+        cases = (
+            (douyin_spec(), UiNode("detail", None, text="应用权限", bounds=bounds),
+             UiNode("ok", None, description="领取成功，关闭，按钮", bounds=bounds)),
+            (baidu_lite_spec(), UiNode("prompt", None, text="打开应用并体验", bounds=bounds),
+             UiNode("ok", None, text="已领取100金币", bounds=bounds)),
+            (baidu_lite_spec(), UiNode("permission", None, text="已获得权限", bounds=bounds),
+             UiNode("ok", None, text="领取成功", bounds=bounds)),
+            (kuaishou_spec(), UiNode("timer", None, bounds=bounds,
+                resource_id="com.kuaishou.nebula.commercial_neo:id/video_countdown_end_icon"),
+             UiNode("ok", None, text="已成功领取13金币", bounds=bounds)),
+        )
+        for app, hint, receipt in cases:
+            for confirmed in (False, True):
+                with self.subTest(app=app.identity.app_id, hint=hint.node_id, confirmed=confirmed):
+                    spec = app.ad
+                    frame = Observation("device", ActivityInfo(app.identity.package_name),
+                                        ui_nodes=(hint, receipt) if confirmed else (hint,))
+                    actions = StubActions(spec.start_markers[0], spec.exit_targets[0])
+
+                    def resolve_many(targets, **kwargs):
+                        for goal in targets:
+                            result = locator.resolve(goal, frame)
+                            if result.found:
+                                return goal, result
+                        return None
+
+                    actions.resolve_many = resolve_many
+                    context = self._context(actions)
+                    outcome = AdStateMachine().run(context, spec)
+                    self.assertLess(sum(context.timing.clock.sleeps), spec.completion_wait_seconds)
+                    self.assertEqual(WorkflowStatus.SUCCESS if confirmed else WorkflowStatus.PARTIAL,
+                                     outcome.status)
+                    self.assertEqual(confirmed, outcome.outputs["completion_verified"])
+                    self.assertEqual(confirmed, any(args[0] == "ad.completion.detected"
+                                                    for args, _ in context.events))
 
     def test_explicit_exit_strategy_overrides_legacy_boolean(self):
         spec = AdSpec(

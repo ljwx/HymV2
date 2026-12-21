@@ -422,12 +422,20 @@ def test_douyin_newcomer_modal_submits_only_the_actual_claim_and_migrates_old_pa
     context, session, spec = setup(lambda _: (), spec_factory=douyin_spec,
                                     check_in_state_timeout_seconds=0)
     spec = replace(spec, check_in=replace(spec.check_in, close_with_back=False))
-    session.nodes = lambda s: (
-        (replace(label('done', '今日已领'), bounds=Rect(.72, .31, .87, .33)),) if s.taps else (
-            replace(label('title', '新人签到 领大额金币'), bounds=Rect(.28, .27, .80, .30)),
-            replace(label('claim', '立即签到+5900金币'), bounds=Rect(.31, .65, .69, .68)),
-        )
+    session.nodes = lambda s: () if s.taps else (
+        replace(label('title', '新人签到 领大额金币'), bounds=Rect(.28, .27, .80, .30)),
+        replace(label('claim', '立即签到+5900金币'), bounds=Rect(.31, .65, .69, .68)),
     )
+    original = session.observe
+
+    def observe(request):
+        result = original(request)
+        if not session.taps:
+            return result
+        receipt = OcrText('明日签到+2900金币', Rect(.25, .26, .75, .30), 1, 'vision')
+        return replace(result, observation=replace(result.observation, ocr_texts=(receipt,)))
+
+    session.observe = observe
     if previous_stage is not None:
         context.mark_daily_action(
             'check_in', DailyActionStatus.PENDING_CONFIRMATION, stage_id=previous_stage,
@@ -436,7 +444,7 @@ def test_douyin_newcomer_modal_submits_only_the_actual_claim_and_migrates_old_pa
         context.mark_daily_action('check_in', DailyActionStatus.UNCERTAIN,
                                   confirmation_retry_after=context.timing.clock.now().timestamp() + 1800)
 
-    result = CheckInTask(spec, lambda _: True).run(context)
+    result = DouyinCheckInTask(spec, lambda _: True).run(context)
 
     actual_submission_pending = previous_stage == '提交新人签到'
     assert result.status is (WorkflowStatus.RETRYABLE_FAILURE if actual_submission_pending else WorkflowStatus.SUCCESS)
@@ -447,7 +455,7 @@ def test_douyin_newcomer_modal_submits_only_the_actual_claim_and_migrates_old_pa
         assert session.observations == 0
     else:
         assert context.daily_action_status('check_in') is DailyActionStatus.CONFIRMED
-        CheckInTask(spec, lambda _: True).run(context)
+        DouyinCheckInTask(spec, lambda _: True).run(context)
         assert session.taps == 1
 
 
@@ -497,8 +505,8 @@ def test_contradictory_completion_cache_cannot_allow_a_third_submission():
     context.mark_daily_action('check_in', DailyActionStatus.CONFIRMED)
     spec = replace(spec, check_in=replace(spec.check_in, revalidate_cached=True))
     result = CheckInTask(spec, lambda _: True).run(context)
-    assert result.status is WorkflowStatus.NO_PROGRESS
-    assert context.daily_action_status('check_in') is DailyActionStatus.UNCERTAIN
+    assert result.status is WorkflowStatus.ALREADY_DONE
+    assert context.daily_action_status('check_in') is DailyActionStatus.CONFIRMED
     assert context.action_records.read('check_in')['submission_attempts'] == 2
     assert session.taps == 0
 
@@ -677,12 +685,13 @@ def test_douyin_wallet_completion_uses_local_crop_without_lowering_confidence(ev
         )
     context.actions.locator = HybridLocator(context.random, ocr_engine=SimpleNamespace(recognize=recognize))
     observation = Observation(context.device_id, ActivityInfo(spec.identity.package_name, 'CJLiveDummyActivity'),
+                              ui_nodes=pending_wallet_nodes()[:2],
                               screenshot=ImageFrame(1, 1, b'\0\0\0'))
     target = spec.check_in.success_targets[0]
     old = replace(target, locators=tuple(l for l in target.locators if '局部OCR' not in l.strategy_id))
 
     assert not context.actions.resolve_in(old, observation).found
-    state = CheckInTask(spec, lambda _: True)._match_state(
+    state = DouyinCheckInTask(spec, lambda _: True)._match_state(
         context, spec.check_in, (), observation, committed=True,
     )
     assert state is not None and state[0] == 'success'
@@ -692,7 +701,7 @@ def test_douyin_wallet_completion_uses_local_crop_without_lowering_confidence(ev
 def test_douyin_pending_signin_reopens_wallet_for_confirmation_without_resubmitting():
     def nodes(current):
         if current.phase:
-            return (replace(label('claimed', '今日已领'), bounds=Rect(.72, .31, .87, .33)),)
+            return completed_wallet_nodes()
         return (
             label('title', '天天领金币'),
             replace(label('description', description='今日签到立即领11金币，做任务最高领34461金币'),
@@ -704,7 +713,7 @@ def test_douyin_pending_signin_reopens_wallet_for_confirmation_without_resubmitt
     context.mark_daily_action('check_in', DailyActionStatus.UNCERTAIN,
                               stage_id='领取今日签到金币', target_id='抖音钱包今日领取')
 
-    outcome = CheckInTask(spec, lambda _: True).run(context)
+    outcome = DouyinCheckInTask(spec, lambda _: True).run(context)
 
     assert outcome.status is WorkflowStatus.SUCCESS
     assert session.taps == 1  # 唯一点击是重新打开结果页。
@@ -723,6 +732,10 @@ def pending_wallet_nodes():
         ('amount', '10', Rect(.32, .37, .38, .39)),
         ('claim', '领取', Rect(.75, .37, .83, .39)),
     ))
+
+
+def completed_wallet_nodes():
+    return (*pending_wallet_nodes()[:2], replace(label('done', '今日已领'), bounds=Rect(.72, .31, .87, .33)))
 
 
 @pytest.mark.parametrize('case', ['pending', 'young', 'zero', 'foreign', 'wallet', 'earnings', 'pending_caption', 'amount', 'claim'])
@@ -790,7 +803,7 @@ def test_douyin_wallet_crop_reads_complete_titles_without_accepting_merged_label
 def test_douyin_wallet_corrects_pending_once_and_never_replays_again(claim_succeeds):
     def nodes(session):
         if claim_succeeds and session.taps:
-            return (replace(label('receipt', '今日已领'), bounds=Rect(.72, .31, .87, .33)),)
+            return completed_wallet_nodes()
         return pending_wallet_nodes()
     context, session, spec = setup(nodes, spec_factory=douyin_spec, check_in_state_timeout_seconds=0)
     context.mark_daily_action('check_in', DailyActionStatus.PENDING_CONFIRMATION,
@@ -883,7 +896,7 @@ def test_douyin_pending_confirmation_returns_from_scrolled_list_before_opening_w
                         bounds=Rect(.16, .80, .71, .84)),
             )
         if scene == 'receipt' or scene == 'claim' and s.taps >= 3:
-            return (replace(label('claimed', '今日已领'), bounds=Rect(.72, .31, .87, .33)),)
+            return completed_wallet_nodes()
         return pending_wallet_nodes()
     context, session, spec = setup(nodes, spec_factory=douyin_spec, check_in_state_timeout_seconds=0)
     context.mark_daily_action('check_in', DailyActionStatus.PENDING_CONFIRMATION,
@@ -3630,7 +3643,7 @@ def test_partial_fanqie_ad_requires_real_signin_completion():
         (label('open', '签到领金币'),) if s.phase == 0 else
         (label('video', '看视频签到'),) if s.phase == 1 else ()
     ), spec_factory=fanqie_novel_spec)
-    with patch('hym.apps.app_specs.fanqie_novel.AdStateMachine.run', return_value=StepOutcome(
+    with patch('hym.runtime.ads.AdStateMachine.run', return_value=StepOutcome(
         WorkflowStatus.PARTIAL, '广告退出但奖励未确认',
     )):
         outcome = FanqieNovelCheckInTask(spec, lambda _: True).run(context)
@@ -5316,6 +5329,31 @@ def test_kuaishou_can_restore_scrolled_list_before_top_task_rows_are_visible(stu
     assert all(g.end.y > g.start.y for g in session.swipe_gestures)
 
 
+@pytest.mark.parametrize('old_record', [False, True])
+def test_kuaishou_video_entry_cannot_reset_a_submitted_or_unknown_claim(old_record):
+    def nodes(s):
+        if not s.taps:
+            return TASK + (label('entry', description='看视频1分钟签到'),)
+        return (replace(label('feed'), resource_id='com.kuaishou.nebula:id/follow_avatar_view'),
+                label('claim', '立即签到'))
+
+    context, session, spec = setup(nodes, check_in_state_timeout_seconds=0)
+    if old_record:
+        context.state.set(context.namespace, context.daily_key('action:check_in'),
+                          {'status': 'uncertain', 'details': {'stage_id': '领取签到奖励'}})
+    else:
+        context.mark_daily_action('check_in', DailyActionStatus.PENDING_CONFIRMATION,
+                                  stage_id='领取签到奖励', target_id='快手立即签到')
+    with patch.object(KuaishouCheckInTask, '_watch_signin_video', return_value=True):
+        outcome = KuaishouCheckInTask(spec, lambda _: True).run(context)
+    assert session.taps == 0
+    assert outcome.status is WorkflowStatus.RETRYABLE_FAILURE
+    record = context.action_records.read('check_in')
+    assert record['status'] == 'uncertain'
+    assert record['submission_attempts'] == int(not old_record)
+    assert record['details']['stage_id'] == '领取签到奖励'
+
+
 @pytest.mark.parametrize('minutes', [1, 2])
 def test_interrupted_video_can_resume_without_replaying_claim_action(minutes):
     context, session, spec = setup(lambda s: ())
@@ -5372,6 +5410,7 @@ def pending_signin_context(nodes):
                    check_in=replace(spec.check_in, close_target=None,
                                     not_done_targets=(text_target('今日未签到反证', '今日签到可领'),)))
     context.mark_daily_action('check_in', DailyActionStatus.UNCERTAIN)
+    session.clock.sleep(61)
     return context, session, spec
 
 
@@ -5394,7 +5433,7 @@ def test_pending_signin_can_submit_once_after_two_fresh_not_done_observations():
 
 
 @pytest.mark.parametrize('retry_succeeds', [True, False])
-def test_signin_can_use_its_only_correction_after_a_failed_submit_in_the_same_run(retry_succeeds):
+def test_signin_can_use_its_only_correction_after_grace_in_the_same_run(retry_succeeds):
     def nodes(current):
         if retry_succeeds and current.taps >= 2:
             return (label('done', '今日已签到'),)
@@ -5405,7 +5444,7 @@ def test_signin_can_use_its_only_correction_after_a_failed_submit_in_the_same_ru
         spec, navigation=replace(spec.navigation, task_intercepts=()),
         check_in=replace(
             spec.check_in, close_target=None,
-            stages=(CheckInStageSpec('提交', (text_target('submit', '提交签到'),), wait_seconds=0),),
+            stages=(CheckInStageSpec('提交', (text_target('submit', '提交签到'),), wait_seconds=61),),
             success_targets=(text_target('done', '今日已签到'),),
             not_done_targets=(text_target('eligible', '今日可签到'),),
         ),
@@ -5762,8 +5801,9 @@ def test_audio_treasure_campaign_is_closed_without_joining_the_game():
 
 def test_douyin_coupon_obstruction_is_closed_before_the_background_signin_action():
     context, session, spec = setup(lambda s: (
-        (label('coupon', '恭喜获得优惠券'), label('shopping', '立即使用'), label('behind', '立即签到'))
-        if not s.taps else (replace(label('done', '今日已领'), bounds=Rect(.65, .25, .90, .30)),)
+        (label('coupon', '恭喜获得优惠券'), label('shopping', '立即使用'), label('behind', '立即签到'),
+         replace(label('close', '×'), bounds=Rect(.47, .71, .53, .75)))
+        if not s.taps else completed_wallet_nodes()
     ), spec_factory=douyin_spec)
     clicked = []
     original_tap = session.tap
@@ -5772,10 +5812,10 @@ def test_douyin_coupon_obstruction_is_closed_before_the_background_signin_action
         return original_tap(point, duration)
     session.tap = tap
 
-    result = CheckInTask(spec, lambda _: True).run(context)
+    result = DouyinCheckInTask(spec, lambda _: True).run(context)
 
     assert result.status is WorkflowStatus.ALREADY_DONE
-    assert clicked == [Point(.50, .742)]
+    assert clicked == [Point(.50, .73)]
     assert context.action_records.read('check_in')['submission_attempts'] == 0
 
 
@@ -6076,7 +6116,7 @@ def test_fanqie_completed_ad_uses_visible_close_button_before_back():
 def test_douyin_wallet_search_never_taps_section_or_returns_past_visible_row(scene, swipes, opens):
     def nodes(s):
         if s.taps:
-            return (replace(label('receipt', '今日已领'), bounds=Rect(.72, .31, .87, .33)),)
+            return completed_wallet_nodes()
         if scene == 'visible' or scene == 'below_fold' and s.swipe_gestures:
             return (
                 replace(label('top', '返回顶部'), bounds=Rect(.80, .05, .95, .08)),
@@ -6112,7 +6152,7 @@ def test_douyin_wallet_revalidates_after_card_moves_before_writing_ledger(second
     context, session, spec = setup(lambda _: (), spec_factory=douyin_spec, check_in_state_timeout_seconds=0)
     def nodes(s):
         if s.taps or s.observations > 1 and second == 'receipt':
-            return (replace(label('done', '今日已领'), bounds=Rect(.72, .36, .87, .40)),)
+            return completed_wallet_nodes()
         if s.observations == 1:
             return tuple(replace(node, bounds=Rect(.75, .33, .83, .35)) if node.node_id == 'claim'
                          else node for node in pending_wallet_nodes())

@@ -14,6 +14,8 @@
 | 一组 App 的页面行为相同 | 先看已有任务，必要时抽一个共享组件 | 至少覆盖不同 App 的不同输入，以及相同的失败路径 |
 | 多个 App 同时拿不到树 | 会话、观察请求和设备适配器 | 检查超时、前台包名、树来源和设备日志 |
 
+[抖音](../hym/apps/app_specs/douyin/__init__.py)和[快手](../hym/apps/app_specs/kuaishou/__init__.py)的包入口只负责组装。页面和弹窗分别看 `pages.py`、`popups.py`，签到和其他奖励分别看 `check_in.py`、`rewards.py`。余额与提现看 `account.py`，广告和内容看 `ads.py`、`content.py`。较小的 App 沿用单文件。
+
 ## 2. 案例一，改按钮位置
 
 假设悟空浏览器的计时红包整体下移。先看 [wukong_browser.py](../hym/apps/app_specs/wukong_browser.py) 的 `create_plugin()`。以下是现有目标声明的写法。
@@ -59,8 +61,8 @@ def make_timer_task(task_page, pending):
 **复用前要检查两个前提**。点击后确实需要返回一层，且下一次重新导航能重新判断还有没有可领取的档位。若旧按钮会长时间停留、动作一天只能提交一次、或必须看到回执后才能离开，就不能直接使用该循环。
 
 - [番茄畅听](../hym/apps/app_specs/fanqie_audio.py) 顺序尝试两个不同入口，复用一次点击及返回。
-- [喜番](../hym/apps/app_specs/xifan_theater.py) 沿用上一步已经进入的福利页，没找到时可能滑动搜索，也只复用 `tap_and_return`。
-- [快手](../hym/apps/app_specs/kuaishou.py) 要核对任务完成奖励回执，并有本轮防重规则，继续由专用任务处理。
+- [喜番](../hym/apps/app_specs/xifan_theater.py) 每次领取前确认福利中心。页面未就绪时先等待并尝试恢复，恢复失败就停止点击。这样单独执行或改变顺序时也能复用 `tap_and_return`。
+- [快手](../hym/apps/app_specs/kuaishou/rewards.py) 要核对任务完成奖励回执，并有本轮防重规则，继续由专用任务处理。
 
 ## 4. 案例三，在已有步骤前后加业务
 
@@ -102,19 +104,25 @@ def login_after_launch(check_login):
 
 1. 给动作分配稳定的 ID。一个动作一天只能发一次就用一个键，多个独立档位分别使用不同键。不要把会横向滚动的屏幕位置直接当成业务身份。
 2. 检查 `context.daily_action_status(action_id)`。已确认时直接返回已有结果，待确认或不确定时只做复核。
-3. 在正确包名、正确面板里定位按钮，拿到 `ResolvedTarget`，传给 `submit_daily_once(context, action_id, button)`。它会再次检查资格，先写 PENDING_CONFIRMATION 再发输入。持久化异常向上抛出，输入失败则记录 UNCERTAIN。
+3. 在正确包名、正确面板里定位按钮，拿到 `ResolvedTarget`，传给 `submit_daily_once(context, action_id, button)`。它会再次检查资格，通过点击额度检查后写 PENDING_CONFIRMATION，再发输入。持久化异常向上抛出，输入失败则记录 UNCERTAIN。
 4. 返回 True 后仍需在 App 内检查独立回执。只有核对成功才写 CONFIRMED 并记录证据。超时保留状态，禁止把重试做成重复点击。
 5. 若 App 明确支持反证补交，应使用签到状态机已有的校验和限次规则。普通单次提交没有补交功能。
 
-参考 [douyin.py](../hym/apps/app_specs/douyin.py) 的 `DouyinRegularCheckInTask`、[baidu_lite.py](../hym/apps/app_specs/baidu_lite.py) 的 `BaiduCoinPoolRewardTask` 和 [baidu_common.py](../hym/apps/app_specs/baidu_common.py) 的 `BaiduContentRewardTask`。
+参考 [抖音签到](../hym/apps/app_specs/douyin/check_in.py) 的 `DouyinRegularCheckInTask`、[baidu_lite.py](../hym/apps/app_specs/baidu_lite.py) 的 `BaiduCoinPoolRewardTask` 和 [baidu_common.py](../hym/apps/app_specs/baidu_common.py) 的 `BaiduContentRewardTask`。
+
+仅承诺发送输入的步骤用 `StepOutcome.submitted(...)`，汇总保留 `reward_state=unconfirmed`。必须确认到账的任务缺少凭据时用 `StepOutcome.unconfirmed(...)`，取得独立回执后用 `StepOutcome.confirmed(..., evidence_target_id=...)`。这些返回值不代写每日账本。
+
+广告入口先解析为 `ResolvedTarget` 再传给 [run_optional_ad](../hym/runtime/reward_policy.py)。可退出提示放在 `exit_ready_markers`，独立完成凭据放在 `completion_markers`。只见“应用权限”时应能按时退出，且结果仍为部分完成。对照用例见 [test_ads.py](../tests/test_ads.py)。
 
 ### 签到入口离屏或提交按钮移动时怎么处理
 
 先在该 App 的 `CheckInSpec.stages` 中按优先级排列阶段。公共状态机会先查弹窗和完成凭据，随后按顺序选择第一个满足条件的阶段。以抖音钱包为例，滚动后“返回顶部”和“天天领金币”能同时出现，所以打开钱包必须排在回顶前面。
 
 - 入口在屏外时，给非提交阶段设置 `swipe=SwipeGesture(...)` 和 `commit_action=False`。用 `state_markers` 确认页面，用 `action_targets` 确认当前列表位置。两者同帧匹配才滑动，匹配到的锚点不会被点击。滑动后重新观察，不能把滑动记为已签到。
-- 面板加载后按钮会移动时，给提交阶段设置 `recheck_before_submit=True`。写入待确认记录前会重新观察原阶段。按钮移位就用新位置，出现回执就按回执处理，按钮消失或切到其他应用就停止本次提交。避免给这类按钮设置坐标兜底，否则无法通过复核判断它是否消失。
+- 面板加载后按钮会移动时，给提交阶段设置 `recheck_before_submit=True`。写入待确认记录前，必须在同一 Activity 中用不同观察重新核对原阶段。按钮移位就用新位置，出现回执就按回执处理，按钮消失或切到其他应用就停止本次提交。避免给这类按钮设置坐标兜底，否则无法通过复核判断它是否消失。
 - 测试至少覆盖入口和回顶同屏、滑动后页面不动、按钮移动或消失、复核时已有回执。排查时对照 `reward.check_in.stage.matched` 和 `action.checkpoint.changed`，前者表示识别到阶段，只有后者能说明账本是否记下提交。
+
+用[抖音回放测试](../tests/test_douyin_wallet_evidence.py)检查页面身份和到账。样本只包含真实回执裁片和已有 OCR 标题记录，不能代替完整页面实测。换样本时同时补一个应拒绝的相似页面，核对输入次数、账本和回执来源。
 
 ## 6. 只替换一个 App 的一种任务
 

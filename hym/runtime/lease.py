@@ -6,6 +6,10 @@ from pathlib import Path
 from typing import TextIO
 
 
+def safe_id(value: str) -> str:
+    return "".join(char if char.isalnum() or char in "-_." else "_" for char in value)
+
+
 class DeviceBusyError(RuntimeError):
     pass
 
@@ -16,6 +20,10 @@ class DeviceLease:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self._file: TextIO | None = None
+
+    @classmethod
+    def for_device(cls, state_dir: Path, device_id: str) -> DeviceLease:
+        return cls(state_dir / ".locks" / f"{safe_id(device_id)}.lock")
 
     def acquire(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)

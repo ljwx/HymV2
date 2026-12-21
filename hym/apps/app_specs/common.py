@@ -7,7 +7,7 @@ from hym.runtime.navigation_budget import navigation_operation
 from dataclasses import dataclass
 
 from hym.apps.specs import PopupDismissSpec
-from hym.apps.targets import ocr_locator, target, text_locator
+from hym.apps.targets import ocr_locator, regex_locator, target, text_locator
 from hym.core.models import UiTreeSource
 from hym.core.targets import TargetSpec
 from hym.runtime.context import AppContext
@@ -19,6 +19,16 @@ IMAGE = "android.widget.ImageView"
 GROUP = "android.view.ViewGroup"
 FRAME = "android.widget.FrameLayout"
 RECYCLER = "androidx.recyclerview.widget.RecyclerView"
+
+
+def ad_reward_receipt(target_id: str) -> TargetSpec:
+    """“已获得权限”等文案也会出现在广告页，必须同时看到奖励对象。"""
+    receipt = r"(?:已(?:获得|领取)\s*(?:\d+\s*金币|(?:广告)?奖励)|(?:金币|奖励)已(?:获得|领取))"
+    return target(
+        target_id,
+        regex_locator(f"{target_id}-Poco", receipt),
+        ocr_locator(f"{target_id}-OCR", receipt, mode="regex"),
+    )
 
 
 def text_target(

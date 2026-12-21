@@ -43,14 +43,14 @@ from hym.runtime.cycle_support import (
     rest_before_next_app,
 )
 from hym.runtime.diagnostics import DiagnosticsService
-from hym.runtime.event_setup import create_worker_event_sink, safe_id
+from hym.runtime.event_setup import create_worker_event_sink
 from hym.runtime.interruption import (
     InterruptionKind,
     InterruptionPolicy,
     InterruptionRequest,
     WorkflowYield,
 )
-from hym.runtime.lease import DeviceBusyError, DeviceLease
+from hym.runtime.lease import DeviceBusyError, DeviceLease, safe_id
 from hym.runtime.schedule import DailyAppScheduler
 from hym.runtime.session import DeviceSession
 from hym.runtime.safety import AppRiskDetected, detect_app_risk, risk_block_is_active
@@ -102,10 +102,16 @@ def clear_app_risk_blocks(
     if not selected or missing:
         names = "、".join(sorted(missing or selected))
         raise ValueError(f"设备 {device_id} 没有配置 App: {names}")
-    state = AtomicJsonStateStore(settings.state_dir / f"{safe_id(device_id)}.json")
-    for app_id in sorted(selected):
-        state.set(f"{device_id}:{app_id}", "runtime:risk_block", None)
-        print(f"已清除风险熔断: {app_id}", flush=True)
+    # 同一设备的风险块和提交账本共用一个 JSON 文件，整个读改写过程需要同一把锁。
+    try:
+        with DeviceLease.for_device(settings.state_dir, device_id):
+            state = AtomicJsonStateStore(settings.state_dir / f"{safe_id(device_id)}.json")
+            for app_id in sorted(selected):
+                state.set(f"{device_id}:{app_id}", "runtime:risk_block", None)
+                print(f"已清除风险熔断: {app_id}", flush=True)
+    except DeviceBusyError as error:
+        print(f"{error}，请在运行器退出后再清除风险熔断", flush=True)
+        return 3
     return 0
 
 
@@ -137,6 +143,7 @@ class DeviceWorker:
             settings.retry,
         )
         self.state = AtomicJsonStateStore(settings.state_dir / f"{safe_id(device.descriptor.device_id)}.json")
+        self._pending_risk_blocks: dict[str, dict] = {}
         self.artifacts = LocalArtifactStore(settings.artifact_dir / safe_id(device.descriptor.device_id))
         self.scheduler = DailyAppScheduler(
             device.descriptor.device_id,
@@ -155,9 +162,7 @@ class DeviceWorker:
             ocr_engine=self.ocr,
             image_matcher=image_matcher,
         )
-        self.lease = DeviceLease(
-            settings.state_dir / ".locks" / f"{safe_id(device.descriptor.device_id)}.lock"
-        )
+        self.lease = DeviceLease.for_device(settings.state_dir, device.descriptor.device_id)
         control_port = remote_control
         if control_port is None and settings.reporting.enabled and settings.reporting.control_enabled:
             control_port = HttpRemoteControlClient(settings.reporting)
@@ -387,6 +392,7 @@ class DeviceWorker:
                 state=self.state, clock=self.clock, safety=getattr(self.settings, "safety", SafetySettings()),
                 scheduler=getattr(self, "scheduler", None), remote=getattr(self, "remote_runtime", None),
                 create_context=self._create_context, emit=self._emit_worker_event,
+                pending_risk_blocks=self._pending_risk_blocks,
             )
             jobs = planner.build(
                 trace_id, self.device_settings.apps, summary, interruptions,
@@ -469,7 +475,9 @@ class DeviceWorker:
                 # 已返回的步骤立即计数，即使稍后断连或该工作流被挂起。
                 if result is not None:
                     summary.steps.record(result.status)
-                if getattr(self.session, "connection_exhausted", False):
+                if getattr(self.session, "connection_exhausted", False) or (
+                    result is not None and result.outputs.get("connection_lost")
+                ):
                     context.pause_run_budget()
                     return job.settings.app_id
                 request = self._step_interruption(job, result, interruptions, sequential)
@@ -500,6 +508,8 @@ class DeviceWorker:
         self, job: AppJob, result: StepResult | None, policy: InterruptionPolicy, sequential: bool,
     ) -> InterruptionRequest | None:
         execution = job.execution
+        if execution.stopped and not execution.done:
+            return None
         data = {"step_id": result.step_id if result else None, "next_step_id": execution.next_step_id}
         remote = getattr(self, "remote_runtime", None)
         if remote is not None:

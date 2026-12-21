@@ -16,8 +16,11 @@ def submit_daily_once(
     """仅对尚未提交的每日动作发出一次输入。是否到账由调用方用业务证据确认。"""
     if context.daily_action_status(action_id) is not DailyActionStatus.NOT_STARTED:
         return False
-    context.mark_daily_action(action_id, DailyActionStatus.PENDING_CONFIRMATION, **details)
-    if context.actions.tap_resolved(button):
+
+    def checkpoint() -> None:
+        context.mark_daily_action(action_id, DailyActionStatus.PENDING_CONFIRMATION, **details)
+
+    if context.actions.tap_resolved(button, before_input=checkpoint):
         return True
     context.mark_daily_action(action_id, DailyActionStatus.UNCERTAIN)
     return False
@@ -57,7 +60,7 @@ class TimedRewardTask:
             submitted += 1
         if not submitted:
             return StepOutcome.skipped(f"当前没有已达标的{self.label}")
-        return StepOutcome.success(
+        return StepOutcome.submitted(
             f"已提交 {submitted} 次{self.label}领取，到账未核实",
-            claimed_count=submitted, reward_state="unconfirmed",
+            claimed_count=submitted,
         )

@@ -305,6 +305,9 @@ class RewardTaskTest(unittest.TestCase):
             daily_value=lambda key: daily.get(key),
             mark_daily=lambda key, value: daily.__setitem__(key, {"value": value}),
             daily_action_status=lambda key: DailyActionStatus.NOT_STARTED,
+            action_records=SimpleNamespace(read=lambda key: {
+                "status": DailyActionStatus.NOT_STARTED.value, "details": {},
+            }),
             step_progress=lambda key: progress.setdefault(key, {}),
             emit=lambda *args, **kwargs: events.append((args, kwargs)),
         )
@@ -441,9 +444,20 @@ class RewardTaskTest(unittest.TestCase):
         outcome = DurationRewardTask(spec, lambda _: True).run(current)
 
         self.assertEqual(WorkflowStatus.SUCCESS, outcome.status)
+        self.assertEqual("confirmed", outcome.outputs["reward_state"])
+        self.assertEqual(spec.duration_reward.success_target.target_id, outcome.outputs["evidence_target_id"])
         self.assertEqual("duration_reward", current.rewards[0][0])
         self.assertIsNone(spec.duration_reward.ad_target)
         self.assertIsNone(spec.duration_reward.close_target)
+
+    def test_duration_reward_without_receipt_spec_only_reports_submission(self):
+        spec = kuaishou_spec()
+        spec = replace(spec, duration_reward=replace(spec.duration_reward, success_target=None))
+        current = context(StubActions())
+        outcome = DurationRewardTask(spec, lambda _: True).run(current)
+        self.assertEqual(WorkflowStatus.SUCCESS, outcome.status)
+        self.assertEqual("unconfirmed", outcome.outputs["reward_state"])
+        self.assertEqual([], current.rewards)
 
     def test_withdrawal_reads_one_screenshot_and_records_structured_amounts(self):
         spec = kuaishou_spec()

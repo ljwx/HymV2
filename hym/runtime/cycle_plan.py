@@ -72,6 +72,7 @@ class CyclePlanner:
     remote: DeviceControlRuntime | None
     create_context: Callable[[str, AppRunSettings, AppPlugin], AppContext]
     emit: Callable[..., None]
+    pending_risk_blocks: dict[str, dict]
 
     def build(
         self, trace_id: str, apps: Iterable[AppRunSettings], summary: CycleSummary,
@@ -118,6 +119,10 @@ class CyclePlanner:
             summary.skip_app(issue=False)
             return False
         namespace = f"{self.device_id}:{app_settings.app_id}"
+        # 上轮写盘失败的记录归设备进程持有。补写失败仍由 build 阻止本轮启动。
+        if namespace in self.pending_risk_blocks:
+            self.state.set(namespace, "runtime:risk_block", self.pending_risk_blocks[namespace])
+            del self.pending_risk_blocks[namespace]
         risk_block = self.state.get(namespace, "runtime:risk_block", None)
         if self.safety.enabled and risk_block_is_active(risk_block, self.clock.now()):
             self.emit(
@@ -180,6 +185,7 @@ class CyclePlanner:
                 options={**app_settings.options, "execute_ad_probability": 1.0},
             )
         context = self.create_context(trace_id, app_settings, plugin)
+        context.pending_risk_blocks = self.pending_risk_blocks
         allow_random = not sequential and bool(context.option("allow_interruptions", True))
         if self.remote is not None:
             context.safe_point_handler = partial(

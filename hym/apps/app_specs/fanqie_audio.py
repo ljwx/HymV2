@@ -19,7 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable
 
-from hym.apps.app_specs.common import TaskPagePopupNavigator, text_target
+from hym.apps.app_specs.common import TaskPagePopupNavigator, ad_reward_receipt, text_target
 from hym.apps.plugin import ComposedAppPlugin, create_daily_plugin
 from hym.apps.specs import (
     AdSpec,
@@ -46,8 +46,7 @@ from hym.apps.targets import (
 from hym.core.control import TaskScope
 from hym.core.models import AppIdentity, Point, Rect, UiTreeSource, WorkflowStatus
 from hym.core.pages import ObservationProfile, PageSpec
-from hym.runtime.ads import AdStateMachine
-from hym.runtime.reward_policy import efficiency_enabled
+from hym.runtime.reward_policy import efficiency_enabled, run_optional_ad
 from hym.runtime.audio import AudioContentTask, stop_audio_step
 from hym.runtime.context import AppContext
 from hym.runtime.navigation import NavigationController
@@ -153,6 +152,9 @@ def fanqie_audio_spec() -> AppSpec:
         ),
         completion_markers=(
             text_target("番茄畅听广告到账", "领取成功", contains=True),
+            ad_reward_receipt("番茄畅听广告奖励回执"),
+        ),
+        exit_ready_markers=(
             text_target("番茄畅听广告奖励获得", "已获得", contains=True),
         ),
         continue_targets=(),
@@ -356,10 +358,10 @@ class FanqieAudioTaskPageNavigator:
                 confidence=0.45,
             ),
         )
-        if not efficiency_enabled(context) and context.actions.tap_target(watch, timeout=2.0):
-            context.timing.operation_delay()
-            if self.spec.ad is not None:
-                outcome = AdStateMachine().run(context, self.spec.ad)
+        if not efficiency_enabled(context) and self.spec.ad is not None:
+            entry = context.actions.resolve(watch, timeout=2.0)
+            if entry.found and entry.target is not None:
+                outcome = run_optional_ad(context, self.spec.ad, "领取限时福利", entry.target)
                 if outcome.status is WorkflowStatus.SUCCESS:
                     context.record_reward(
                         "fanqie_audio_limited_bonus",
@@ -367,7 +369,8 @@ class FanqieAudioTaskPageNavigator:
                         workflow_id="daily",
                         step_id="领取限时福利",
                     )
-            return self.base(context)
+                if outcome.status is not WorkflowStatus.SKIPPED:
+                    return self.base(context)
 
         context.actions.tap_target(
             target(
@@ -425,7 +428,7 @@ class FanqieAudioClaimTask:
                 claimed.append(claim_target.target_id)
         if not claimed:
             return StepOutcome.skipped("当前没有可领取的听书奖励")
-        return StepOutcome.success("听书奖励已提交，到账未核实", claimed_targets=claimed, reward_state="unconfirmed")
+        return StepOutcome.submitted("听书奖励已提交，到账未核实", claimed_targets=claimed)
 
 
 def create_plugin() -> ComposedAppPlugin:

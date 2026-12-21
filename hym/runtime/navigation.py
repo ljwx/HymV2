@@ -89,17 +89,20 @@ class NavigationController:
                 )
             if observation is None:
                 break
+            initial_activity = observation.activity
             observation = self._with_popup_close_evidence(context, launch_intercepts, observation)
-            target_id = dismiss_optional_permission(context, observation)
-            if target_id is None:
+            if observation.activity != initial_activity:
+                break
+            target_id = dismiss_optional_permission(context, observation, app_package=self.spec.identity.package_name)
+            if target_id is None and initial_activity.package_name == self.spec.identity.package_name:
                 target_id = self.tap_first_in(context, navigation.launch_dismiss, observation)
             if target_id is None:
-                close = self.find_popup_close_in(context, launch_intercepts, observation)
+                close = self._foreground_popup_close(context, launch_intercepts, observation)
                 if (close is None and visual_popups and observation.screenshot is None
                         and not observation.ocr_texts
                         and observation.activity.package_name == self.spec.identity.package_name):
                     visual = context.actions.with_screenshot(observation)
-                    if visual is not None and visual.activity.package_name == self.spec.identity.package_name:
+                    if visual is not None and visual.activity == initial_activity:
                         close = self.find_popup_close_in(context, visual_popups, visual)
                 if close is not None and context.actions.tap_resolved(close):
                     target_id = close.target_id
@@ -168,7 +171,7 @@ class NavigationController:
                         home_page, observation=observation, visual_fallback=False,
                     )
             if observation is not None:
-                permission_id = dismiss_optional_permission(context, observation)
+                permission_id = dismiss_optional_permission(context, observation, app_package=self.spec.identity.package_name)
                 if permission_id is not None:
                     after_popup(permission_id)
                     continue
@@ -180,7 +183,7 @@ class NavigationController:
                     page_result = context.actions.match_page(
                         home_page, observation=observation, visual_fallback=False,
                     )
-                closed = self.dismiss_popup_in(
+                closed = self._dismiss_foreground_popup(
                     context, tuple(p for p in home_intercepts if p.marker is not None), observation,
                 )
                 if (closed is None and observation.screenshot is None
@@ -195,7 +198,7 @@ class NavigationController:
                         page_result = context.actions.match_page(
                             home_page, observation=visual, visual_fallback=False,
                         )
-                        closed = self.dismiss_popup_in(
+                        closed = self._dismiss_foreground_popup(
                             context, tuple(p for p in home_intercepts if p.marker is not None), observation,
                         )
                 if closed is not None:
@@ -272,11 +275,13 @@ class NavigationController:
                         home_page, observation=visual, visual_fallback=False,
                     )
                     observation = page_result.observation
-                    closed = self.dismiss_popup_in(
+                    closed = self._dismiss_foreground_popup(
                         context, tuple(p for p in home_intercepts if p.marker is not None), observation,
                     )
                     if closed is not None:
                         after_popup(closed)
+                        continue
+                    if self._foreground_left_app(observation):
                         continue
 
             if page_result.matched and observation is not None:
@@ -294,7 +299,7 @@ class NavigationController:
                     return True
 
             if observation is not None:
-                target_id = self.dismiss_popup_in(
+                target_id = self._dismiss_foreground_popup(
                     context,
                     home_intercepts,
                     observation,
@@ -586,7 +591,7 @@ class NavigationController:
                         task_page, observation=observation, visual_fallback=False,
                     )
                 # 明确的干扰优先处理，不能被背后的签到按钮掩盖。
-                close = self.find_popup_close_in(context, popups, observation)
+                close = self._foreground_popup_close(context, popups, observation)
                 if (close is None and observation.screenshot is None
                         and not self._foreground_left_app(observation)
                         and canvas_markers and context.actions.needs_screenshot(canvas_markers)
@@ -599,20 +604,21 @@ class NavigationController:
                         page_result = context.actions.match_page(
                             task_page, observation=visual, visual_fallback=False,
                         )
-                        close = self.find_popup_close_in(context, popups, observation)
+                        close = self._foreground_popup_close(context, popups, observation)
                 preserved = self.find_preserved_layer(context, navigation.task_preserve, observation)
                 if close is None and preserved is not None and not self._foreground_left_app(observation):
                     return PageMatchResult(
                         task_page.page_id, PageMatchStatus.MATCHED, observation,
                         matched_markers=(preserved,), message="已到达预期业务弹层",
                     )
-                if close is None:
+                in_app = observation.activity.package_name == self.spec.identity.package_name
+                if close is None and in_app:
                     for target in (*navigation.task_dismiss, _DIALOG_CLOSE):
                         result = context.actions.resolve_in(target, observation)
                         if result.found:
                             close = result.target
                             break
-                modal = any(
+                modal = in_app and any(
                     node.visible is not False
                     and re.search(r"(?:Dialog|PopupWindow|Modal)(?:$|[.$])", node.class_name or "")
                     for node in observation.ui_nodes
@@ -724,12 +730,33 @@ class NavigationController:
         """App 最终验收遇到迟到的主屏幕添加层时，复用系统规则并重新验收。"""
         if observation.activity.package_name not in {self.spec.identity.package_name, *_LAUNCHER_PACKAGES}:
             return False
-        target_id = self.dismiss_popup_in(context, (_SHORTCUT_PROMPT,), observation)
+        target_id = self._dismiss_foreground_popup(context, (_SHORTCUT_PROMPT,), observation)
         if target_id is None:
             return False
         self.emit_popup_dismissed(context, target_id)
         context.timing.operation_delay()
         return True
+
+    def _foreground_popup_close(
+        self, context: AppContext, popups: Sequence[PopupDismissSpec], observation: Observation,
+    ) -> ResolvedTarget | None:
+        package = observation.activity.package_name
+        if package == self.spec.identity.package_name:
+            return self.find_popup_close_in(context, popups, observation)
+        if package in _LAUNCHER_PACKAGES:
+            return NavigationController.find_popup_close_in(context, (_SHORTCUT_PROMPT,), observation)
+        return None
+
+    def _dismiss_foreground_popup(
+        self, context: AppContext, popups: Sequence[PopupDismissSpec], observation: Observation,
+    ) -> str | None:
+        if observation.activity.package_name == self.spec.identity.package_name:
+            # 保留 App 导航器的专属处理，例如用系统返回键离开广告。
+            return self.dismiss_popup_in(context, popups, observation)
+        close = self._foreground_popup_close(context, popups, observation)
+        if close is not None and context.actions.tap_resolved(close):
+            return close.target_id
+        return None
 
     @staticmethod
     def find_preserved_layer(
@@ -796,8 +823,4 @@ class NavigationController:
         )
 
     def _foreground_left_app(self, observation: Observation | None) -> bool:
-        return bool(
-            observation is not None
-            and observation.activity.package_name
-            and observation.activity.package_name != self.spec.identity.package_name
-        )
+        return observation is not None and observation.activity.package_name != self.spec.identity.package_name

@@ -179,7 +179,9 @@ class AdStateMachine:
                 wait_count += 1
                 unverified_stages += int(wait_result.target_id is None)
                 progress_count += 1
+                message = "未检测到明确完成信号，已等待到兜底时间"
                 if wait_result.target_id is not None:
+                    message = "检测到广告完成，本轮随机停留结束"
                     context.emit(
                         "ad.completion.detected",
                         "广告完成信号命中",
@@ -199,14 +201,12 @@ class AdStateMachine:
                             "settle_seconds": round(wait_result.settle_seconds, 2),
                         },
                     )
+                elif wait_result.exit_ready_target_id is not None:
+                    message = "已可退出广告，未取得奖励回执"
                 context.emit(
                     "ad.wait.finished",
                     "广告等待完成",
-                    (
-                        "检测到广告完成，本轮随机停留结束"
-                        if wait_result.target_id is not None
-                        else "未检测到明确完成信号，已等待到兜底时间"
-                    ),
+                    message,
                     workflow_id="daily",
                     step_id="ad",
                     status="success",
@@ -217,6 +217,7 @@ class AdStateMachine:
                         "waited_seconds": round(wait_result.waited_seconds, 2),
                         "completion_detected": wait_result.target_id is not None,
                         "completion_target_id": wait_result.target_id,
+                        "exit_ready_target_id": wait_result.exit_ready_target_id,
                     },
                 )
                 if spec.effective_exit_strategy is AdExitStrategy.BACK_FIRST:
@@ -340,6 +341,7 @@ class _CompletionWaitResult:
     strategy_id: str | None = None
     detected_after_seconds: float | None = None
     settle_seconds: float = 0.0
+    exit_ready_target_id: str | None = None
 
 
 def _wait_for_completion(context: AppContext, spec: AdSpec) -> _CompletionWaitResult:
@@ -350,7 +352,9 @@ def _wait_for_completion(context: AppContext, spec: AdSpec) -> _CompletionWaitRe
     )
     budget = context.timing.baseline_seconds(fallback_seconds, reward_wait=True)
     sleep = getattr(context.timing, "sleep", context.timing.clock.sleep)
-    if not spec.completion_markers:
+    # 同帧出现回执和落地页时优先采信回执，避免先后两次读取拼出错误状态。
+    markers = spec.completion_markers + spec.exit_ready_markers
+    if not markers:
         sleep(budget)
         return _CompletionWaitResult(budget)
 
@@ -412,7 +416,7 @@ def _wait_for_completion(context: AppContext, spec: AdSpec) -> _CompletionWaitRe
     )
     started = context.timing.clock.now()
     deadline = started + timedelta(seconds=budget)
-    needs_screenshot = context.actions.needs_screenshot(spec.completion_markers)
+    needs_screenshot = context.actions.needs_screenshot(markers)
 
     while context.timing.clock.now() < deadline:
         remaining = max(
@@ -433,7 +437,7 @@ def _wait_for_completion(context: AppContext, spec: AdSpec) -> _CompletionWaitRe
         if context.timing.clock.now() >= deadline:
             break
         matched = context.actions.resolve_many(
-            spec.completion_markers,
+            markers,
             include_screenshot=needs_screenshot,
         )
         if matched is None:
@@ -455,12 +459,14 @@ def _wait_for_completion(context: AppContext, spec: AdSpec) -> _CompletionWaitRe
         )
         if settle_seconds > 0:
             sleep(settle_seconds)
+        confirmed = target in spec.completion_markers
         return _CompletionWaitResult(
             waited_seconds=max(
                 0.0,
                 (context.timing.clock.now() - started).total_seconds(),
             ),
-            target_id=target.target_id,
+            target_id=target.target_id if confirmed else None,
+            exit_ready_target_id=None if confirmed else target.target_id,
             strategy_id=resolved.target.strategy_id if resolved.target else None,
             detected_after_seconds=detected_after,
             settle_seconds=settle_seconds,

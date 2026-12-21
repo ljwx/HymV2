@@ -5,6 +5,7 @@ from unittest.mock import Mock
 
 from hym.core.config import AppRunSettings, BehaviorSettings, InterruptionSettings, SafetySettings
 from hym.core.events import InMemoryEventSink
+from hym.core.control import TaskScope
 from hym.core.models import ActionResult, AppIdentity, DeviceDescriptor, SystemKey
 from hym.runtime.behavior import BehaviorTiming
 from hym.runtime.context import AppContext, DailyActionStatus
@@ -15,6 +16,7 @@ from hym.runtime.interruption import (
 )
 from hym.runtime.cycle_plan import AppJob
 from hym.runtime.runner import DeviceWorker
+from hym.runtime.safety import AppRiskKind, AppRiskSignal
 from hym.runtime.workflow import StepDefinition, StepOutcome, WorkflowDefinition, WorkflowExecutor
 from hym.testing import FakeClock, InMemoryStateStore
 
@@ -266,6 +268,7 @@ class DeviceWorkerSchedulingTest(unittest.TestCase):
         worker.device_settings = SimpleNamespace(apps=(settings,))
         worker.registry = SimpleNamespace(get=lambda _: plugin)
         worker.clock, worker.random, worker.state, worker.session = clock, random, state, session
+        worker._pending_risk_blocks = {}
         worker.lease = nullcontext()
         worker._create_context = lambda *args: context
         worker._emit_worker_event = lambda *a, **kw: cycle_events.append((a, kw))
@@ -293,6 +296,7 @@ class DeviceWorkerSchedulingTest(unittest.TestCase):
             unlock=lambda: operations.append("unlock") or ActionResult.success("unlock")
         )
         worker.state = InMemoryStateStore()
+        worker._pending_risk_blocks = {}
         worker._finish_cycle = lambda jobs, trace_id: operations.append("finish") or 0
         worker._emit_worker_event = lambda *args, **kwargs: None
 
@@ -362,6 +366,7 @@ class DeviceWorkerSchedulingTest(unittest.TestCase):
         worker.registry = SimpleNamespace(get=plugins.get)
         worker.session = StubSession()
         worker.state = state
+        worker._pending_risk_blocks = {}
         worker.clock = clock
         worker.random = random_source
         worker._create_context = (
@@ -375,6 +380,67 @@ class DeviceWorkerSchedulingTest(unittest.TestCase):
         )
 
         return worker, operations, contexts, cycle_events
+
+    def test_risk_on_launch_freezes_only_that_app_and_survives_cycle_summary(self):
+        worker, operations, contexts, events = self._two_app_worker()
+
+        def risk(context):
+            context.block_for_risk(AppRiskSignal(AppRiskKind.ACTIVITY_BUSY, "操作过于频繁"))
+
+        def record(name):
+            def handler(_):
+                operations.append(("a1", name))
+                return StepOutcome.success()
+            return handler
+
+        worker.registry.get("a1").build_workflow = lambda _: WorkflowDefinition("daily", "任务", (
+            StepDefinition("弹窗", "弹窗", risk, task_scope=TaskScope.SETUP, max_attempts=2),
+            StepDefinition("签到", "签到", record("签到")),
+            StepDefinition("停止", "停止", record("停止"), task_scope=TaskScope.CLEANUP),
+        ))
+        self.assertEqual("partial", worker._run_cycle(sequential=True))
+        self.assertEqual([("a1", "停止"), ("a2", "步骤1"), ("a2", "步骤2")], operations)
+        summary = events[-1][1]["data"]
+        self.assertEqual((1, 1, 1), (summary["app_failed"], summary["step_failed"], summary["issue_count"]))
+        self.assertTrue(worker.state.get(contexts["a1"].namespace, "runtime:risk_block"))
+        operations.clear()
+        self.assertEqual("partial", worker._run_cycle(sequential=True))
+        self.assertEqual([("a2", "步骤1"), ("a2", "步骤2")], operations)
+
+    def test_unwritten_risk_survives_cycles_and_is_persisted_before_retry(self):
+        worker, operations, contexts, events = self._two_app_worker()
+        context = contexts["a1"]
+        save = worker.state.set
+
+        def read_risk(current):
+            operations.append("risk")
+            worker.state.set = fail_writes
+            current.block_for_risk(AppRiskSignal(AppRiskKind.CAPTCHA_REQUIRED, "安全验证"))
+
+        def fail_writes(namespace, key, value):
+            if namespace == context.namespace:
+                raise OSError("disk full")
+            save(namespace, key, value)
+
+        worker.registry.get("a1").build_workflow = lambda _: WorkflowDefinition("daily", "任务", (
+            StepDefinition("启动", "启动", read_risk, task_scope=TaskScope.SETUP),
+            StepDefinition("签到", "签到", lambda _: operations.append("claim") or StepOutcome.success()),
+            StepDefinition("停止", "停止", lambda _: operations.append("stop") or StepOutcome.success(),
+                           task_scope=TaskScope.CLEANUP),
+        ))
+        self.assertEqual("partial", worker._run_cycle(sequential=True))
+        self.assertEqual(["risk", "stop", ("a2", "步骤1"), ("a2", "步骤2")], operations)
+        self.assertEqual(1, events[-1][1]["data"]["step_failed"])
+        self.assertIsNone(worker.state.get(context.namespace, "runtime:risk_block"))
+        for recovered in (False, True):
+            if recovered:
+                worker.state.set = save
+            operations.clear()
+            self.assertEqual("partial", worker._run_cycle(sequential=True, force=True))
+            self.assertEqual([("a2", "步骤1"), ("a2", "步骤2")], operations)
+        block = worker.state.get(context.namespace, "runtime:risk_block")
+        self.assertEqual("captcha_required", block["kind"])
+        self.assertNotIn("persistence_error", block)
 
     def test_stop_after_last_step_never_starts_next_app(self):
         worker, operations, contexts, events = self._two_app_worker()

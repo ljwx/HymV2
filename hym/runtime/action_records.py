@@ -51,6 +51,10 @@ class DailyActionRecords:
             return {**self._new(), "status": DailyActionStatus.UNCERTAIN.value,
                     "invalid": True, "details": {"reason": "动作记录损坏或版本不受支持"}}
         record = {**self._new(), **raw, "details": dict(raw.get("details", {}))}
+        # 旧版在补交前先重置状态，若此时进程中断，只能继续核实原提交。
+        if (action_id == "check_in" and record["status"] == DailyActionStatus.NOT_STARTED.value
+                and record["submission_attempts"]):
+            record["status"] = DailyActionStatus.UNCERTAIN.value
         if "schema_version" not in raw:
             record["schema_version"] = self.VERSION
             if retried is not None:
@@ -62,7 +66,7 @@ class DailyActionRecords:
             self._save(action_id, record)
         return record
 
-    def update(self, action_id: str, status: DailyActionStatus, **details) -> dict:
+    def update(self, action_id: str, status: DailyActionStatus, *, correction: dict | None = None, **details) -> dict:
         previous = self.read(action_id)
         if previous.get("invalid"):
             raise ActionRecordError("动作记录损坏或版本不受支持，已保留原记录并阻止覆盖")
@@ -71,6 +75,10 @@ class DailyActionRecords:
                   "details": {**previous["details"], **details} if status is DailyActionStatus.UNCERTAIN else details}
         if status is DailyActionStatus.PENDING_CONFIRMATION:
             record["submission_attempts"] += 1
+            if correction is not None:
+                # 补交与提交共用一次写入，不留下可在下一轮直接重放的未开始状态。
+                record["correction_attempts"] += 1
+                record["last_correction"] = {"at": now, **correction}
         record["completed_at"] = now if status is DailyActionStatus.CONFIRMED else None
         self._save(action_id, record)
         return record

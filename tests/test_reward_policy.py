@@ -8,16 +8,26 @@ from hym.apps.app_specs.fanqie_audio import FanqieAudioTaskPageNavigator
 from hym.apps.app_specs.fanqie_novel import create_plugin as novel_plugin
 from hym.core.config import AppRunSettings, BehaviorSettings, _validate_app_options
 from hym.core.events import InMemoryEventSink
-from hym.core.models import ActivityInfo, AppIdentity, DeviceDescriptor, Observation, WorkflowStatus
-from hym.core.targets import ResolveResult, ResolveStatus
+from hym.core.models import ActivityInfo, AppIdentity, DeviceDescriptor, Observation, Point, WorkflowStatus
+from hym.core.targets import ResolvedTarget, ResolveResult, ResolveStatus
+from hym.runtime.actions import ActionController
 from hym.runtime.audio import AudioContentTask
 from hym.runtime.content import ContentTask
 from hym.runtime.context import AppContext, DailyActionStatus
 from hym.runtime.behavior import BehaviorTiming
 from hym.runtime.reward_policy import content_budget, optional_ad_reason, run_optional_ad
 from hym.runtime.rewards import AdRewardTask
+from hym.runtime.safety import SafetyLimitExceeded
 from hym.runtime.workflow import StepOutcome
 from hym.testing import DeterministicRandom, FakeClock, InMemoryStateStore
+
+
+def _actions():
+    def tap(entry, *, before_input):
+        before_input()
+        return True
+
+    return SimpleNamespace(tap_resolved=Mock(side_effect=tap))
 
 
 def context(options=None, *, daily=None, statuses=None):
@@ -28,6 +38,7 @@ def context(options=None, *, daily=None, statuses=None):
     progress = {}
     return SimpleNamespace(
         app=AppIdentity("test", "com.test", "测试"),
+        actions=_actions(),
         timing=SimpleNamespace(clock=clock, baseline_seconds=lambda value, **kwargs: value),
         option=lambda key, default: options.get(key, default),
         random=DeterministicRandom(),
@@ -43,6 +54,22 @@ def context(options=None, *, daily=None, statuses=None):
 class RewardPolicyTest(unittest.TestCase):
     def setUp(self):
         self.spec = replace(kuaishou_spec().ad, completion_wait_seconds=35.0)
+        self.entry = ResolvedTarget("广告入口", "观看", Point(.5, .5), 1., "ad")
+
+    def test_rejected_input_does_not_reserve_budget_or_checkpoint(self):
+        daily, statuses = {}, {}
+        current = context(daily=daily, statuses=statuses)
+        current.enforce_action_limit = Mock(side_effect=SafetyLimitExceeded("点击额度耗尽"))
+        current.actions = ActionController(current, Mock())
+        with self.assertRaises(SafetyLimitExceeded):
+            run_optional_ad(current, self.spec, "广告", self.entry, attempt_key="已尝试")
+        self.assertEqual({}, daily)
+        self.assertEqual({}, statuses)
+        current.actions = _actions()
+        with patch("hym.runtime.ads.AdStateMachine.run", return_value=StepOutcome.success()):
+            outcome = run_optional_ad(current, self.spec, "广告", self.entry, attempt_key="已尝试")
+        self.assertEqual(WorkflowStatus.SUCCESS, outcome.status)
+        self.assertTrue(daily["已尝试"]["value"])
 
     def test_daily_ad_time_is_shared_by_entries_and_survives_a_new_run(self):
         daily, statuses = {}, {}
@@ -53,35 +80,35 @@ class RewardPolicyTest(unittest.TestCase):
             return StepOutcome.success("奖励已确认")
 
         with patch("hym.runtime.ads.AdStateMachine.run", side_effect=finish):
-            first = run_optional_ad(current, self.spec, "广告一", lambda: True)
-            second = run_optional_ad(current, self.spec, "广告二", lambda: True)
+            first = run_optional_ad(current, self.spec, "广告一", self.entry)
+            second = run_optional_ad(current, self.spec, "广告二", self.entry)
         resumed = context(daily=daily, statuses=statuses)
-        activate = Mock(return_value=True)
-        third = run_optional_ad(resumed, self.spec, "广告三", activate)
+        third = run_optional_ad(resumed, self.spec, "广告三", self.entry)
 
         self.assertEqual(WorkflowStatus.SUCCESS, first.status)
         self.assertEqual(WorkflowStatus.SUCCESS, second.status)
         self.assertEqual(70, daily["optional_ad_effort_seconds"]["value"])
         self.assertEqual(WorkflowStatus.SKIPPED, third.status)
-        activate.assert_not_called()
+        resumed.actions.tap_resolved.assert_not_called()
 
     def test_crash_after_submit_preserves_pending_and_reserved_time(self):
         daily, statuses = {}, {}
         current = context(daily=daily, statuses=statuses)
 
-        def crash():
+        def crash(entry, *, before_input):
+            before_input()
             self.assertEqual(DailyActionStatus.PENDING_CONFIRMATION,
                              statuses["optional_ad:广告"])
             self.assertEqual(45, daily["optional_ad_effort_seconds"]["value"])
             raise RuntimeError("连接中断")
 
+        current.actions.tap_resolved.side_effect = crash
         with self.assertRaises(RuntimeError):
-            run_optional_ad(current, self.spec, "广告", crash)
+            run_optional_ad(current, self.spec, "广告", self.entry)
         resumed = context(daily=daily, statuses=statuses)
-        activate = Mock()
-        outcome = run_optional_ad(resumed, self.spec, "广告", activate)
+        outcome = run_optional_ad(resumed, self.spec, "广告", self.entry)
         self.assertEqual(WorkflowStatus.SKIPPED, outcome.status)
-        activate.assert_not_called()
+        resumed.actions.tap_resolved.assert_not_called()
 
     def test_real_daily_checkpoints_are_separate_for_each_device(self):
         state, clock, random = InMemoryStateStore(), FakeClock(), DeterministicRandom()
@@ -97,9 +124,10 @@ class RewardPolicyTest(unittest.TestCase):
             )
 
         first, second = build("slow-device"), build("new-device")
+        first.actions = _actions()
         with patch("hym.runtime.ads.AdStateMachine.run",
                    return_value=StepOutcome(WorkflowStatus.PARTIAL, "奖励未确认")):
-            run_optional_ad(first, self.spec, "广告", lambda: True)
+            run_optional_ad(first, self.spec, "广告", self.entry)
         self.assertEqual(DailyActionStatus.UNCERTAIN, build("slow-device").daily_action_status("optional_ad:广告"))
         self.assertIn("未确认", optional_ad_reason(build("slow-device"), self.spec, "广告"))
         self.assertIsNone(optional_ad_reason(second, self.spec, "广告"))
@@ -113,7 +141,7 @@ class RewardPolicyTest(unittest.TestCase):
             return StepOutcome.success("已确认到账")
 
         with patch("hym.runtime.ads.AdStateMachine.run", side_effect=slow_ad):
-            outcome = run_optional_ad(current, self.spec, "广告", lambda: True)
+            outcome = run_optional_ad(current, self.spec, "广告", self.entry)
         self.assertEqual(WorkflowStatus.SUCCESS, outcome.status)
         self.assertEqual(100, current.daily_value("optional_ad_effort_seconds")["value"])
         self.assertIsNotNone(optional_ad_reason(current, self.spec, "下一广告"))
@@ -122,28 +150,25 @@ class RewardPolicyTest(unittest.TestCase):
         current = context()
         with patch("hym.runtime.ads.AdStateMachine.run",
                    return_value=StepOutcome(WorkflowStatus.PARTIAL, "到账未确认")):
-            run_optional_ad(current, self.spec, "入口甲", lambda: True)
+            run_optional_ad(current, self.spec, "入口甲", self.entry)
         self.assertIn("未确认", optional_ad_reason(current, self.spec, "入口甲"))
         self.assertIsNone(optional_ad_reason(current, self.spec, "入口乙"))
 
     def test_low_value_ad_is_declined_before_the_click(self):
         current = context({"minimum_optional_ad_coins_per_minute": 300})
-        activate = Mock()
-        outcome = run_optional_ad(current, self.spec, "广告", activate,
-                                  evidence="看视频领10金币")
+        outcome = run_optional_ad(current, self.spec, "广告", replace(self.entry, evidence="看视频领10金币"))
         self.assertEqual(WorkflowStatus.SKIPPED, outcome.status)
-        activate.assert_not_called()
+        current.actions.tap_resolved.assert_not_called()
         self.assertIsNone(current.daily_value("optional_ad_effort_seconds"))
 
     def test_slow_entry_search_is_charged_before_deciding_to_watch(self):
         current = context()
         started = current.timing.clock.now()
         current.timing.clock.sleep(60)
-        activate = Mock()
-        outcome = run_optional_ad(current, self.spec, "广告", activate, started_at=started)
+        outcome = run_optional_ad(current, self.spec, "广告", self.entry, started_at=started)
         self.assertEqual(WorkflowStatus.SKIPPED, outcome.status)
         self.assertEqual(60, current.daily_value("optional_ad_effort_seconds")["value"])
-        activate.assert_not_called()
+        current.actions.tap_resolved.assert_not_called()
 
     def test_unknown_and_marketing_amounts_use_the_bounded_trial_budget(self):
         current = context({"minimum_optional_ad_coins_per_minute": 300})

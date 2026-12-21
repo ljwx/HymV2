@@ -244,7 +244,7 @@ def run_manual_flow_recording(
         app_label=app_label,
         ocr_engine=ocr_engine,
     )
-    lease = DeviceLease(settings.state_dir / ".locks" / f"{safe_device}.lock")
+    lease = DeviceLease.for_device(settings.state_dir, device_id)
     try:
         with lease:
             try:

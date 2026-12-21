@@ -24,6 +24,7 @@ class CheckInExecution:
     stages: tuple[CheckInStageSpec, ...]
     executed: set[str] = field(default_factory=set)
     not_done_observations: set[str] = field(default_factory=set)
+    correction: dict | None = None
     passive_observations: dict[str, set[str]] = field(default_factory=dict)
     last_stage_id: str | None = None
     intercept_retries: set[str] = field(default_factory=set)
@@ -33,22 +34,41 @@ class CheckInExecution:
         return self.context.daily_action_status("check_in") is not DailyActionStatus.NOT_STARTED
 
     def pending_stages(self):
+        if self.correction is not None:
+            return tuple(stage for stage in self.stages if stage.commit_action)
         committed = self.committed
         return tuple(stage for stage in self.stages if stage.stage_id not in self.executed
                      and (not committed or stage.reopen_for_confirmation and not stage.commit_action))
 
-    def prepare_submission(self, stage, target) -> bool:
+    def submit(self, stage, button) -> bool | None:
+        """账本不允许提交时返回 None，实际尝试后返回设备输入结果。"""
         record = self.context.action_records.read("check_in")
-        if (self.committed or record.get("invalid")
-                or record["submission_attempts"] >= 1 + min(1, record["correction_attempts"])):
-            return False
-        # 落盘成功后才能触碰设备；进程中断后仍由账本阻止重放。
-        self.context.mark_daily_action(
-            "check_in", DailyActionStatus.PENDING_CONFIRMATION,
-            workflow_id="daily", step_id="每日签到",
-            stage_id=stage.stage_id, target_id=target.target_id,
-        )
-        return True
+        if self.correction is not None:
+            # 同一 App 的不同签到入口可能都显示“领取”，反证只适用于原提交。
+            previous = record["details"]
+            if (not self._can_correct(record)
+                    or previous.get("stage_id", stage.stage_id) != stage.stage_id
+                    or previous.get("target_id", button.target_id) != button.target_id):
+                return None
+        elif record["status"] != DailyActionStatus.NOT_STARTED.value or record["submission_attempts"]:
+            return None
+
+        def checkpoint() -> None:
+            self.context.mark_daily_action(
+                "check_in", DailyActionStatus.PENDING_CONFIRMATION,
+                workflow_id="daily", step_id="每日签到",
+                stage_id=stage.stage_id, target_id=button.target_id, correction=self.correction,
+            )
+            self.correction = None
+
+        return self.context.actions.tap_resolved(button, before_input=checkpoint)
+
+    @staticmethod
+    def _can_correct(record):
+        return (record["status"] in {DailyActionStatus.PENDING_CONFIRMATION.value, DailyActionStatus.UNCERTAIN.value}
+                and not record.get("invalid") and not record.get("legacy_submission_count_unknown")
+                and record["correction_attempts"] == 0
+                and record["submission_attempts"] < 2)
 
     def observe_not_done(self, observation_id, **evidence) -> CorrectionDecision:
         if observation_id is not None:
@@ -56,14 +76,13 @@ class CheckInExecution:
         if len(self.not_done_observations) < 2:
             return CorrectionDecision.WAIT
         record = self.context.action_records.read("check_in")
-        if record["correction_attempts"] >= 1 or record.get("invalid"):
+        if not self._can_correct(record):
             return CorrectionDecision.STOP
-        self.context.action_records.correct(
-            "check_in", reason="连续新观察明确显示今日仍未签到",
-            previous_status=record["status"], **evidence,
-        )
-        # 持久化补交与本轮阶段释放由同一处负责，非提交阶段不重放。
-        self.executed.difference_update(stage.stage_id for stage in self.stages if stage.commit_action)
+        # 反证只允许本次重新定位提交按钮，按钮消失或额度耗尽时授权自然失效。
+        self.correction = {
+            "reason": "连续新观察明确显示今日仍未签到", "previous_status": record["status"],
+            "observation_ids": sorted(self.not_done_observations), **evidence,
+        }
         self.not_done_observations.clear()
         self.passive_observations.clear()
         return CorrectionDecision.RETRY

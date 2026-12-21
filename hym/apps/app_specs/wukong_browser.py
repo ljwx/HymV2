@@ -8,6 +8,7 @@
 - 明确广告或下载推广只短暂停留，不点赞、不进入主页。
 - 宝箱和广告失败不阻断主线；签到只有出现领取弹窗或明确完成标记才记为成功。
 - 任务页已达标的“待领取”计时红包会限量领取，不能把普通“今日”文案当成成功。
+- 累计金币与追加广告共用入口，回执分别核对。任一未确认时当日不重复提交。
 
 页面与状态标记：
 - 主页面底栏包含“首页/赚钱”，“看剧”进入竖屏内容流。
@@ -19,7 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from hym.apps.app_specs.common import TaskPagePopupNavigator, text_target
+from hym.apps.app_specs.common import TaskPagePopupNavigator, ad_reward_receipt, text_target
 from hym.apps.plugin import ComposedAppPlugin, create_daily_plugin
 from hym.apps.specs import (
     AdSpec,
@@ -38,7 +39,6 @@ from hym.apps.targets import (
     region_text_target,
     coordinate_locator,
     desc_locator,
-    id_locator,
     ocr_locator,
     regex_locator,
     target,
@@ -48,7 +48,7 @@ from hym.core.control import TaskScope
 from hym.core.models import AppIdentity, Point, Rect, UiTreeSource, WorkflowStatus
 from hym.core.pages import ObservationProfile, PageSpec
 from hym.runtime.ads import AdStateMachine
-from hym.runtime.context import AppContext
+from hym.runtime.context import AppContext, DailyActionStatus
 from hym.runtime.navigation import NavigationController
 from hym.runtime.rewards import TimedRewardTask
 from hym.runtime.workflow import StepDefinition, StepOutcome
@@ -127,6 +127,9 @@ def wukong_browser_spec() -> AppSpec:
         ),
         completion_markers=(
             text_target("悟空浏览器广告到账", "领取成功", contains=True),
+            ad_reward_receipt("悟空浏览器广告奖励回执"),
+        ),
+        exit_ready_markers=(
             text_target("悟空浏览器广告奖励获得", "已获得", contains=True),
         ),
         continue_targets=(),
@@ -283,49 +286,69 @@ class WukongAccumulatedRewardTask:
     task_page: TaskPagePopupNavigator
 
     def run(self, context: AppContext) -> StepOutcome:
+        action = "wukong_accumulated"
+        if context.daily_action_status(action) in {
+            DailyActionStatus.PENDING_CONFIRMATION, DailyActionStatus.UNCERTAIN,
+        }:
+            return StepOutcome.unconfirmed("此前累计金币领取结果不明，今天不再重复点击")
         if not self.task_page(context):
-            return StepOutcome.skipped("累计金币奖励前无法进入任务页")
+            return StepOutcome.failure("累计金币奖励前无法进入任务页")
+        region = Rect(0.30, 0.14, 0.70, 0.26)
         claim = region_text_target(
-            "悟空浏览器累计金币领取", "领取金币", Rect(0.30, 0.14, 0.70, 0.26),
+            "悟空浏览器累计金币领取", "领取金币", region,
             strategy="累计金币领取", confidence=0.45,
         )
-        if not context.actions.tap_target(claim, timeout=1.5):
+        receipt = region_text_target(
+            "悟空浏览器累计金币回执", r"^(?:已领取|领取成功)(?:\s*\d+\s*金币)?$",
+            region, strategy="累计金币回执", confidence=0.55, mode="regex",
+        )
+        entry = context.actions.resolve(claim, timeout=1.5)
+        if not entry.found or entry.target is None:
             return StepOutcome.skipped("当前没有可领取的累计金币")
+
+        def checkpoint() -> None:
+            context.mark_daily_action(action, DailyActionStatus.PENDING_CONFIRMATION, target_id=claim.target_id)
+
+        if not context.actions.tap_resolved(entry.target, before_input=checkpoint):
+            context.mark_daily_action(action, DailyActionStatus.UNCERTAIN)
+            return StepOutcome.unconfirmed("累计金币点击结果不明，停止重复提交")
         context.timing.operation_delay()
-        context.record_reward(
-            "wukong_accumulated_coin",
-            "悟空累计金币已领取",
-            workflow_id="daily",
-            step_id="领取累计金币",
-        )
-        if self.spec.ad is None:
-            return StepOutcome.success("累计金币已领取，当前没有追加广告规格")
-        outcome = AdStateMachine().run(context, self.spec.ad)
-        if outcome.status not in {WorkflowStatus.SUCCESS, WorkflowStatus.PARTIAL}:
-            return StepOutcome.success(
-                "累计金币已领取，追加广告未完成",
-                additional_ad_completed=False,
-                ad_status=outcome.status.value,
-            )
-        context.timing.clock.sleep(
-            context.sample_seconds(
-                "wukong_reward_settle_seconds",
-                7.0,
-                10.0,
-                default_center=8.0,
-                reward_wait=True,
-            )
-        )
-        context.record_reward(
-            "wukong_accumulated_ad",
-            "悟空累计金币追加广告奖励已完成",
-            workflow_id="daily",
-            step_id="领取累计金币",
-        )
-        return StepOutcome.success(
-            "累计金币及一次追加广告奖励领取完成",
-            additional_ad_completed=True,
-        )
+        page = self.spec.navigation.task_page
+
+        def claimed(observation):
+            if not context.actions.match_page(page, observation=observation, visual_fallback=False).matched:
+                return None
+            if context.actions.resolve_in(claim, observation).found:
+                return None
+            return True if context.actions.resolve_in(receipt, observation).found else None
+
+        # 同一次输入可直接进入广告，先看原按钮是否变成已领取，返回后再复核一次。
+        goals = (*page.markers, claim, receipt)
+        confirmed = context.actions.wait_until(goals, claimed, timeout=0)
+        ad = AdStateMachine().run(context, self.spec.ad) if self.spec.ad else None
+        ad_confirmed = ad is not None and ad.status is WorkflowStatus.SUCCESS
+        if ad_confirmed:
+            context.timing.clock.sleep(context.sample_seconds(
+                "wukong_reward_settle_seconds", 7.0, 10.0, default_center=8.0, reward_wait=True,
+            ))
+            context.record_reward("wukong_accumulated_ad", "悟空累计金币追加广告奖励已完成",
+                                  workflow_id="daily", step_id="领取累计金币")
+        if not confirmed:
+            confirmed = context.actions.wait_until(goals, claimed, timeout=2)
+        outputs = {"additional_ad_completed": ad_confirmed, "ad_status": ad.status.value if ad else None}
+        if not confirmed:
+            context.mark_daily_action(action, DailyActionStatus.UNCERTAIN, **outputs)
+            return StepOutcome.unconfirmed("累计金币已提交，未取得基础奖励回执", **outputs)
+        # 基础奖励与追加广告共用同一个入口，后者不明时不能再点原按钮。
+        partial = ad is not None and not ad_confirmed
+        status = DailyActionStatus.UNCERTAIN if partial else DailyActionStatus.CONFIRMED
+        context.mark_daily_action(action, status, evidence_target_id=receipt.target_id, **outputs)
+        context.record_reward("wukong_accumulated_coin", "悟空累计金币已领取",
+                              workflow_id="daily", step_id="领取累计金币", evidence_target_id=receipt.target_id)
+        if partial:
+            return StepOutcome(WorkflowStatus.PARTIAL, "累计金币已领取，追加广告奖励未确认",
+                               {**outputs, "reward_state": "unconfirmed", "evidence_target_id": receipt.target_id})
+        return StepOutcome.confirmed("累计金币已领取", evidence_target_id=receipt.target_id, **outputs)
 
 
 def create_plugin() -> ComposedAppPlugin:

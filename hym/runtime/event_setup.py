@@ -9,6 +9,7 @@ from hym.apps.specs import AppSpec
 from hym.core.config import DeviceRunSettings, RuntimeSettings
 from hym.core.events import EventFilter, EventLevel
 from hym.core.models import AppIdentity
+from hym.runtime.lease import safe_id
 
 
 def create_worker_event_sink(
@@ -44,10 +45,6 @@ def create_worker_event_sink(
             )
         )
     return CompositeEventSink(sinks)
-
-
-def safe_id(value: str) -> str:
-    return "".join(char if char.isalnum() or char in "-_." else "_" for char in value)
 
 
 def _reporting_identity(spec: AppSpec) -> AppIdentity:

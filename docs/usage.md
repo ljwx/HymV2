@@ -57,9 +57,11 @@ PyCharm 可直接运行根目录 `main.py`，流程日志会实时显示在 Run 
 
 `--record-balances` 只影响这次验证，不更改正式流程和每日领取记录；首轮基线位于登录检查之后，余额步骤未启用时不强行加入。验证期余额使用已有读取帧留证，并保留金额对应的识别文字。汇总按设备、App、业务日分开，百度极速版与畅听版共享钱包只计算一次；缺少领取前基线时差额留空。差额只是观测期间余额变化，可能受凌晨金币兑换、提现、延迟入账及识别误差影响，不能直接称作整日收入，也不把金币与人民币相加。
 
-顶层 `safety` 是运行器硬限制：默认单 App 每天最多开始 4 次、单次最多 60 分钟、180 个动作、100 次点击和 60 次滑动。App 的同名 `options` 只能进一步收紧，不能放大这些上限。达到上限会记录 `app.safety.limit_reached` 并停止当前 App；一次性验证的部分完成结果不会被守护进程自动重跑。
+顶层 `safety` 是运行器硬限制：默认单 App 每天最多开始 4 次、单次最多 60 分钟、180 个动作、100 次点击和 60 次滑动。App 的同名 `options` 只能进一步收紧，不能放大这些上限。运行中达到上限会记录 `app.safety.limit_reached`，停止当前 App 的后续业务并保留清理。一次性验证的部分完成结果不会被守护进程自动重跑。
 
-运行中若页面出现账号封禁/异常、登录失效、安全验证或明确的活动繁忙提示，会记录 `app.risk.detected`，并持久冻结该 App。后续轮次只记录 `app.risk.blocked`，不会再次进入任务。普通网络错误中的“稍后再试”不会单独触发永久冻结。人工确认账号可继续使用后，显式清除：
+账号异常、登录失效、安全验证和操作频繁触发 `app.risk.detected`，停止当前 App 业务。风险未解除时后续轮次会报告 `app.risk.blocked`。只有明确记录了有效到期时间的临时服务繁忙会在 30 分钟后自动解除。若事件出现 `persistence_error`，请在重启前核查风险和状态目录。记录尚未落盘时，阻断只能在当前设备进程内维持。
+
+人工确认账号可以继续使用后，指定设备和 App 解除冻结。命令与执行、录制共用设备锁。设备忙时返回 3，不写入状态。解除冻结保留每日提交记录和额度。
 
 ```bash
 .venv/bin/python -m hym --device NAB0220416035468 --app kuaishou --clear-risk-block
@@ -135,10 +137,10 @@ App 间休息与随机插空相互独立。只有一个 App 的工作流完整�
 - `read_to_bottom_probability`：新闻是否继续阅读到底部的概率。
 - `execute_ad_probability`、`ad_task_count_min/center/max/stddev`：是否执行广告任务及单轮次数。
 - `ad_entry_search_swipes`：广告入口不在当前屏幕时最多向上查找几次，默认 2。
-- `ad_extra_rounds_min/center/max/stddev`：奖励弹窗明确支持续看时，随机追加的广告轮数；只对已实测支持该分支的 App 配置。
-- `ad_completion_check_interval_seconds_min/center/max/stddev`：广告完成信号的低频检查间隔。
-- `ad_completion_settle_seconds_min/center/max/stddev`：确认广告完成后继续停留的时间；当前为 `1~10` 秒、中心值 `5` 秒。
-- `ad_fallback_wait_seconds`：没有可靠完成信号或在时限内始终未命中时的奖励等待兜底。
+- `ad_extra_rounds_min/center/max/stddev` 控制续看轮数。默认效率模式不追加。仅当 `reward_efficiency_enabled=false` 且 App 声明了相应弹窗和续看入口时生效。
+- `ad_completion_check_interval_seconds_min/center/max/stddev` 控制低频检查完成回执和退出提示的间隔。
+- `ad_completion_settle_seconds_min/center/max/stddev` 控制命中上述任一信号后继续停留的时间。当前快手配置为 `1~10` 秒，中心值 `5` 秒。
+- `ad_fallback_wait_seconds` 控制未命中奖励回执和可退出提示时的兜底等待。
 - `allow_interruptions`：是否允许当前 App 参与安全点插空；长时任务可按真实规则单独关闭。
 - `stop_app_probability`：轮次内部完成单个 App 后立即停止它的概率。整轮结束时仍会统一停止本轮涉及的所有 App，并锁定屏幕。
 - `skip_content`：临时跳过该 App 的内容浏览。
@@ -149,7 +151,9 @@ App 间休息与随机插空相互独立。只有一个 App 的工作流完整�
 
 所有以 `_probability` 结尾的值必须在 0 到 1 之间，所有 `*_min/max`、中心值和标准差会在启动前校验。概率仍按独立事件判断，不使用正态分布。随机节奏用于流程多样性，不承诺规避应用的风控规则。
 
-激励广告优先低频检查 App 已声明且真机确认过的完成信号。命中后按完成停留分布再等一小段时间，然后执行退出；没有可靠信号或始终未命中才等待 `ad_fallback_wait_seconds`。正常轮询只取完成标记需要的数据，不额外执行全屏 OCR。
+激励广告低频检查完成回执和可退出提示。同一帧同时出现时，优先采用回执。只见落地页的“应用权限”或倒计时结束图标时，可以结束等待并尝试退出。若退出成功但有轮次未取得回执，广告结果为 `partial`。只有两类信号都未出现时才等到 `ad_fallback_wait_seconds`。
+
+排查时查看 `ad.wait.finished`。其中 `completion_target_id` 指向完成凭据，`exit_ready_target_id` 指向退出提示。签到和宝箱另行核对自己的回执。可选广告提交后若结果未知，同日不会重放同一来源的入口。
 
 当前快手的 `milano_player_seekbar` 只暴露控件位置和尺寸，没有进度值、最大值或总时长。系统因此不会声称精确看完，而是按概率执行较长的“完整观看尝试”。当前普通视频约 8% 停留 `3~7` 秒、67% 停留 `10~30` 秒、25% 尝试停留 `25~65` 秒；明确广告停留 `0.5~2.5` 秒，疑似广告停留 `1~4` 秒。日志中的 `classification_kind`、`classification_reason`、`watch_mode`、`planned_duration_seconds`、`classification_seconds` 和 `post_classification_wait_seconds` 可以还原每条视频为何在该时间切换。未来某个版本若暴露可靠结束标记，再按“结果优先、超时兜底”接入，不使用高频截图猜进度。
 
@@ -194,7 +198,7 @@ rg 'workflow.finished|workflow.suspended|runtime.interruption|diagnostic.thresho
 
 每日签到和余额状态保存在 `runtime/state`。签到点击前会先保存动作检查点；若点击后无法确认结果，当天不会盲目重复点击。余额只有成功定位并记录后才会标记为当日完成；后续尝试受工作流和每日采集上限约束。业务日期在一轮开始时冻结，跨午夜的长流程不会在同一轮切换状态日期。
 
-快手任务页当前以“底栏容器 + 首页标签”共同区分首页，作者主页仅保留底栏容器时会先恢复再执行奖励任务。独立广告优先点击“领福利”，任务标题“看广告得金币”只作为备用入口。签到、余额页和时段奖励的页面稳定时间分别保留在 `hym/apps/app_specs/kuaishou.py`，只调整快手即可，不影响其他 App 或公共导航。
+快手任务页当前以“底栏容器 + 首页标签”共同区分首页，作者主页仅保留底栏容器时会先恢复再执行奖励任务。独立广告优先点击“领福利”，任务标题“看广告得金币”只作为备用入口。快手的[签到](../hym/apps/app_specs/kuaishou/check_in.py)、[余额](../hym/apps/app_specs/kuaishou/account.py)和[时段奖励](../hym/apps/app_specs/kuaishou/rewards.py)分别维护各自的页面稳定时间。
 
 同一设备不能同时运行普通任务和微信任务。后启动的进程会输出 `runtime.device.busy` 并退出，避免两个 Poco 会话交叉点击。
 
@@ -273,7 +277,7 @@ install -m 600 /path/to/automation-ingest-key ~/.config/hymv2/automation-ingest-
 
 默认视频、新闻和音频任务由 `create_daily_plugin()` 按内容规格组合。某个 App 的单项流程不同，可以在该 App 文件创建自己的任务并替换 `DailyTaskSet` 对应字段；整体流程不同则使用 `create_custom_plugin()` 注入独立工作流，不需要修改设备连接、事件、诊断或多进程代码。
 
-已有 App 的 ID、文案、页面分支和独有任务如何维护，见 [`hym/apps/app_specs/README.md`](../hym/apps/app_specs/README.md)。每个 App 文件底部拥有自己的 `create_plugin()`；新增 App 只需在注册表增加一次工厂，后续流程变化保持在该 App 文件和配置块内。
+已有 App 的 ID、文案、页面分支和独有任务如何维护，见 [`hym/apps/app_specs/README.md`](../hym/apps/app_specs/README.md)。每个 App 模块或包导出自己的 `create_plugin()`，新增 App 在注册表增加一次工厂，后续流程变化留在该 App 的代码和配置块内。
 
 App 和页面通过 `ObservationProfile` 选择应用界面树（`application`）或系统界面树（`system`），特殊目标仍可单独覆盖。同一 App 可以按页面混用。具体由 Airtest/Poco、Appium 或无障碍采集，由适配器负责映射；业务规格不感知驱动。OCR、图片和坐标是后备定位策略，不会默认参与每一次页面判断。
 

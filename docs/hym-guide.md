@@ -96,6 +96,7 @@ DEVICE_ID="替换成配置中的设备ID"
 | `--scope check_in` | 筛选签到范围，可能包含多个签到步骤，需要配合 `--once` |
 | `--scope balance` | 包括已选的余额和提现信息采集，提现信息任务只读 |
 | `--scope main`、`--scope ad_reward` | 只选择主线或广告奖励业务范围。准备和收尾步骤会保留 |
+| `--clear-risk-block` | 人工核查后指定设备和 App 解除本地风险阻断。与执行、录制共用设备锁，占用时返回 3，保留每日账本 |
 | 不带 `--once` | 启用远程控制时等待命令。未启用时按本地轮询间隔调度 |
 
 `--scope` 在流程编排后筛选，不能让已被流程删除的步骤重新出现。非 full 范围会绕过普通到期检查并顺序执行，风险熔断、每日上限与提交记录仍然有效。`--observe-only` 不能与非 full 范围并用。
@@ -114,13 +115,13 @@ DEVICE_ID="替换成配置中的设备ID"
 
 例如，计时红包点了两次，执行步骤可以是 success，同时 `reward_state=unconfirmed`。这表示两次输入已发出。历史字段 `claimed_count` 在这个任务里统计提交次数。核算到账应看业务证据，不能用这个数字推算收入。没有输出确认字段的任务也不能自动推断为已到账。
 
-`--once --direct` 返回 0 可以包含部分完成。设备被占用时返回 3，连接失败或整轮失败等情况返回 2。遇到 `runtime.cycle.stopped` 要按取消处理，远程停止在安全点返回桌面，和正常轮末锁屏的行为不同。
+`--once --direct` 返回 0 可以包含部分完成。设备被占用时返回 3，连接失败或整轮失败等情况返回 2。风险和运行硬限制会跳过当前 App 的剩余业务，保留清理。断连重试耗尽则终止整轮，锁屏结果未知。遇到 `runtime.cycle.stopped` 要按取消处理，远程停止在安全点返回桌面，和正常轮末锁屏的行为不同。
 
 ## 6. 排障时从哪一层开始
 
 ```bash
-rg 'runtime.cycle|app.prepare.failed|app.risk.blocked|app.safety.daily_limit_reached' runtime/logs
-rg 'workflow.finished|action.checkpoint.changed|navigation.task.result' runtime/logs
+rg 'runtime\.cycle|app\.prepare\.failed|app\.risk\.|app\.safety\.|persistence_error' runtime/logs
+rg 'workflow\.finished|action\.checkpoint\.changed|navigation\.task\.result|ad\.wait\.finished' runtime/logs
 ```
 
 | 现象 | 建议先看 | 接下来的动作 |
@@ -129,6 +130,8 @@ rg 'workflow.finished|action.checkpoint.changed|navigation.task.result' runtime/
 | 预览有任务，运行却跳过 | 设备启用状态、空流程、运行次数、每日时间窗、风险事件 | 按设备和 App 筛选同一轮日志 |
 | 首页看着正常却进不了任务页 | `navigation.task.result` 和失败截图 | 查包名、页面标记、遮挡、系统权限弹窗 |
 | 点击过但没有回执 | `pending_confirmation`、`uncertain` 与当时页面 | 先复核成功证据，保留每日记录。清记录会丢失防重依据 |
+| 广告已退出仍显示部分完成 | `ad.wait.finished` 的 `completion_detected` 和 `exit_ready_target_id` | 只有退出提示时保留未确认，核对该轮是否出现独立到账文案 |
+| 发现风险后状态写入失败 | `app.risk.detected` 的 `persistence_error` | 先核查磁盘空间、目录权限和账号状态。补写前重启会丢失内存中的阻断记录 |
 | 金额没有更新 | `collection_state`、`reason_code`、截图 | 区分页面未到达、缺字段、采集上限和更新周期 |
 | 控件文字没变仍失效 | 页面区域、目标所在树、OCR 识别结果 | 记录一组新页面，再按[适配手册](hym-maintenance.md)处理 |
 

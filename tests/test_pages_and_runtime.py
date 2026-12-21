@@ -226,6 +226,11 @@ class WaitingActions:
     _wait_until = ActionController._wait_until
     wait_for_any = ActionController.wait_for_any
 
+    def tap_resolved(self, target, *, before_input=None):
+        if before_input is not None:
+            before_input()
+        return self._tap(target)
+
 
 class RuntimeStateTest(unittest.TestCase):
     def test_daily_key_is_frozen_when_context_crosses_midnight(self):
@@ -314,7 +319,7 @@ class RuntimeStateTest(unittest.TestCase):
             def resolve_many(self, targets, *, include_screenshot):
                 return None
 
-            def tap_resolved(self, target):
+            def _tap(self, target):
                 self.taps += 1
                 self.current.clear()
                 return True
@@ -372,7 +377,7 @@ class RuntimeStateTest(unittest.TestCase):
             def needs_screenshot(self, targets):
                 return False
 
-            def tap_resolved(self, target):
+            def _tap(self, target):
                 self.tapped.append(target.target_id)
                 self.index += 1
                 return True
@@ -422,7 +427,7 @@ class RuntimeStateTest(unittest.TestCase):
             def resolve_many(self, targets, *, include_screenshot):
                 return None
 
-            def tap_resolved(self, target):
+            def _tap(self, target):
                 self.tapped.append(target.target_id)
                 self.index += 1
                 return True

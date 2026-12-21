@@ -275,7 +275,9 @@ def test_ad_cleanup_inside_navigation_obeys_remaining_budget():
     from hym.runtime.ads import _wait_for_completion
     context = make_context()
     with pytest.raises(NavigationDeadlineExceeded), context.navigation_budget.scope("导航广告收尾", 2):
-        _wait_for_completion(context, replace(douyin_spec().ad, completion_markers=(), completion_wait_seconds=50))
+        _wait_for_completion(context, replace(
+            douyin_spec().ad, completion_markers=(), exit_ready_markers=(), completion_wait_seconds=50,
+        ))
     assert context.timing.clock.sleeps == [2]
 
 
@@ -575,6 +577,7 @@ def test_device_cycle_preserves_partial_result_and_real_failure(status, expected
     worker.settings = SimpleNamespace(interruptions=InterruptionSettings(enabled=False))
     worker.device_settings = SimpleNamespace(apps=(context.settings,))
     worker.session, worker.state = context.session, context.state
+    worker._pending_risk_blocks = {}
     worker.clock, worker.random = context.timing.clock, context.random
     worker.registry = SimpleNamespace(get=lambda _: plugin)
     worker._create_context = lambda *args: context

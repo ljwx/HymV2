@@ -40,7 +40,8 @@ class DurationRewardTask:
             # 结果识别失败也要清理弹窗，避免遮挡后续独立任务。
             if spec.close_target is not None:
                 context.actions.tap_target(spec.close_target, timeout=1.0)
-            return StepOutcome.failure("已点击时段奖励，但没有识别到到账提示")
+            return StepOutcome(WorkflowStatus.RETRYABLE_FAILURE, "已点击时段奖励，但没有识别到到账提示",
+                               {"reward_state": "unconfirmed"})
         if spec.success_target is not None:
             context.record_reward(
                 "duration_reward",
@@ -52,13 +53,12 @@ class DurationRewardTask:
         ad_outcome: StepOutcome | None = None
         if (spec.ad_target is not None and self.app_spec.ad is not None
                 and bool(context.option("duration_extra_ad_enabled", False))):
-            if context.actions.exists(spec.ad_target, timeout=1.0):
-                ad_outcome = run_optional_ad(
-                    context, self.app_spec.ad, "时段奖励附加广告",
-                    lambda: context.actions.tap_target(spec.ad_target, timeout=1.0),
-                )
+            entry = context.actions.resolve(spec.ad_target, timeout=1.0)
+            if entry.found and entry.target is not None:
+                ad_outcome = run_optional_ad(context, self.app_spec.ad, "时段奖励附加广告", entry.target)
         if spec.close_target is not None:
             context.actions.tap_target(spec.close_target, timeout=1.0)
+        outputs = {}
         if ad_outcome is not None and ad_outcome.status not in {WorkflowStatus.SUCCESS, WorkflowStatus.SKIPPED}:
             context.emit(
                 "reward.duration.extra_ad.unavailable",
@@ -69,12 +69,11 @@ class DurationRewardTask:
                 step_id="领取时段奖励",
                 status="skipped",
             )
-            return StepOutcome.success(
-                "时段奖励已领取，附加广告未完整结束",
-                ad_status=ad_outcome.status.value,
-                ad_message=ad_outcome.message,
-            )
-        return StepOutcome.success("时段奖励领取完成")
+            outputs = {"ad_status": ad_outcome.status.value, "ad_message": ad_outcome.message}
+        if spec.success_target is None:
+            return StepOutcome.submitted("已提交时段奖励领取，到账未核实", **outputs)
+        message = "时段奖励已领取，附加广告未完整结束" if outputs else "时段奖励领取完成"
+        return StepOutcome.confirmed(message, evidence_target_id=spec.success_target.target_id, **outputs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,11 +133,7 @@ class AdRewardTask:
                 self._emit_finished(context, index, total, "没有找到入口", "skipped")
                 # 同一轮入口缺失不重新导航、滑动和搜索多次。
                 break
-            outcome = run_optional_ad(
-                context, self.app_spec.ad, "广告奖励",
-                lambda: context.actions.tap_resolved(entry),
-                evidence=entry.evidence, started_at=started_at,
-            )
+            outcome = run_optional_ad(context, self.app_spec.ad, "广告奖励", entry, started_at=started_at)
             if outcome.status is WorkflowStatus.SUCCESS:
                 completed += 1
             elif outcome.status is WorkflowStatus.PARTIAL:
@@ -187,12 +182,12 @@ class AdRewardTask:
             "unavailable": unavailable,
         }
         if completed > 0 and not uncertain and not failed:
-            return StepOutcome.success("可用广告奖励领取完成", **outputs)
+            return StepOutcome.success("可用广告奖励领取完成", reward_state="confirmed", **outputs)
         if completed > 0 or uncertain > 0:
             return StepOutcome(
                 WorkflowStatus.PARTIAL,
                 "广告任务结果未能完全确认",
-                outputs,
+                {**outputs, "reward_state": "unconfirmed"},
             )
         if failed > 0:
             return StepOutcome(WorkflowStatus.RETRYABLE_FAILURE, "广告任务未能完成", outputs)

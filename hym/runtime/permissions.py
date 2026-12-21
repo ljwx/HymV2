@@ -51,6 +51,8 @@ PERMISSION_TARGETS = (_INSTALLED_APPS_PERMISSION, _OPTIONAL_PERMISSION_DENY)
 def dismiss_optional_permission(
     context: AppContext,
     observation: Observation,
+    *,
+    app_package: str,
 ) -> str | None:
     """只拒绝系统权限弹窗或明确的已安装应用列表请求。"""
 
@@ -62,9 +64,12 @@ def dismiss_optional_permission(
             include_screenshot=False,
             ui_tree_source=UiTreeSource.SYSTEM,
         )
-        if native is not None:
-            current = native
-    elif not context.actions.resolve_in(_INSTALLED_APPS_PERMISSION, current).found:
+        # 读取系统树时弹窗可能已消失，不可借用下一个页面的“拒绝”按钮。
+        if native is None or native.activity != observation.activity:
+            return None
+        current = native
+    elif (observation.activity.package_name != app_package
+          or not context.actions.resolve_in(_INSTALLED_APPS_PERMISSION, current).found):
         return None
     denial = context.actions.resolve_in(_OPTIONAL_PERMISSION_DENY, current)
     if denial.found and denial.target is not None and context.actions.tap_resolved(denial.target):

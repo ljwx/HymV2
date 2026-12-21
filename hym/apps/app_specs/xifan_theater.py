@@ -52,7 +52,7 @@ from hym.core.models import (
     WorkflowStatus,
 )
 from hym.core.pages import ObservationProfile, PageSpec
-from hym.runtime.context import AppContext, DailyActionStatus
+from hym.runtime.context import AppContext
 from hym.runtime.navigation import NavigationController
 from hym.runtime.rewards import BalanceTask, CheckInTask
 from hym.runtime.rewards.direct import tap_and_return
@@ -294,8 +294,7 @@ class XifanDirectRewardTask:
     navigation: NavigationController
 
     def run(self, context: AppContext) -> StepOutcome:
-        # 本步骤紧跟宝箱，当前已经位于福利中心。不要再次导航：奖励弹层消失时
-        # 页面树会短暂重建，通用导航可能把它误判成异常 Activity。
+        page = self.navigation.spec.navigation.task_page
         reward = target(
             "喜番已达标直接奖励",
             regex_locator("直接领金币文本", r"直接领\d+", region=Rect(0.05, 0.20, 0.75, 0.95)),
@@ -309,6 +308,14 @@ class XifanDirectRewardTask:
             default_stddev=0.3,
         )
         for attempt in range(claim_limit):
+            # 单独运行或返回后可能已离开福利中心，弹层消失时也要给页面树一次恢复机会。
+            if not context.actions.match_page(page).matched:
+                context.wait_for_page()
+                if not self.navigation.go_task_page(context):
+                    if claimed:
+                        return StepOutcome(WorkflowStatus.PARTIAL, "已提交部分奖励，未能返回喜番福利中心",
+                                           {"claimed_count": claimed, "reward_state": "unconfirmed"})
+                    return StepOutcome.failure("领取直接奖励时无法进入喜番福利中心")
             if tap_and_return(context, reward, timeout=1.0):
                 claimed += 1
                 continue
@@ -317,7 +324,7 @@ class XifanDirectRewardTask:
                 context.timing.operation_delay()
         if claimed == 0:
             return StepOutcome.skipped("当前没有已达标的直接金币奖励")
-        return StepOutcome.success("喜番直接金币已提交，到账未核实", claimed_count=claimed, reward_state="unconfirmed")
+        return StepOutcome.submitted("喜番直接金币已提交，到账未核实", claimed_count=claimed)
 
 
 @dataclass(frozen=True, slots=True)

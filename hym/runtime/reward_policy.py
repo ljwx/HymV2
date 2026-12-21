@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import math
 import re
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING
 
 from hym.core.models import WorkflowStatus
 from hym.runtime.context import DailyActionStatus
@@ -14,6 +14,7 @@ from hym.runtime.workflow import StepOutcome
 
 if TYPE_CHECKING:
     from hym.apps.specs import AdSpec
+    from hym.core.targets import ResolvedTarget
     from hym.runtime.context import AppContext
 
 
@@ -131,7 +132,7 @@ def optional_ad_reason(context: AppContext, spec: AdSpec, source: str,
 
 
 def run_optional_ad(context: AppContext, spec: AdSpec, source: str,
-                    activate: Callable[[], bool], *, evidence: str | None = None,
+                    entry: ResolvedTarget, *, attempt_key: str | None = None,
                     started_at: datetime | None = None) -> StepOutcome:
     """点击前决策并留检查点；崩溃仍保留预算和待确认状态，避免再次花时间。"""
     from hym.runtime.ads import AdStateMachine
@@ -141,6 +142,7 @@ def run_optional_ad(context: AppContext, spec: AdSpec, source: str,
     search_seconds = max(0.0, (context.timing.clock.now() - started).total_seconds())
     if search_seconds:
         context.mark_daily("optional_ad_effort_seconds", spent_before_search + search_seconds)
+    evidence = entry.evidence
     reason = optional_ad_reason(context, spec, source, evidence)
     if reason is not None:
         context.emit("reward.effort.ad.skipped", "额外广告止损", reason,
@@ -151,11 +153,15 @@ def run_optional_ad(context: AppContext, spec: AdSpec, source: str,
                  workflow_id="daily", step_id=source, status="running",
                  data={"estimated_seconds": _ad_estimate(context, spec),
                        "reward_evidence": (evidence or "")[:200]})
-    spent = _spent(context)
-    context.mark_daily("optional_ad_effort_seconds", spent + _ad_estimate(context, spec))
-    context.mark_daily_action(f"optional_ad:{source}", DailyActionStatus.PENDING_CONFIRMATION,
-                              workflow_id="daily", step_id=source)
-    entered = activate()
+
+    def reserve() -> None:
+        context.mark_daily("optional_ad_effort_seconds", _spent(context) + _ad_estimate(context, spec))
+        if attempt_key is not None:
+            context.mark_daily(attempt_key, True)
+        context.mark_daily_action(f"optional_ad:{source}", DailyActionStatus.PENDING_CONFIRMATION,
+                                  workflow_id="daily", step_id=source, target_id=entry.target_id)
+
+    entered = context.actions.tap_resolved(entry, before_input=reserve)
     if not entered:
         outcome = StepOutcome.failure("广告入口点击结果未确认")
     else:

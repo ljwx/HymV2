@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from hym.apps.flow_preview import preview_app_flow
+from hym.adapters.local import AtomicJsonStateStore
 from hym.apps.registry import create_default_registry
 from hym.cli import main
 from hym.core.app_flow import FlowStepSettings, load_app_flows
@@ -17,6 +18,7 @@ from hym.core.models import ActionResult, AppIdentity, DeviceDescriptor
 from hym.runtime.behavior import BehaviorTiming
 from hym.runtime.context import AppContext
 from hym.runtime.flow_plan import apply_app_flow
+from hym.runtime.lease import DeviceLease
 from hym.runtime.runner import DeviceWorker
 from hym.runtime.workflow import StepDefinition, StepOutcome, WorkflowDefinition, WorkflowExecutor
 from hym.testing import DeterministicRandom, FakeClock, InMemoryStateStore
@@ -40,6 +42,25 @@ def _write_config(root, flows):
     config = root / "automation.json"
     config.write_text(json.dumps(raw), encoding="utf-8")
     return config
+
+
+def test_clear_risk_uses_worker_lease_and_preserves_other_actions(tmp_path, capsys):
+    path = _write_config(tmp_path, {"apps": {}})
+    data = json.loads(path.read_text())
+    data["paths"]["state"] = str(tmp_path / "state")
+    path.write_text(json.dumps(data))
+    root = load_runtime_settings(path).state_dir
+    state = AtomicJsonStateStore(root / "fast.json")
+    state.set("fast:kuaishou", "runtime:risk_block", {"kind": "activity_busy"})
+    args = ["--config", str(path), "--device", "fast", "--app", "kuaishou", "--clear-risk-block"]
+    with DeviceLease(root / ".locks" / "fast.lock"):
+        assert main(args) == 3
+        assert "已有任务" in capsys.readouterr().out
+        assert state.get("fast:kuaishou", "runtime:risk_block")["kind"] == "activity_busy"
+        state.set("fast:other", "daily:2026-12-21:action:check_in", {"status": "pending_confirmation"})
+    assert main(args) == 0
+    assert state.get("fast:kuaishou", "runtime:risk_block") is None
+    assert state.get("fast:other", "daily:2026-12-21:action:check_in") == {"status": "pending_confirmation"}
 
 
 def test_exact_order_and_disabled_steps_preserve_handlers_and_scopes(registry):
@@ -290,6 +311,7 @@ def test_empty_flow_skips_worker_job_and_does_not_consume_daily_run_limit():
     worker.device_settings = SimpleNamespace(apps=(AppRunSettings("kuaishou", flow_steps=()),))
     worker.session = SimpleNamespace(descriptor=DeviceDescriptor("device"), unlock=lambda: ActionResult.success("unlock"))
     worker.state, worker.registry, worker._create_context = Mock(), Mock(), Mock()
+    worker._pending_risk_blocks = {}
     worker._emit_worker_event = Mock()
     worker._finish_cycle = Mock(return_value=0)
 

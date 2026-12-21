@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 
 from hym.apps.specs import AppSpec, CheckInSpec, CheckInStageSpec
@@ -40,24 +40,17 @@ class CheckInTask:
 
     def run(self, context: AppContext) -> StepOutcome:
         spec = self.app_spec.check_in
-        cached = context.daily_value("check_in") is not None
-        checkpoint = context.daily_action_status("check_in")
-        revalidate = spec is not None and spec.revalidate_cached
-        if cached and not revalidate:
+        record = context.action_records.read("check_in")
+        checkpoint = DailyActionStatus(record["status"])
+        # 仅复核未实际提交的缓存。当天已提交并取得回执后，冷启动旧页面不能撤销它。
+        if (checkpoint is DailyActionStatus.CONFIRMED
+                and (spec is None or not spec.revalidate_cached or record["submission_attempts"])):
             return StepOutcome(WorkflowStatus.ALREADY_DONE, "今天已经完成签到", {"reward_state": "confirmed"})
-        if checkpoint is DailyActionStatus.CONFIRMED and not revalidate:
-            context.mark_daily("check_in", True)
-            return StepOutcome(
-                WorkflowStatus.ALREADY_DONE,
-                "签到检查点显示今天已经完成",
-                {"reward_state": "confirmed"},
-            )
         if spec is None:
             return StepOutcome(WorkflowStatus.SKIPPED, "当前应用没有签到流程",
                                {"reward_state": "not_applicable"})
+        details = record["details"]
         if checkpoint in {DailyActionStatus.PENDING_CONFIRMATION, DailyActionStatus.UNCERTAIN}:
-            recorded = context.daily_value("action:check_in")
-            details = recorded.get("details", {}) if isinstance(recorded, dict) else {}
             if any(
                 not stage.commit_action and stage.stage_id == details.get("stage_id")
                 and details.get("target_id") in {target.target_id for target in stage.action_targets}
@@ -70,8 +63,7 @@ class CheckInTask:
                 checkpoint = DailyActionStatus.NOT_STARTED
 
         # 先迁移仅打开面板的旧记录；它并未提交，不应被提交确认冷却挡住。
-        recorded = context.daily_value("action:check_in")
-        retry_after = recorded.get("details", {}).get("confirmation_retry_after", 0) if isinstance(recorded, dict) else 0
+        retry_after = details.get("confirmation_retry_after", 0)
         if (checkpoint is DailyActionStatus.UNCERTAIN and isinstance(retry_after, (int, float))
                 and context.timing.clock.now().timestamp() < retry_after):
             return StepOutcome(
@@ -84,7 +76,7 @@ class CheckInTask:
                 "签到时无法进入任务页", navigation, reward_state="unconfirmed",
             )
 
-        if revalidate and (cached or checkpoint is DailyActionStatus.CONFIRMED):
+        if checkpoint is DailyActionStatus.CONFIRMED:
             contrary = context.actions.wait_until(
                 spec.not_done_targets,
                 lambda observation: _resolve_first_in(context, spec.not_done_targets, observation)
@@ -94,39 +86,22 @@ class CheckInTask:
             )
             if contrary is not None:
                 # 只在真实页面明确显示未签到时纠正旧缓存，不重放待确认的动作。
-                record = context.action_records.read("check_in")
-                details = {"reason": "页面未签到证据与旧完成状态冲突",
-                           "previous_status": checkpoint.value,
-                           "evidence_target_id": contrary[0].target_id}
-                if record["submission_attempts"]:
-                    if record["correction_attempts"]:
-                        context.mark_daily_action(
-                            "check_in", DailyActionStatus.UNCERTAIN,
-                            workflow_id="daily", step_id="每日签到", **details,
-                        )
-                        return StepOutcome.unconfirmed("完成记录与当前页面冲突，补交额度已用，停止重复提交")
-                    context.action_records.correct("check_in", **details)
-                else:
-                    context.mark_daily_action(
-                        "check_in", DailyActionStatus.NOT_STARTED,
-                        workflow_id="daily", step_id="每日签到", **details,
-                    )
+                context.mark_daily_action(
+                    "check_in", DailyActionStatus.NOT_STARTED,
+                    workflow_id="daily", step_id="每日签到", reason="页面未签到证据与旧完成状态冲突",
+                    previous_status=checkpoint.value, evidence_target_id=contrary[0].target_id,
+                )
                 checkpoint = DailyActionStatus.NOT_STARTED
                 context.emit(
                     "reward.check_in.cache_invalidated", "纠正签到完成状态",
                     "页面明确显示尚未签到，撤销旧完成缓存",
                     workflow_id="daily", step_id="每日签到", status="corrected",
                 )
-            elif checkpoint is DailyActionStatus.CONFIRMED:
-                recorded = context.daily_value("action:check_in")
-                details = recorded.get("details", {}) if isinstance(recorded, dict) else {}
-                if details.get("evidence") and details.get("evidence_target_id") in {
-                    target.target_id for target in spec.success_targets
-                }:
-                    if not cached:
-                        context.mark_daily("check_in", True)
-                    return StepOutcome(WorkflowStatus.ALREADY_DONE, "已有明确签到完成凭据，当前未见未签到反证",
-                                       {"reward_state": "confirmed"})
+            elif details.get("evidence") and details.get("evidence_target_id") in {
+                target.target_id for target in spec.success_targets
+            }:
+                return StepOutcome(WorkflowStatus.ALREADY_DONE, "已有明确签到完成凭据，当前未见未签到反证",
+                                   {"reward_state": "confirmed"})
 
         if self.app_spec.ad is not None:
             for _ in range(spec.pre_ad_attempts):
@@ -231,11 +206,13 @@ class CheckInTask:
         def match_state(observation):
             nonlocal last_observation
             last_observation = observation
-            return self._match_state(context, spec, pending_stages, observation, committed=execution.committed)
+            return self._match_state(context, match_spec, pending_stages, observation, committed=execution.committed)
 
         for _ in range(spec.max_transitions + 1):
             # 已提交后允许再次打开结果面板，实际提交阶段始终禁止重放。
             pending_stages = execution.pending_stages()
+            # 已有两次反证后仍先接收迟到回执，仅停止重复申请补交。
+            match_spec = replace(spec, retry_pending_once_if_not_done=False) if execution.correction else spec
             targets = popup_targets + spec.rejection_targets + tuple(spec.not_done_targets) + tuple(spec.success_targets) + tuple(spec.passive_success_targets) + tuple(
                 target
                 for stage in pending_stages
@@ -252,9 +229,11 @@ class CheckInTask:
             # 动态面板可能在 OCR 期间重排。写账本之前只复核原阶段，
             # 接受新位置、已完成或遮挡，绝不沿用失效坐标。
             if state[0] == "action" and state[1].recheck_before_submit:
+                original = last_observation
                 pending_stages = (state[1],)
                 state = context.actions.wait_until(targets, match_state, timeout=0)
-                if state is None:
+                if (state is None or last_observation.activity != original.activity
+                        or last_observation.observation_id == original.observation_id):
                     break
             kind, stage, target, resolved = state
             if kind == "rejected":
@@ -270,12 +249,12 @@ class CheckInTask:
                     continue
                 if decision is CorrectionDecision.STOP:
                     execution.defer_confirmation(
-                        reason="补交额度已用，宽限期后仍连续显示今日未签到",
+                        reason="无可用补交额度，宽限期后仍连续显示今日未签到",
                         evidence_target_id=target.target_id,
                         evidence=resolved.target.evidence if resolved.target else None,
                     )
                     return StepOutcome(
-                        WorkflowStatus.RETRYABLE_FAILURE, "签到补交后仍未完成，停止本次无效等待",
+                        WorkflowStatus.RETRYABLE_FAILURE, "签到仍未完成，保留原提交并停止本次等待",
                         outputs={"reward_state": "unconfirmed"},
                         artifacts=self._capture_unrecognized(
                             context, last_observation, committed=execution.committed,
@@ -283,9 +262,9 @@ class CheckInTask:
                         ),
                     )
                 context.emit(
-                    "reward.check_in.pending_corrected", "纠正签到待确认状态",
-                    "连续确认今日仍可签到，允许本日唯一一次补交",
-                    workflow_id="daily", step_id="每日签到", status="corrected",
+                    "reward.check_in.pending_corrected", "复核签到待确认状态",
+                    "连续确认今日仍可签到，重新定位提交按钮",
+                    workflow_id="daily", step_id="每日签到", status="pending_confirmation",
                 )
                 continue
             execution.not_done_observations.clear()
@@ -350,14 +329,18 @@ class CheckInTask:
                     "evidence": resolved.target.evidence,
                 },
             )
-            if stage.commit_action and not execution.prepare_submission(stage, target):
-                return StepOutcome.unconfirmed("每日动作账本不允许再次提交签到")
-            moved = (context.actions.swipe(stage.swipe) if stage.swipe is not None
-                     else context.actions.tap_resolved(resolved.target))
+            if stage.commit_action:
+                moved = execution.submit(stage, resolved.target)
+                if moved is None:
+                    return StepOutcome.unconfirmed("每日动作账本不允许再次提交签到")
+            elif stage.swipe is not None:
+                moved = context.actions.swipe(stage.swipe)
+            else:
+                moved = context.actions.tap_resolved(resolved.target)
             if not moved:
                 if stage.swipe is not None:
                     return StepOutcome.failure(f"签到阶段滑动失败: {stage.stage_id}")
-                if execution.committed:
+                if stage.commit_action:
                     context.mark_daily_action(
                         "check_in",
                         DailyActionStatus.UNCERTAIN,
@@ -498,9 +481,7 @@ class CheckInTask:
             return None
         not_done = _resolve_first_in(context, spec.not_done_targets, observation)
         if (committed and spec.retry_pending_once_if_not_done and not_done is not None
-                and (context.daily_value("check_in_pending_retried") is None
-                     or confirmation_grace_elapsed(context))
-                and observation.activity.package_name == self.app_spec.identity.package_name):
+                and confirmation_grace_elapsed(context)):
             return "not_done", None, not_done[0], not_done[1]
         success_targets = tuple(
             target
@@ -562,17 +543,15 @@ class CheckInTask:
         )
         if (spec.post_ad_target is not None and self.app_spec.ad is not None
                 and bool(context.option("check_in_extra_ad_enabled", False))):
-            if context.actions.exists(spec.post_ad_target, timeout=1.0):
-                run_optional_ad(
-                    context, self.app_spec.ad, "签到附加广告",
-                    lambda: context.actions.tap_target(spec.post_ad_target, timeout=1.0),
-                )
+            entry = context.actions.resolve(spec.post_ad_target, timeout=1.0)
+            if entry.found and entry.target is not None:
+                run_optional_ad(context, self.app_spec.ad, "签到附加广告", entry.target)
         if spec.close_with_back:
             context.actions.press(SystemKey.BACK)
         elif spec.close_target is not None:
             context.actions.tap_target(spec.close_target, timeout=1.0)
         if committed:
-            return StepOutcome.success("签到完成", evidence_kind=evidence_kind, reward_state="confirmed")
+            return StepOutcome.confirmed("签到完成", evidence_kind=evidence_kind, evidence_target_id=evidence_target_id)
         return StepOutcome(
             WorkflowStatus.ALREADY_DONE,
             "页面显示今天已经签到",

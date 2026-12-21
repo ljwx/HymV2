@@ -20,7 +20,7 @@ from hym.runtime.navigation_budget import navigation_operation
 
 from dataclasses import dataclass, replace
 
-from hym.apps.app_specs.common import TaskPagePopupNavigator, text_target
+from hym.apps.app_specs.common import TaskPagePopupNavigator, ad_reward_receipt, text_target
 from hym.apps.app_specs.baidu_common import BaiduContentRewardTask, balance_header, chest_choice_popup, restore_rewards_header, scrolled_rewards_header
 from hym.apps.daily import StepInsertion
 from hym.apps.plugin import (
@@ -55,10 +55,9 @@ from hym.apps.targets import (
     text_locator,
 )
 from hym.core.control import TaskScope
-from hym.core.models import AppIdentity, Point, Rect, SwipeGesture, SystemKey, UiTreeSource, WorkflowStatus
+from hym.core.models import AppIdentity, Point, Rect, SystemKey, UiTreeSource, WorkflowStatus
 from hym.core.pages import ObservationProfile, PageSpec
 from hym.core.targets import LocatorKind
-from hym.runtime.ads import AdStateMachine
 from hym.runtime.reward_policy import run_optional_ad
 from hym.runtime.context import AppContext, DailyActionStatus
 from hym.runtime.navigation import NavigationController
@@ -231,6 +230,9 @@ def baidu_lite_spec() -> AppSpec:
         ),
         completion_markers=(
             text_target("百度极速版广告到账", "领取成功", contains=True),
+            ad_reward_receipt("百度极速版广告奖励回执"),
+        ),
+        exit_ready_markers=(
             text_target("百度极速版广告奖励获得", "已获得", contains=True),
             text_target("百度极速版广告金币已领取", "已领取", contains=True),
             text_target("百度极速版广告体验提示", "打开应用并体验", contains=True),
@@ -756,26 +758,24 @@ class BaiduChestRewardTask:
             text_locator("选择999金币文本", "选999金币"),
             text_locator("看视频开宝箱文本", "看视频开宝箱", priority=21),
             ocr_locator("选择999金币OCR", "选999金币", confidence=0.45),
-            coordinate_locator("看视频宝箱坐标", Point(0.73, 0.57)),
+            ocr_locator("看视频开宝箱OCR", "看视频开宝箱", mode="exact", confidence=0.45),
         )
         if self.spec.ad is None:
             return StepOutcome.failure("百度宝箱缺少广告处理规格")
-        outcome = run_optional_ad(
-            context, self.spec.ad, "百度任务页宝箱",
-            lambda: context.actions.tap_target(video_choice, timeout=2.0),
-        )
+        entry = context.actions.resolve(video_choice, timeout=2.0)
+        if not entry.found or entry.target is None:
+            return StepOutcome.skipped("未找到百度宝箱看视频按钮")
+        outcome = run_optional_ad(context, self.spec.ad, "百度任务页宝箱", entry.target)
         if outcome.status is WorkflowStatus.SKIPPED:
             context.actions.press(SystemKey.BACK)
             return outcome
 
         # 当前版本会在首段广告退出后提供一次明确的翻倍特权广告。
         # 只有识别到按钮才继续，避免用坐标误触任务页上的其他奖励。
-        boost_target = self._boost_reward_target()
-        if outcome.status is WorkflowStatus.SUCCESS and context.actions.exists(boost_target, timeout=1.5):
-            boost_outcome = run_optional_ad(
-                context, self.spec.ad, "百度宝箱翻倍特权",
-                lambda: context.actions.tap_target(boost_target, timeout=1.0),
-            )
+        boost = (context.actions.resolve(self._boost_reward_target(), timeout=1.5)
+                 if outcome.status is WorkflowStatus.SUCCESS else None)
+        if boost is not None and boost.found and boost.target is not None:
+            boost_outcome = run_optional_ad(context, self.spec.ad, "百度宝箱翻倍特权", boost.target)
             if boost_outcome.status is WorkflowStatus.SUCCESS:
                 context.record_reward(
                     "baidu_chest_boost",
@@ -810,6 +810,8 @@ class BaiduChestRewardTask:
                 "百度宝箱广告已观看，但到账状态未完全确认",
                 {"ad_message": outcome.message},
             )
+        if not outcome.outputs.get("entry_confirmed"):
+            return outcome
         return StepOutcome(
             WorkflowStatus.PARTIAL,
             "百度宝箱广告已进入播放，但退出或到账状态未完全确认",

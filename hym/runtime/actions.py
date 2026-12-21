@@ -308,10 +308,15 @@ class ActionController:
                 return target.target_id
         return None
 
-    def tap_resolved(self, target: ResolvedTarget) -> bool:
+    def tap_resolved(
+        self, target: ResolvedTarget, *, before_input: Callable[[], None] | None = None,
+    ) -> bool:
+        """额度检查通过后才写提交检查点，写入失败时不发送输入。"""
         self.context.enforce_action_limit("tap")
         point = self._touch_point(target)
         duration = self.context.timing.touch_duration()
+        if before_input is not None:
+            before_input()
         action = self.context.session.tap(point, duration)
         details = {
             "operation": "tap", "target_id": target.target_id,

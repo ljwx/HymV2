@@ -22,7 +22,7 @@ from collections.abc import Callable
 
 from dataclasses import dataclass, replace
 
-from hym.apps.app_specs.common import TaskPagePopupNavigator, text_target
+from hym.apps.app_specs.common import TaskPagePopupNavigator, ad_reward_receipt, text_target
 from hym.apps.plugin import ComposedAppPlugin, create_daily_plugin, create_daily_task_set
 from hym.apps.specs import (
     AdExitStrategy,
@@ -52,7 +52,6 @@ from hym.core.control import TaskScope
 from hym.core.models import AppIdentity, Point, Rect, SwipeGesture, SystemKey, UiTreeSource, WorkflowStatus
 from hym.core.pages import ObservationProfile, PageSpec
 from hym.core.targets import TargetSpec
-from hym.runtime.ads import AdStateMachine
 from hym.runtime.reward_policy import content_budget, run_optional_ad
 from hym.runtime.context import AppContext, DailyActionStatus
 from hym.runtime.navigation import NavigationController
@@ -339,6 +338,9 @@ def fanqie_novel_spec() -> AppSpec:
                     confidence=0.4,
                 ),
             ),
+            ad_reward_receipt("番茄小说广告奖励回执"),
+        ),
+        exit_ready_markers=(
             text_target("番茄小说广告奖励获得", "已获得", contains=True),
         ),
         continue_targets=(),
@@ -863,6 +865,10 @@ class FanqieNovelChestRewardTask:
         high_reward = target(
             "番茄小说宝箱视频高奖励",
             regex_locator(
+                "选择视频金币文本", r"选\s*\d+\s*金币",
+                region=Rect(0.50, 0.42, 0.95, 0.68),
+            ),
+            regex_locator(
                 "直接看视频领金币文本",
                 r"看视频领\s*\d+\s*金币",
                 region=Rect(0.18, 0.62, 0.82, 0.86),
@@ -884,39 +890,8 @@ class FanqieNovelChestRewardTask:
                 priority=81,
             ),
         )
-        def activate():
-            if context.actions.tap_target(high_reward, timeout=2.0):
-                return True
-            selection_popup = target(
-                "番茄小说宝箱奖励选择弹窗",
-                text_locator("选择宝箱奖励文本", "请选择宝箱奖励", contains=True),
-                ocr_locator(
-                    "选择宝箱奖励OCR",
-                    "请选择宝箱奖励",
-                    region=Rect(0.15, 0.20, 0.85, 0.40),
-                    confidence=0.35,
-                ),
-            )
-            if context.actions.resolve_many(
-                (selection_popup,),
-                include_screenshot=True,
-            ) is not None:
-                # 该弹窗由画布渲染，按钮 OCR 偶发漏字；确认弹窗后再点右侧高档。
-                return context.actions.tap_target(
-                    target(
-                        "番茄小说宝箱视频高奖励坐标",
-                        coordinate_locator("宝箱右侧高奖励坐标", Point(0.71, 0.60)),
-                    ),
-                    timeout=1.0,
-                )
-            return False
-
-        assert self.spec.ad is not None
-        result = run_optional_ad(context, self.spec.ad, "番茄任务页宝箱", activate)
-        if result.status is WorkflowStatus.SKIPPED:
-            context.actions.press(SystemKey.BACK)
-            return result
-        if result.outputs.get("entry_confirmed") is False:
+        entry = context.actions.resolve(high_reward, timeout=2.0)
+        if not entry.found or entry.target is None:
             jump_game = target(
                 "番茄小说宝箱跳一跳推广",
                 ocr_locator(
@@ -942,6 +917,13 @@ class FanqieNovelChestRewardTask:
             context.actions.press(SystemKey.BACK)
             context.timing.operation_delay()
             return StepOutcome.skipped("宝箱弹窗没有视频高奖励选项，已关闭并跳过")
+        assert self.spec.ad is not None
+        result = run_optional_ad(context, self.spec.ad, "番茄任务页宝箱", entry.target)
+        if result.status is WorkflowStatus.SKIPPED:
+            context.actions.press(SystemKey.BACK)
+            return result
+        if result.outputs.get("entry_confirmed") is False:
+            return result
         received = target(
             "番茄小说宝箱奖励到账弹窗",
             text_locator("宝箱奖励到账文本", "恭喜获得开宝箱奖励", contains=True),
@@ -1219,12 +1201,8 @@ class FanqieNovelTaskPageNavigator:
             context.actions.tap_target(self.bonus_close, timeout=1.0)
             return StepOutcome.skipped("今天已经尝试过任务页加倍奖励")
 
-        def activate():
-            context.mark_daily(attempt_key, True)
-            return context.actions.tap_resolved(resolved[1].target)
-
-        result = run_optional_ad(context, self.ad, "任务页加倍视频奖励", activate,
-                                 evidence=resolved[1].target.evidence)
+        result = run_optional_ad(context, self.ad, "任务页加倍视频奖励", resolved[1].target,
+                                 attempt_key=attempt_key)
         if result.status is WorkflowStatus.SUCCESS:
             context.record_reward(
                 "fanqie_task_bonus_video",

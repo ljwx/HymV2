@@ -22,6 +22,7 @@ from hym.runtime.navigation_budget import navigation_operation
 from dataclasses import dataclass, replace
 import re
 
+from hym.apps.app_specs.common import ad_reward_receipt
 from hym.apps.plugin import (
     ComposedAppPlugin,
     create_daily_plugin,
@@ -563,10 +564,13 @@ def hema_theater_spec() -> AppSpec:
             completed_ad.marker,
             target(
                 "河马剧场广告奖励到账",
-                text_locator("广告奖励已领取文本", "已领取", contains=True),
                 text_locator("广告领取成功文本", "领取成功", contains=True, priority=21),
                 ocr_locator("广告奖励到账OCR", "奖励已到账", confidence=0.4),
             ),
+            ad_reward_receipt("河马剧场广告金币回执"),
+        ),
+        exit_ready_markers=(
+            target("河马剧场广告领取提示", text_locator("广告奖励已领取文本", "已领取", contains=True)),
         ),
         continue_targets=(),
         next_sequences=(),

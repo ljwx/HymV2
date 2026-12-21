@@ -281,6 +281,45 @@ class NavigationEfficiencyTest(unittest.TestCase):
                 self.assertEqual(expected, actions.tapped)
                 self.assertEqual(len(expected), count)
 
+    def test_launch_rejects_foreign_initial_frame_even_with_app_and_permission_labels(self):
+        for package in ("other.app", "", "com.android.launcher3"):
+            with self.subTest(package=package):
+                actions = StubActions(
+                    [{"快手启动关闭", "读取已安装应用提示", "拒绝非必要权限"}, set()],
+                    packages=[package],
+                )
+                self.assertEqual(0, self.navigation.dismiss_launch(_context(actions)))
+                self.assertEqual([], actions.tapped)
+
+    def test_launch_system_permission_cannot_use_a_different_activity_or_app(self):
+        system = "com.android.permissioncontroller"
+        for package in (system, "other.app"):
+            with self.subTest(package=package):
+                actions = StubActions(
+                    [set(), {"拒绝非必要权限"}, set()],
+                    packages=[system, package], activities=["GrantPermissionsActivity", "OtherActivity"],
+                )
+                self.assertEqual(0, self.navigation.dismiss_launch(_context(actions)))
+                self.assertEqual([], actions.tapped)
+
+    def test_launch_launcher_accepts_only_shortcut_cancel(self):
+        actions = StubActions(
+            [{"添加主屏幕提示", "取消添加主屏幕", "快手启动关闭"}, set()],
+            packages=["com.android.launcher3", self.spec.identity.package_name],
+        )
+        self.assertEqual(1, self.navigation.dismiss_launch(_context(actions)))
+        self.assertEqual(["取消添加主屏幕"], actions.tapped)
+
+    def test_launch_visual_evidence_stops_at_activity_change(self):
+        spec = douyin_spec()
+        actions = StubActions(
+            [set(), {"抖音无声进入提示", "抖音拒绝无声进入设置"}, set(), set()],
+            packages=[spec.identity.package_name] * 4,
+            activities=["SplashActivity", "OtherActivity"],
+        )
+        self.assertEqual(0, NavigationController(spec).dismiss_launch(_context(actions)))
+        self.assertEqual([], actions.tapped)
+
     def test_launch_denies_installed_apps_permission_from_same_observation(self):
         actions = StubActions(
             [
@@ -997,10 +1036,10 @@ class NavigationEfficiencyTest(unittest.TestCase):
             if stage.stage_id == "领取今日签到金币"
         )
         target_spec = stage.action_targets[0]
-        ocr = next(locator for locator in target_spec.locators if locator.kind is LocatorKind.OCR_TEXT)
-
-        self.assertEqual("领取", ocr.query)
-        self.assertEqual(0.45, ocr.min_confidence)
+        thresholds = {locator.strategy_id: locator.min_confidence for locator in target_spec.locators
+                      if locator.kind is LocatorKind.OCR_TEXT and locator.query == "领取"}
+        self.assertEqual(0.45, thresholds["钱包今日领取OCR"])
+        self.assertEqual(0.65, thresholds["钱包今日领取局部OCR"])
 
     def test_douyin_duration_reward_accepts_observed_popup_title(self):
         target_spec = douyin_spec().duration_reward.success_target

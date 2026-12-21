@@ -54,6 +54,7 @@ class AppContext:
         self.timing.navigation_budget = self.navigation_budget
         self.random = random_source
         self.state = state
+        self.pending_risk_blocks: dict[str, dict] = {}
         self.action_records = DailyActionRecords(self)
         self.events = events
         self.diagnostics = diagnostics
@@ -187,6 +188,10 @@ class AppContext:
             return float(global_limit)
         return min(configured, float(global_limit))
 
+    @property
+    def risk_write_failed(self) -> bool:
+        return self.namespace in self.pending_risk_blocks
+
     def block_for_risk(self, signal: AppRiskSignal) -> None:
         temporary = signal.kind is AppRiskKind.SERVICE_BUSY
         value = {
@@ -197,16 +202,22 @@ class AppContext:
         }
         if temporary:
             value["expires_at"] = self.timing.clock.now().timestamp() + 1800
-        self.state.set(self.namespace, "runtime:risk_block", value)
-        self.emit(
-            "app.risk.detected",
-            "服务繁忙冷却" if temporary else "账号风险拦截",
-            ("应用服务繁忙，停止当前任务并冷却 30 分钟" if temporary
-             else f"检测到 {signal.kind.value}，已停止并冻结该 App 后续任务"),
-            level=EventLevel.ERROR,
-            status="fatal",
-            data=value,
-        )
+        message = ("应用服务繁忙，停止当前任务并冷却 30 分钟" if temporary
+                   else f"检测到 {signal.kind.value}，已停止并冻结该 App 后续任务")
+        # 阻断本轮只取决于风险信号，写入失败不能让执行器把它降级成普通重试。
+        try:
+            self.state.set(self.namespace, "runtime:risk_block", value)
+        except (OSError, RuntimeError) as error:
+            self.pending_risk_blocks[self.namespace] = value
+            value = {**value, "persistence_error": type(error).__name__}
+            message = f"检测到 {signal.kind.value}，本轮已停止，风险记录保存失败，请在再次运行前核查"
+        try:
+            self.emit(
+                "app.risk.detected", "服务繁忙冷却" if temporary else "账号风险拦截",
+                message, level=EventLevel.ERROR, status="fatal", data=value,
+            )
+        except (OSError, RuntimeError) as error:
+            raise AppRiskDetected(signal) from error
         raise AppRiskDetected(signal)
 
     def _raise_safety_limit(self, limit_type: str, value: float, limit: float) -> None:
@@ -352,11 +363,13 @@ class AppContext:
         status: DailyActionStatus,
         workflow_id: str | None = None,
         step_id: str | None = None,
+        *,
+        correction: dict | None = None,
         **details: Any,
     ) -> None:
         """在点击不可重复动作前落盘，进程中断后不会盲目补点。"""
 
-        record = self.action_records.update(action_id, status, **details)
+        record = self.action_records.update(action_id, status, correction=correction, **details)
         details = record["details"]
         self.emit(
             "action.checkpoint.changed",

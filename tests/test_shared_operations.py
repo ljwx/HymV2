@@ -16,6 +16,7 @@ from hym.runtime.context import DailyActionStatus
 from hym.runtime.rewards import TimedRewardTask
 from hym.runtime.rewards.direct import submit_daily_once
 from hym.runtime.workflow import StepDefinition
+from tests.test_slow_navigation_and_signin import label, setup
 
 
 @pytest.mark.parametrize("mode", ["exact", "contains", "regex"])
@@ -59,36 +60,34 @@ def test_timed_reward_distinguishes_failure_from_no_entry(navigation, taps, stat
 
 @pytest.mark.parametrize("tap", [True, False, RuntimeError("设备中断")])
 def test_daily_submission_is_saved_before_input_and_cannot_be_replayed(tap):
-    context = Mock()
-    states = {"claim": DailyActionStatus.NOT_STARTED}
-    context.daily_action_status.side_effect = states.get
-    context.mark_daily_action.side_effect = lambda key, state, **kw: states.update({key: state})
+    context, session, _ = setup(lambda _: (label("claim", "领取"),))
+    button = context.actions.resolve(target("claim", text_locator("按钮", "领取")), timeout=0).target
 
-    def press(button):
-        assert states["claim"] is DailyActionStatus.PENDING_CONFIRMATION
+    def press(point, duration):
+        assert context.daily_action_status("claim") is DailyActionStatus.PENDING_CONFIRMATION
         if isinstance(tap, Exception):
             raise tap
-        return tap
+        return ActionResult.success("tap") if tap else ActionResult.failure("tap", "未确认")
 
-    context.actions.tap_resolved.side_effect = press
+    session.tap = Mock(side_effect=press)
     if isinstance(tap, Exception):
         with pytest.raises(RuntimeError, match="设备中断"):
-            submit_daily_once(context, "claim", Mock())
+            submit_daily_once(context, "claim", button)
     else:
-        assert submit_daily_once(context, "claim", Mock()) is tap
+        assert submit_daily_once(context, "claim", button) is tap
     expected = DailyActionStatus.UNCERTAIN if tap is False else DailyActionStatus.PENDING_CONFIRMATION
-    assert states["claim"] is expected
-    assert not submit_daily_once(context, "claim", Mock())
-    context.actions.tap_resolved.assert_called_once()
+    assert context.daily_action_status("claim") is expected
+    assert not submit_daily_once(context, "claim", button)
+    session.tap.assert_called_once()
 
 
 def test_failed_daily_persistence_prevents_input():
-    context = Mock()
-    context.daily_action_status.return_value = DailyActionStatus.NOT_STARTED
-    context.mark_daily_action.side_effect = OSError("写入失败")
+    context, session, _ = setup(lambda _: (label("claim", "领取"),))
+    button = context.actions.resolve(target("claim", text_locator("按钮", "领取")), timeout=0).target
+    context.state.set = Mock(side_effect=OSError("写入失败"))
     with pytest.raises(OSError):
-        submit_daily_once(context, "claim", Mock())
-    context.actions.tap_resolved.assert_not_called()
+        submit_daily_once(context, "claim", button)
+    assert session.taps == 0
 
 
 def test_audio_cleanup_preserves_app_and_reports_failure():

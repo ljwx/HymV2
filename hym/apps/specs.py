@@ -236,6 +236,8 @@ class AdSpec:
     entry_attempts: int = 4
     max_cycles: int = 10
     max_back_attempts: int = 3
+    # 落地页、倒计时结束等只允许提前收尾，不能代替 completion_markers 中的奖励回执。
+    exit_ready_markers: tuple[TargetSpec, ...] = ()
 
     def __post_init__(self) -> None:
         if bool(self.exit_prompt_markers) != bool(self.exit_prompt_close_targets):

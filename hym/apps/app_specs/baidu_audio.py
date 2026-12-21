@@ -9,7 +9,7 @@ from hym.runtime.navigation_budget import navigation_operation
 
 from dataclasses import dataclass, replace
 
-from hym.apps.app_specs.common import TaskPagePopupNavigator, text_target
+from hym.apps.app_specs.common import TaskPagePopupNavigator, ad_reward_receipt, text_target
 from hym.apps.app_specs.baidu_common import BaiduContentRewardTask, balance_header, chest_choice_popup, restore_rewards_header, scrolled_rewards_header
 from hym.apps.daily import StepInsertion
 from hym.apps.plugin import ComposedAppPlugin, create_daily_plugin, create_daily_task_set
@@ -40,11 +40,10 @@ from hym.apps.targets import (
 )
 from hym.core.control import TaskScope
 from hym.core.events import EventLevel
-from hym.core.models import AppIdentity, Point, Rect, SwipeGesture, SystemKey, UiTreeSource, WorkflowStatus
+from hym.core.models import AppIdentity, Point, Rect, SystemKey, UiTreeSource, WorkflowStatus
 from hym.core.pages import ObservationProfile, PageSpec
 from hym.core.targets import LocatorKind, LocatorSpec, TargetSpec
-from hym.runtime.ads import AdStateMachine
-from hym.runtime.context import AppContext, DailyActionStatus
+from hym.runtime.context import AppContext
 from hym.runtime.navigation import NavigationController
 from hym.runtime.rewards import CheckInTask
 from hym.runtime.reward_policy import run_optional_ad
@@ -245,12 +244,8 @@ class BaiduAudioTaskPageNavigator:
         if context.daily_value("coin_reward_ad_attempted") is not None:
             return StepOutcome.skipped("今天已经尝试过金币弹窗广告奖励")
 
-        def activate():
-            context.mark_daily("coin_reward_ad_attempted", True)
-            return context.actions.tap_resolved(resolved.target)
-
-        outcome = run_optional_ad(context, self.ad_spec, "领取弹窗附加广告", activate,
-                                  evidence=resolved.target.evidence)
+        outcome = run_optional_ad(context, self.ad_spec, "领取弹窗附加广告", resolved.target,
+                                  attempt_key="coin_reward_ad_attempted")
         if outcome.status is WorkflowStatus.SUCCESS:
             context.record_reward(
                 "baidu_audio_coin_reward_ad",
@@ -483,8 +478,7 @@ def baidu_audio_spec() -> AppSpec:
         ),
         completion_markers=(
             text_target("百度畅听版广告到账", "领取成功", contains=True),
-            text_target("百度畅听版广告奖励获得", "已获得", contains=True),
-            text_target("百度畅听版广告金币已领取", "已领取", contains=True),
+            ad_reward_receipt("百度畅听版广告奖励回执"),
             target(
                 "百度畅听版广告金币到账OCR",
                 ocr_locator(
@@ -495,6 +489,10 @@ def baidu_audio_spec() -> AppSpec:
                     confidence=0.4,
                 ),
             ),
+        ),
+        exit_ready_markers=(
+            text_target("百度畅听版广告奖励获得", "已获得", contains=True),
+            text_target("百度畅听版广告金币已领取", "已领取", contains=True),
         ),
         continue_targets=(),
         next_sequences=(),

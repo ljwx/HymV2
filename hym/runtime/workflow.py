@@ -28,6 +28,18 @@ class StepOutcome:
         return cls(WorkflowStatus.SUCCESS, message, outputs)
 
     @classmethod
+    def submitted(cls, message: str, **outputs: Any) -> StepOutcome:
+        """仅承诺发出输入的任务已结束，不能据此上报到账。"""
+        return cls(WorkflowStatus.SUCCESS, message, {**outputs, "reward_state": "unconfirmed"})
+
+    @classmethod
+    def confirmed(cls, message: str, *, evidence_target_id: str, **outputs: Any) -> StepOutcome:
+        """保留确认依据，便于从步骤汇总追溯实际回执。"""
+        return cls(WorkflowStatus.SUCCESS, message, {
+            **outputs, "reward_state": "confirmed", "evidence_target_id": evidence_target_id,
+        })
+
+    @classmethod
     def skipped(cls, message: str = "") -> StepOutcome:
         return cls(WorkflowStatus.SKIPPED, message)
 
@@ -45,6 +57,13 @@ class StepOutcome:
     def navigation_failed(cls, message: str, result, **outputs: Any) -> StepOutcome:
         return cls(WorkflowStatus.RETRYABLE_FAILURE, f"{message}: {result.message}",
                    {**outputs, "navigation_status": result.status.value})
+
+    @classmethod
+    def stopped(cls, error: DeviceConnectionLost | AppRiskDetected | SafetyLimitExceeded) -> StepOutcome:
+        disconnected = isinstance(error, DeviceConnectionLost)
+        reason = "connection_lost" if disconnected else "safety_stop"
+        message = f"设备连接已断开: {error}" if disconnected else str(error)
+        return cls(WorkflowStatus.FATAL, message, {reason: True, "exception_type": type(error).__name__})
 
 
 StepHandler = Callable[[AppContext], StepOutcome]
@@ -106,7 +125,7 @@ class WorkflowExecution:
 
     @property
     def done(self) -> bool:
-        return self.stopped or self.next_index >= len(self.definition.steps)
+        return self.next_index >= len(self.definition.steps)
 
     @property
     def next_step_id(self) -> str | None:
@@ -159,8 +178,15 @@ class WorkflowExecutor:
             WorkflowStatus.NO_PROGRESS,
             WorkflowStatus.FATAL,
         }
-        if failed and definition.required and not definition.continue_on_failure:
+        if result.outputs.get("connection_lost"):
+            execution.next_index = len(execution.definition.steps)
+        elif result.outputs.get("safety_stop") or (failed and definition.required and not definition.continue_on_failure):
             execution.stopped = True
+        # 停止后只推进清理步骤。未执行的业务不产生结果，也不计入成功或跳过。
+        if execution.stopped:
+            steps = execution.definition.steps
+            while not execution.done and steps[execution.next_index].task_scope is not TaskScope.CLEANUP:
+                execution.next_index += 1
         self._save_cursor(context, execution, "running")
         return result
 
@@ -254,6 +280,8 @@ class WorkflowExecutor:
         execution: WorkflowExecution,
         status: str,
     ) -> None:
+        if context.risk_write_failed:
+            return
         context.state.set(
             context.namespace,
             "runtime:workflow_cursor",
@@ -290,7 +318,9 @@ class WorkflowExecutor:
                 data={"attempt": attempts},
             )
             try:
-                context.enforce_runtime_limit()
+                # 运行预算耗尽仍允许停止后台音频，普通点击继续受动作限额保护。
+                if definition.task_scope is not TaskScope.CLEANUP:
+                    context.enforce_runtime_limit()
                 outcome = definition.handler(context)
             except WorkflowYield as interruption:
                 context.emit(
@@ -307,18 +337,8 @@ class WorkflowExecutor:
                 )
                 context.step_run_id = None
                 raise
-            except DeviceConnectionLost as error:
-                outcome = StepOutcome(
-                    WorkflowStatus.FATAL,
-                    f"设备连接已断开: {error}",
-                    {"connection_lost": True, "exception_type": type(error).__name__},
-                )
-            except (AppRiskDetected, SafetyLimitExceeded) as error:
-                outcome = StepOutcome(
-                    WorkflowStatus.FATAL,
-                    str(error),
-                    {"safety_stop": True, "exception_type": type(error).__name__},
-                )
+            except (DeviceConnectionLost, AppRiskDetected, SafetyLimitExceeded) as error:
+                outcome = StepOutcome.stopped(error)
             except Exception as error:
                 outcome = StepOutcome(
                     WorkflowStatus.RETRYABLE_FAILURE,
@@ -345,8 +365,9 @@ class WorkflowExecutor:
                 if definition.recovery is not None:
                     try:
                         definition.recovery(context)
-                    except (DeviceConnectionLost, AppRiskDetected, SafetyLimitExceeded):
-                        raise
+                    except (DeviceConnectionLost, AppRiskDetected, SafetyLimitExceeded) as error:
+                        outcome = StepOutcome.stopped(error)
+                        break
                     except Exception as error:
                         context.emit(
                             "step.recovery.failed", "步骤恢复失败", str(error),
@@ -363,7 +384,8 @@ class WorkflowExecutor:
         }
         artifacts = outcome.artifacts
         failure_count = 0
-        if failed:
+        # 风险状态都无法写入时，诊断计数和游标不能打断后续清理。
+        if failed and not context.risk_write_failed:
             failure_count, threshold_reached = context.record_step_failure(
                 workflow_id,
                 definition.step_id,
@@ -392,7 +414,7 @@ class WorkflowExecutor:
                         failure_count,
                     ),
                 )
-        else:
+        elif not context.risk_write_failed:
             context.clear_step_failure(workflow_id, definition.step_id)
         finished = context.timing.clock.now()
         level = (
@@ -437,18 +459,18 @@ def _workflow_status(
 ) -> WorkflowStatus:
     if not results:
         return WorkflowStatus.SKIPPED
-    selected = tuple(results)
+    statuses = {result.status for result in results}
     if definitions is not None:
-        business = tuple(
-            result
-            for result, definition in zip(results, definitions)
-            if definition.task_scope not in {TaskScope.SETUP, TaskScope.CLEANUP}
-        )
-        if business:
-            selected = business
-    statuses = {result.status for result in selected}
+        # 中止会跳过未执行步骤，按 ID 关联。准备和清理的成功不能掩盖业务跳过，失败必须保留。
+        auxiliary = {step.step_id for step in definitions if step.task_scope in {TaskScope.SETUP, TaskScope.CLEANUP}}
+        business = {result.status for result in results if result.step_id not in auxiliary}
+        issues = statuses - {WorkflowStatus.SUCCESS, WorkflowStatus.ALREADY_DONE, WorkflowStatus.SKIPPED}
+        if business or issues:
+            statuses = business | issues
     if WorkflowStatus.FATAL in statuses:
         return WorkflowStatus.FATAL
+    if WorkflowStatus.CANCELLED in statuses:
+        return WorkflowStatus.CANCELLED
     if WorkflowStatus.PARTIAL in statuses:
         return WorkflowStatus.PARTIAL
     failures = statuses & {WorkflowStatus.RETRYABLE_FAILURE, WorkflowStatus.NO_PROGRESS}
